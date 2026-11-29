@@ -8563,6 +8563,98 @@ def render_campaign_chip(sku, ci=None):
     st.markdown("".join(html), unsafe_allow_html=True)
 
 
+# ══════════ خصم البائع في تريندول (= الحملة) من أوردرات الـ API ══════════
+def _ty_disc_build(raw):
+    """barcode → {تاريخ: {gross, sdisc, net, tdisc, n_disc, n_all}} من DailyOrdersTrendyol (Line Gross / Seller Discount / TY Discount)."""
+    out = {}
+    if not raw or len(raw) < 2:
+        return out
+    idx = {str(h).strip().lower(): i for i, h in enumerate(raw[0])}
+    if "seller discount" not in idx or "line gross" not in idx:
+        return out
+    def g(row, name):
+        i = idx.get(name)
+        return str(row[i]).strip() if (i is not None and i < len(row)) else ""
+    def num(v):
+        try:
+            return float(str(v).replace(",", ""))
+        except Exception:
+            return 0.0
+    for row in raw[1:]:
+        bc = g(row, "barcode").upper()
+        d = calc.parse_excel_date(g(row, "order date"))
+        if not bc or not d or g(row, "order status").lower() in calc.TY_EXCLUDED_STATUSES:
+            continue
+        gross, sd, td = num(g(row, "line gross")), num(g(row, "seller discount")), num(g(row, "ty discount"))
+        try:
+            q = max(int(float(g(row, "quantity") or 1)), 1)
+        except Exception:
+            q = 1
+        e = out.setdefault(bc, {}).setdefault(d.date(), {"gross": 0.0, "sdisc": 0.0, "net": 0.0, "tdisc": 0.0, "n_disc": 0, "n_all": 0})
+        e["n_all"] += q
+        if sd > 0.005:
+            e["n_disc"] += q
+            e["gross"], e["sdisc"], e["net"] = gross, sd, gross - sd
+        elif e["n_disc"] == 0:
+            e["gross"], e["net"] = gross, gross
+        if td > 0.005:
+            e["tdisc"] = td
+    return out
+
+
+def _ty_disc_map():
+    return _memo_from_sheet(daily_orders_trendyol_sheet, "ty_disc_map", _ty_disc_build)
+
+
+def ty_disc_tip(bc, days=7):
+    """علامة الجدول: آخر يوم فيه خصم بائع خلال الفترة (سعر القائمة → بعد الخصم، النسبة، عدد الطلبات المخصومة)."""
+    try:
+        dd = _ty_disc_map().get(str(bc).strip().upper())
+        if not dd:
+            return ""
+        lim = datetime.now().date() - timedelta(days=int(days))
+        hit = sorted([d for d, e in dd.items() if d >= lim and e["n_disc"] > 0], reverse=True)
+        if not hit:
+            return ""
+        e = dd[hit[0]]
+        L = lambda t: "\u2066" + str(t) + "\u2069"
+        pct = (e["sdisc"] / e["gross"] * 100) if e["gross"] else 0
+        ln = [f'🎯 خصم بائع {L(format(pct, ".1f") + "%")} ({L(format(e["sdisc"], ".2f"))})',
+              f'قبل {L(format(e["gross"], ".2f"))} ← بعد {L(format(e["net"], ".2f"))}',
+              f'آخر مرة {L(hit[0].isoformat())} · {L(e["n_disc"])} من {L(e["n_all"])} طلب']
+        if e["tdisc"] > 0:
+            ln.append(f'+ خصم تريندول {L(format(e["tdisc"], ".2f"))}')
+        if len(hit) > 1:
+            ln.append(f'أيام فيها خصم: {L(len(hit))}')
+        return "\n".join(ln)
+    except Exception:
+        return ""
+
+
+def render_ty_discount_chip(bc, days=14):
+    """في بطاقة منتج تريندول: يوم بيوم — سعر القائمة، خصم البائع، السعر بعد الخصم، عدد الطلبات المخصومة."""
+    dd = _ty_disc_map().get(str(bc).strip().upper())
+    if not dd:
+        return
+    lim = datetime.now().date() - timedelta(days=days)
+    ds = sorted([d for d in dd if d >= lim], reverse=True)
+    if not any(dd[d]["n_disc"] > 0 for d in ds):
+        return
+    html = ['<div dir="rtl" style="font-weight:700;margin:6px 0 2px 0;">🎯 خصم البائع (حملات / تخفيضات) — آخر ' + str(days) + ' يوم</div>']
+    for d in ds[:14]:
+        e = dd[d]
+        pct = (e["sdisc"] / e["gross"] * 100) if (e["gross"] and e["n_disc"]) else 0
+        if e["n_disc"]:
+            row = (f'🟢 <bdi>{d.isoformat()}</bdi> — قبل <bdi>{e["gross"]:.2f}</bdi> ← بعد <b><bdi>{e["net"]:.2f}</bdi></b> '
+                   f'(خصم <bdi>{e["sdisc"]:.2f}</bdi> = <bdi>{pct:.1f}%</bdi>) · مخصوم <bdi>{e["n_disc"]}</bdi> من <bdi>{e["n_all"]}</bdi> طلب')
+            if e["tdisc"] > 0:
+                row += f' · خصم تريندول <bdi>{e["tdisc"]:.2f}</bdi>'
+        else:
+            row = f'⚪ <bdi>{d.isoformat()}</bdi> — بسعر كامل <bdi>{e["gross"]:.2f}</bdi> · <bdi>{e["n_all"]}</bdi> طلب'
+        html.append('<div dir="rtl" style="border-right:4px solid ' + ("#16a34a" if e["n_disc"] else "#9ca3af") + ';padding:1px 10px;margin:3px 0;line-height:1.6;">' + row + '</div>')
+    st.markdown("".join(html), unsafe_allow_html=True)
+
+
 def get_noon_track(force=False):
     c = st.session_state.get("_noon_track") or _gcache().get("noon_track")
     if c and not force and time.time() - c[0] < NOON_TRACK_TTL:
@@ -9414,6 +9506,12 @@ if st.session_state["nav_page"] == "tab14":
                             _vis = _vis[:3] + ["🎯"] + _vis[3:]
                         except Exception:
                             pass
+                    elif plat == "ty":
+                        try:
+                            _df["🎯"] = [ty_disc_tip(x["id"], sales_display_days) for x in rows]
+                            _vis = _vis[:3] + ["🎯"] + _vis[3:]
+                        except Exception:
+                            pass
                     _df = _df[_vis]
                     # عرض ثابت ومضغوط: المعرّف مقفول على عرض صغير (الاسم الكامل جوه التفاصيل) وباقي الأعمدة ضيقة
                     _wpx = {"📷": 36, "🔗": 34, "المعرّف": 64, "أمس": 42, f"{sales_display_days} أيام": 52, "شهري": 48, "مخزون": 60,
@@ -9532,6 +9630,10 @@ if st.session_state["nav_page"] == "tab14":
                     r_ = chs["TY"]
                     with st.container(border=True):
                         _t14_ty_part(r_, "ident")
+                        try:
+                            render_ty_discount_chip(tb)
+                        except Exception:
+                            pass
                         _t14_ty_part(r_, "box")
                         _exp_row2(_t14_ty_part, r_, bool(get_ads_by_barcode_trendyol().get(r_["sku_up"])))
                         for _pt in ("sales", "stock"):
