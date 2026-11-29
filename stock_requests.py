@@ -8509,23 +8509,24 @@ def _camp_fin(price, ci):
 
 
 def camp_tip(sku, ci=None):
-    """علامة جنب الـ SKU: كل حملة جارية/قادمة بسطر مرتب (نوع | سعر | عمولة | توصيل | صافي | فترة | مباع)."""
+    """علامة جنب الـ SKU: كل حملة جارية/قادمة في سطور مرتبة (والأرقام/التواريخ معزولة عن اتجاه العربي)."""
     its = [x for x in _camp_get(sku) if x["state"] in ("جارية", "قادمة")]
     if not its:
         return ""
-    parts = []
+    L = lambda t: "\u2066" + str(t) + "\u2069"        # LRI..PDI: بيمنع تلخبط الأرقام/التواريخ
+    blocks = []
     for x in its[:4]:
         f = _camp_fin(x.get("deal_price"), ci)
-        seg = [f'{"🟢" if x["state"] == "جارية" else "🕒"} {x["type_ar"]}']
-        if not pd.isna(x.get("deal_price")):
-            seg.append(f'سعر {x["deal_price"]:g}')
+        ic = "🟢" if x["state"] == "جارية" else "🕒"
+        pr = "" if pd.isna(x.get("deal_price")) else f' — سعر {L(format(x["deal_price"], "g"))}'
+        ln = [f'{ic} {x["type_ar"]}{pr}']
         if f:
-            seg += [f"عمولة {f[0]:g}%", f"توصيل {f[1]:g}", f"صافي {f[2]:.2f}"]
-        seg.append(f'{_camp_fmt_dt(x["start_dt"])} ← {_camp_fmt_dt(x["end_dt"])}')
+            ln.append(f'عمولة {L(format(f[0], "g") + "%")} | توصيل {L(format(f[1], "g"))} | صافي {L(format(f[2], ".2f"))}')
+        ln.append(f'من {L(_camp_fmt_dt(x["start_dt"]))} إلى {L(_camp_fmt_dt(x["end_dt"]))}')
         if not pd.isna(x.get("items_sold")):
-            seg.append(f'مباع {x["items_sold"]:g}')
-        parts.append(" | ".join(seg))
-    return "   ‖   ".join(parts)
+            ln.append(f'مباع {L(format(x["items_sold"], "g"))}')
+        blocks.append("\n".join(ln))
+    return "\n\n".join(blocks)
 
 
 def camp_cell(sku):
