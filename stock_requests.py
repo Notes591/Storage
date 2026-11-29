@@ -8469,8 +8469,20 @@ def _camp_map():
     if not df.empty:
         order = {"جارية": 0, "قادمة": 1, "منتهية": 2}
         d2 = df.assign(_o=df["state"].map(lambda x: order.get(x, 3))).sort_values(["_o", "start_dt"], ascending=[True, False])
+        import json as _js
         for r in d2.to_dict("records"):
-            m.setdefault(str(r.get("sku", "")).strip().upper(), []).append(r)
+            ks = {str(r.get("sku", "")).strip().upper()}
+            try:                                    # كل أعمدة SKU في الملف الخام (psku / partner_sku ...)
+                for _k, _v in _js.loads(r.get("raw") or "{}").items():
+                    if "sku" in str(_k).lower() and str(_v).strip():
+                        ks.add(str(_v).strip().upper())
+            except Exception:
+                pass
+            for k in list(ks):                      # ونسخة من غير لاحقة -1 / -2
+                ks.add(re.sub(r"-\d+$", "", k))
+            for k in ks:
+                if k:
+                    m.setdefault(k, []).append(r)
     g["camp_map"] = (time.time(), m, df)
     return m
 
@@ -8479,9 +8491,28 @@ def _camp_fmt_dt(v):
     return "—" if pd.isna(v) else (v.strftime("%Y-%m-%d") if (v.hour == 0 and v.minute == 0) or v.hour == 23 else v.strftime("%Y-%m-%d %H:%M"))
 
 
+def _camp_get(sku):
+    m = _camp_map()
+    k = str(sku).strip().upper()
+    return m.get(k) or m.get(re.sub(r"-\d+$", "", k)) or []
+
+
+def camp_tip(sku):
+    """علامة جنب الـ SKU: الأيقونة الأول، وبعدها كل بيانات الحملات (نوع + سعر + فترة + مباع)."""
+    its = [x for x in _camp_get(sku) if x["state"] in ("جارية", "قادمة")]
+    if not its:
+        return ""
+    parts = []
+    for x in its[:4]:
+        pr = "" if pd.isna(x.get("deal_price")) else f' {x["deal_price"]:g}'
+        sold = "" if pd.isna(x.get("items_sold")) else f' · مباع {x["items_sold"]:g}'
+        parts.append(f'{"🟢" if x["state"] == "جارية" else "🕒"} {x["type_ar"]}{pr} ({_camp_fmt_dt(x["start_dt"])} → {_camp_fmt_dt(x["end_dt"])}){sold}')
+    return " | ".join(parts)
+
+
 def camp_cell(sku):
     """نص قصير لعمود الجدول: حملة جارية/قادمة (النوع + سعر الحملة)."""
-    its = [x for x in _camp_map().get(str(sku).strip().upper(), []) if x["state"] in ("جارية", "قادمة")]
+    its = [x for x in _camp_get(sku) if x["state"] in ("جارية", "قادمة")]
     if not its:
         return ""
     x = its[0]
@@ -8491,7 +8522,7 @@ def camp_cell(sku):
 
 def render_campaign_chip(sku):
     """في بطاقة المنتج: كل الحملات اللي الـ SKU دخلها (النوع، الفترة، سعر الحملة، المباع)."""
-    its = _camp_map().get(str(sku).strip().upper(), [])
+    its = _camp_get(sku)
     if not its:
         return
     lines = []
@@ -9352,14 +9383,14 @@ if st.session_state["nav_page"] == "tab14":
                     _vis = ["🔗", "📷", "المعرّف"] + [c for c in (st.session_state.get("t14_cols_sel") or _T14_COLS) if c in _T14_COLS]
                     if plat == "noon":
                         try:
-                            _df["🎯 حملة"] = [camp_cell(x["id"]) for x in rows]
-                            _vis = _vis + ["🎯 حملة"]
+                            _df["🎯"] = [camp_tip(x["id"]) for x in rows]
+                            _vis = _vis[:3] + ["🎯"] + _vis[3:]
                         except Exception:
                             pass
                     _df = _df[_vis]
                     # عرض ثابت ومضغوط: المعرّف مقفول على عرض صغير (الاسم الكامل جوه التفاصيل) وباقي الأعمدة ضيقة
                     _wpx = {"📷": 36, "🔗": 34, "المعرّف": 64, "أمس": 42, f"{sales_display_days} أيام": 52, "شهري": 48, "مخزون": 60,
-                            "سعر البيع": 54, "عمولة": 58, "توصيل": 46, "صافي": 52, "🎯 حملة": 110}
+                            "سعر البيع": 54, "عمولة": 58, "توصيل": 46, "صافي": 52, "🎯": 30}
                     def _cfg(px):
                         _c = {"المعرّف": st.column_config.TextColumn(width=px["المعرّف"])}
                         if "📷" in px:
@@ -9370,7 +9401,9 @@ if st.session_state["nav_page"] == "tab14":
                                 continue
                             if _n in ("سعر البيع", "صافي"):
                                 _c[_n] = st.column_config.NumberColumn(format="%.2f", width=px[_n])
-                            elif _n in ("عمولة", "توصيل", "مخزون", "🎯 حملة"):
+                            elif _n == "🎯":
+                                _c[_n] = st.column_config.TextColumn("🎯", width=px[_n], help="الـ SKU في حملة: 🟢 جارية / 🕒 قادمة — اضغط على الصف تشوف تفاصيل الحملة")
+                            elif _n in ("عمولة", "توصيل", "مخزون"):
                                 _c[_n] = st.column_config.TextColumn(width=px[_n])
                             else:
                                 _c[_n] = st.column_config.NumberColumn(width=px[_n])
