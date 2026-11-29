@@ -8497,7 +8497,18 @@ def _camp_get(sku):
     return m.get(k) or m.get(re.sub(r"-\d+$", "", k)) or []
 
 
-def camp_tip(sku):
+def _camp_fin_txt(price, ci):
+    """عمولة / توصيل / صافي على سعر الحملة (نفس معادلة جدول المبيعات)."""
+    try:
+        if not ci or price is None or pd.isna(price):
+            return ""
+        net = compute_net_price_after_fees(float(price), ci, ex_vat=True)[1]
+        return f' · عمولة {round(float(ci.get("commission_pct", 0)), 2):g}% · توصيل {round(float(ci.get("delivery", 0)), 2):g} · صافي {net:.2f}'
+    except Exception:
+        return ""
+
+
+def camp_tip(sku, ci=None):
     """علامة جنب الـ SKU: الأيقونة الأول، وبعدها كل بيانات الحملات (نوع + سعر + فترة + مباع)."""
     its = [x for x in _camp_get(sku) if x["state"] in ("جارية", "قادمة")]
     if not its:
@@ -8506,7 +8517,7 @@ def camp_tip(sku):
     for x in its[:4]:
         pr = "" if pd.isna(x.get("deal_price")) else f' {x["deal_price"]:g}'
         sold = "" if pd.isna(x.get("items_sold")) else f' · مباع {x["items_sold"]:g}'
-        parts.append(f'{"🟢" if x["state"] == "جارية" else "🕒"} {x["type_ar"]}{pr} ({_camp_fmt_dt(x["start_dt"])} → {_camp_fmt_dt(x["end_dt"])}){sold}')
+        parts.append(f'{"🟢" if x["state"] == "جارية" else "🕒"} {x["type_ar"]}{pr} ({_camp_fmt_dt(x["start_dt"])} → {_camp_fmt_dt(x["end_dt"])}){sold}{_camp_fin_txt(x.get("deal_price"), ci)}')
     return " | ".join(parts)
 
 
@@ -8520,7 +8531,7 @@ def camp_cell(sku):
     return f'{"🟢" if x["state"] == "جارية" else "🕒"} {x["type_ar"]}{pr}' + (f" +{len(its) - 1}" if len(its) > 1 else "")
 
 
-def render_campaign_chip(sku):
+def render_campaign_chip(sku, ci=None):
     """في بطاقة المنتج: كل الحملات اللي الـ SKU دخلها (النوع، الفترة، سعر الحملة، المباع)."""
     its = _camp_get(sku)
     if not its:
@@ -8531,7 +8542,7 @@ def render_campaign_chip(sku):
         sold = "" if pd.isna(x.get("items_sold")) else f' · مباع {x["items_sold"]:g}'
         nm = (x.get("campaign_name") or x.get("deal_code") or "")[:40]
         ic = {"جارية": "🟢", "قادمة": "🕒"}.get(x["state"], "⚪")
-        lines.append(f'{ic} **{x["type_ar"]}** ({nm}) — سعر الحملة **{pr}** · من {_camp_fmt_dt(x["start_dt"])} إلى {_camp_fmt_dt(x["end_dt"])}{sold} · {x["state"]}')
+        lines.append(f'{ic} **{x["type_ar"]}** ({nm}) — سعر الحملة **{pr}** · من {_camp_fmt_dt(x["start_dt"])} إلى {_camp_fmt_dt(x["end_dt"])}{sold}{_camp_fin_txt(x.get("deal_price"), ci)} · {x["state"]}')
     st.markdown("🎯 **الحملات**  \n" + "  \n".join(lines))
 
 
@@ -9383,7 +9394,7 @@ if st.session_state["nav_page"] == "tab14":
                     _vis = ["🔗", "📷", "المعرّف"] + [c for c in (st.session_state.get("t14_cols_sel") or _T14_COLS) if c in _T14_COLS]
                     if plat == "noon":
                         try:
-                            _df["🎯"] = [camp_tip(x["id"]) for x in rows]
+                            _df["🎯"] = [camp_tip(x["id"], x.get("ci")) for x in rows]
                             _vis = _vis[:3] + ["🎯"] + _vis[3:]
                         except Exception:
                             pass
@@ -9474,7 +9485,8 @@ if st.session_state["nav_page"] == "tab14":
                         render_noon_rivals(sku, (live_map_t14.get(sku.upper()) or {}).get("price"))
                         render_ads_reco_chip(sku)
                         try:
-                            render_campaign_chip(sku)
+                            _pi = _price_info(r_, com_map_t14, live_map_t14, noon=True)
+                            render_campaign_chip(sku, _pi[1])
                         except Exception:
                             pass
                         _t14_noon_part(r_, "box")
