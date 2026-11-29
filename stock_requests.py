@@ -1171,6 +1171,7 @@ TAB_LOCK_OPTIONS = [
     ("tab15",     "🗓️ تحليل الجدولة | Schedule Analysis"),
     ("tab16",     "📦 مخزون بدون بيع | No Sales"),
     ("tab_accts", "🏦 حسابات المتاجر | Store Accounts"),
+    ("tab_camp", "🎯 الحملات | Campaigns"),
     ("tab_fin", "📒 المالية | Finance"),
     ("tab_upload", "📤 رفع ملف | Upload Files"),
 ]
@@ -5340,6 +5341,7 @@ NAV_ITEMS = [
     ("tab_contracts", "📑", "العقود | Contracts"),
     ("tab16",    "🗂️", "مخزون بدون بيع | No Sales"),
     ("tab_ads",  "📢", "الإعلانات | Ads"),
+    ("tab_camp", "🎯", "الحملات | Campaigns"),
     ("tab_accts", "🏦", "حسابات المتاجر | Store Accounts"),
     ("tab_fin", "📒", "المالية | Finance"),
     ("tab_upload", "📤", "رفع ملف | Upload Files"),
@@ -5510,6 +5512,7 @@ tab_china = st.container(key="navpanel_tab_china")
 tab_contracts = st.container(key="navpanel_tab_contracts")
 tab16    = st.container(key="navpanel_tab16")
 tab_ads  = st.container(key="navpanel_tab_ads")
+tab_camp = st.container(key="navpanel_tab_camp")
 tab_accts = st.container(key="navpanel_tab_accts")
 tab_fin = st.container(key="navpanel_tab_fin")
 tab_upload = st.container(key="navpanel_tab_upload")
@@ -8389,6 +8392,119 @@ def _t14_build_rows_amz(*args, **kwargs):
 # ونحتفظ بيها 10 دقايق في الجلسة عشان مانستهلكش الـ quota.
 NOON_TRACK_TTL = 600
 
+# ══════════ الحملات (Noon_Campaigns_API من PostgreSQL) ══════════
+_CAMP_TYPE_AR = {"mega": "عرض كبير", "flash": "برق", "noon_deal": "تخفيضات نون", "promo": "كود خصم"}
+
+
+def _camp_sched_dates(sc):
+    """تواريخ الفترة من كودها (megadeals-sa_14163_20261102_20261201)."""
+    m = re.search(r"_(\d{8})_(\d{8})$", str(sc or ""))
+    if not m:
+        return pd.NaT, pd.NaT
+    try:
+        return (pd.to_datetime(m.group(1), format="%Y%m%d"),
+                pd.to_datetime(m.group(2), format="%Y%m%d") + pd.Timedelta(hours=23, minutes=59))
+    except Exception:
+        return pd.NaT, pd.NaT
+
+
+def _camp_load():
+    """جدول الحملات جاهز (أرقام + تواريخ + حالة) — كاش مشترك 5 دقايق."""
+    g = _gcache()
+    e = g.get("camp_df")
+    if e and time.time() - e[0] < 300:
+        return e[1]
+    df = pd.DataFrame()
+    try:
+        if _pg_enabled():
+            _c, _r = _pg_q("SELECT table_name FROM sheet_copy._meta WHERE tab_title = %s", ("Noon_Campaigns_API",))
+            if _r:
+                _cols, _rows = _pg_q('SELECT * FROM sheet_copy."%s"' % _r[0][0])
+                df = pd.DataFrame(_rows, columns=_cols).drop(columns=["_row"], errors="ignore")
+    except Exception as _e:
+        print("campaigns load failed ->", _e)
+    if not df.empty:
+        for c in ("deal_price", "items_sold", "gmv", "stock"):
+            if c in df.columns:
+                df[c] = pd.to_numeric(df[c].astype(str).str.replace(",", "", regex=False), errors="coerce")
+        st_ = pd.to_datetime(df.get("start"), errors="coerce")
+        en_ = pd.to_datetime(df.get("end"), errors="coerce")
+        try:
+            st_ = st_.dt.tz_localize(None)
+            en_ = en_.dt.tz_localize(None)
+        except Exception:
+            pass
+        for i, sc in df["schedule"].items():
+            a, b = _camp_sched_dates(sc)
+            if pd.isna(st_[i]) and not pd.isna(a):
+                st_[i] = a
+            if pd.isna(en_[i]) and not pd.isna(b):
+                en_[i] = b
+        df["start_dt"], df["end_dt"] = st_, en_
+        now = pd.Timestamp.now() + pd.Timedelta(hours=3)          # توقيت السعودية تقريباً
+        snap = pd.to_datetime(df["snapshot"], errors="coerce")
+        stale = snap < (now.normalize() - pd.Timedelta(days=1))
+        def _state(i):
+            if pd.notna(df.at[i, "end_dt"]) and df.at[i, "end_dt"] < now:
+                return "منتهية"
+            if stale[i]:
+                return "قديمة (مش في آخر سحب)"
+            if pd.notna(df.at[i, "start_dt"]) and df.at[i, "start_dt"] > now:
+                return "قادمة"
+            return "جارية"
+        df["state"] = [_state(i) for i in df.index]
+        df["type_ar"] = df["deal_type"].map(lambda x: _CAMP_TYPE_AR.get(str(x).lower(), str(x)))
+    g["camp_df"] = (time.time(), df)
+    return df
+
+
+def _camp_map():
+    """SKU (حروف كبيرة) → قايمة حملاته (الجارية الأول)."""
+    g = _gcache()
+    e = g.get("camp_map")
+    df = _camp_load()
+    if e and e[2] is df:
+        return e[1]
+    m = {}
+    if not df.empty:
+        order = {"جارية": 0, "قادمة": 1, "منتهية": 2}
+        d2 = df.assign(_o=df["state"].map(lambda x: order.get(x, 3))).sort_values(["_o", "start_dt"], ascending=[True, False])
+        for r in d2.to_dict("records"):
+            m.setdefault(str(r.get("sku", "")).strip().upper(), []).append(r)
+    g["camp_map"] = (time.time(), m, df)
+    return m
+
+
+def _camp_fmt_dt(v):
+    return "—" if pd.isna(v) else (v.strftime("%Y-%m-%d") if (v.hour == 0 and v.minute == 0) or v.hour == 23 else v.strftime("%Y-%m-%d %H:%M"))
+
+
+def camp_cell(sku):
+    """نص قصير لعمود الجدول: حملة جارية/قادمة (النوع + سعر الحملة)."""
+    its = [x for x in _camp_map().get(str(sku).strip().upper(), []) if x["state"] in ("جارية", "قادمة")]
+    if not its:
+        return ""
+    x = its[0]
+    pr = "" if pd.isna(x.get("deal_price")) else f' {x["deal_price"]:g}'
+    return f'{"🟢" if x["state"] == "جارية" else "🕒"} {x["type_ar"]}{pr}' + (f" +{len(its) - 1}" if len(its) > 1 else "")
+
+
+def render_campaign_chip(sku):
+    """في بطاقة المنتج: كل الحملات اللي الـ SKU دخلها (النوع، الفترة، سعر الحملة، المباع)."""
+    its = _camp_map().get(str(sku).strip().upper(), [])
+    if not its:
+        return
+    lines = []
+    for x in its[:8]:
+        pr = "—" if pd.isna(x.get("deal_price")) else f'{x["deal_price"]:g}'
+        sold = "" if pd.isna(x.get("items_sold")) else f' · مباع {x["items_sold"]:g}'
+        nm = (x.get("campaign_name") or x.get("deal_code") or "")[:40]
+        ic = {"جارية": "🟢", "قادمة": "🕒"}.get(x["state"], "⚪")
+        lines.append(f'{ic} **{x["type_ar"]}** ({nm}) — سعر الحملة **{pr}** · من {_camp_fmt_dt(x["start_dt"])} إلى {_camp_fmt_dt(x["end_dt"])}{sold} · {x["state"]}')
+    st.markdown("🎯 **الحملات**  \n" + "  \n".join(lines))
+
+
+
 def get_noon_track(force=False):
     c = st.session_state.get("_noon_track") or _gcache().get("noon_track")
     if c and not force and time.time() - c[0] < NOON_TRACK_TTL:
@@ -9234,10 +9350,16 @@ if st.session_state["nav_page"] == "tab14":
                         "توصيل": ("—" if not x["ci"] else f'{round(float(x["ci"].get("delivery", 0)), 2):g}'),
                         "صافي": x["net"]} for x in rows])
                     _vis = ["🔗", "📷", "المعرّف"] + [c for c in (st.session_state.get("t14_cols_sel") or _T14_COLS) if c in _T14_COLS]
+                    if plat == "noon":
+                        try:
+                            _df["🎯 حملة"] = [camp_cell(x["id"]) for x in rows]
+                            _vis = _vis + ["🎯 حملة"]
+                        except Exception:
+                            pass
                     _df = _df[_vis]
                     # عرض ثابت ومضغوط: المعرّف مقفول على عرض صغير (الاسم الكامل جوه التفاصيل) وباقي الأعمدة ضيقة
                     _wpx = {"📷": 36, "🔗": 34, "المعرّف": 64, "أمس": 42, f"{sales_display_days} أيام": 52, "شهري": 48, "مخزون": 60,
-                            "سعر البيع": 54, "عمولة": 58, "توصيل": 46, "صافي": 52}
+                            "سعر البيع": 54, "عمولة": 58, "توصيل": 46, "صافي": 52, "🎯 حملة": 110}
                     def _cfg(px):
                         _c = {"المعرّف": st.column_config.TextColumn(width=px["المعرّف"])}
                         if "📷" in px:
@@ -9248,7 +9370,7 @@ if st.session_state["nav_page"] == "tab14":
                                 continue
                             if _n in ("سعر البيع", "صافي"):
                                 _c[_n] = st.column_config.NumberColumn(format="%.2f", width=px[_n])
-                            elif _n in ("عمولة", "توصيل", "مخزون"):
+                            elif _n in ("عمولة", "توصيل", "مخزون", "🎯 حملة"):
                                 _c[_n] = st.column_config.TextColumn(width=px[_n])
                             else:
                                 _c[_n] = st.column_config.NumberColumn(width=px[_n])
@@ -9318,6 +9440,10 @@ if st.session_state["nav_page"] == "tab14":
                         _top_cov2(["FBN", "FBB"], chs, _sn, _lv)
                         render_noon_rivals(sku, (live_map_t14.get(sku.upper()) or {}).get("price"))
                         render_ads_reco_chip(sku)
+                        try:
+                            render_campaign_chip(sku)
+                        except Exception:
+                            pass
                         _t14_noon_part(r_, "box")
                         _exp_row2(_t14_noon_part, r_, bool(ads_map_t14.get(r_["sku_up"])))
                         _chl = [c for c in ("FBN", "FBB") if _sn.get(c)]
@@ -9666,6 +9792,56 @@ if st.session_state["nav_page"] == "tab_dash":
 
         # ══ TAB 15 — تحليل الجدولة ══
         # ══ TAB 16 — مخزون بدون بيع ══
+if st.session_state["nav_page"] == "tab_camp":
+    with tab_camp:
+        if _tab_gate("tab_camp", "🎯 الحملات | Campaigns"):
+            st.subheader("🎯 حملات نون | Noon Campaigns")
+            st.caption("بيانات الحملات بتتسحب من خطوة Noon API (تاب Noon_Campaigns_API). كل حملة: سعر الحملة والمباع والـ GMV لكل SKU.")
+            if st.button("🔄 تحديث", key="camp_refresh"):
+                _gcache().pop("camp_df", None)
+                _gcache().pop("camp_map", None)
+                st.rerun()
+            _cdf = _camp_load()
+            if _cdf.empty:
+                st.info("مفيش بيانات حملات لسه — شغّل خطوة 1 (اكتشاف) وبعدها خطوة 2 (سحب الحملات) في برنامج Platforms.")
+            else:
+                f1, f2, f3, f4 = st.columns(4)
+                with f1:
+                    _fst = st.multiselect("المتجر", sorted(_cdf["store"].dropna().unique()), key="camp_f_store")
+                with f2:
+                    _fty = st.multiselect("النوع", sorted(_cdf["type_ar"].dropna().unique()), key="camp_f_type")
+                with f3:
+                    _fsa = st.multiselect("الحالة", sorted(_cdf["state"].dropna().unique()), default=[x for x in ("جارية", "قادمة") if x in set(_cdf["state"])], key="camp_f_state")
+                with f4:
+                    _fq = st.text_input("بحث SKU", key="camp_f_q").strip().upper()
+                _v = _cdf
+                if _fst:
+                    _v = _v[_v["store"].isin(_fst)]
+                if _fty:
+                    _v = _v[_v["type_ar"].isin(_fty)]
+                if _fsa:
+                    _v = _v[_v["state"].isin(_fsa)]
+                if _fq:
+                    _v = _v[_v["sku"].astype(str).str.upper().str.contains(_fq, regex=False)]
+                k1, k2, k3, k4 = st.columns(4)
+                k1.metric("حملات", int(_v[["store", "deal_code", "schedule"]].drop_duplicates().shape[0]))
+                k2.metric("SKUs", int(_v["sku"].nunique()))
+                k3.metric("مباع", f'{(_v["items_sold"].sum() or 0):,.0f}')
+                k4.metric("GMV", f'{(_v["gmv"].sum() or 0):,.0f}')
+                st.markdown("**ملخص الحملات**")
+                _sm = (_v.groupby(["store", "type_ar", "deal_code", "schedule", "state"], dropna=False)
+                       .agg(SKUs=("sku", "nunique"), مباع=("items_sold", "sum"), GMV=("gmv", "sum"),
+                            بداية=("start_dt", "min"), نهاية=("end_dt", "max")).reset_index()
+                       .rename(columns={"store": "المتجر", "type_ar": "النوع", "deal_code": "الحملة", "schedule": "الفترة", "state": "الحالة"}))
+                st.dataframe(_sm, use_container_width=True, hide_index=True)
+                st.markdown("**تفاصيل الـ SKUs**")
+                _dt = _v[["store", "type_ar", "deal_code", "schedule", "sku", "deal_price", "items_sold", "gmv", "status", "stock", "start_dt", "end_dt", "state", "snapshot"]].rename(
+                    columns={"store": "المتجر", "type_ar": "النوع", "deal_code": "الحملة", "schedule": "الفترة", "sku": "SKU", "deal_price": "سعر الحملة",
+                             "items_sold": "مباع", "gmv": "GMV", "status": "حالة التسجيل", "stock": "مخزون", "start_dt": "بداية", "end_dt": "نهاية",
+                             "state": "الحالة", "snapshot": "آخر سحب"})
+                st.dataframe(_dt, use_container_width=True, hide_index=True)
+                _lazy_excel("camp_xl", lambda: _dt, f"campaigns_{file_timestamp()}.xlsx")
+
 if st.session_state["nav_page"] == "tab16":
     with tab16:
         if _tab_gate("tab16", "📦 مخزون بدون بيع | No Sales"):
