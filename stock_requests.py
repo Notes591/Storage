@@ -8497,28 +8497,35 @@ def _camp_get(sku):
     return m.get(k) or m.get(re.sub(r"-\d+$", "", k)) or []
 
 
-def _camp_fin_txt(price, ci):
-    """عمولة / توصيل / صافي على سعر الحملة (نفس معادلة جدول المبيعات)."""
+def _camp_fin(price, ci):
+    """(عمولة%, توصيل, صافي) على سعر الحملة — نفس معادلة جدول المبيعات؛ None لو مفيش بيانات."""
     try:
         if not ci or price is None or pd.isna(price):
-            return ""
+            return None
         net = compute_net_price_after_fees(float(price), ci, ex_vat=True)[1]
-        return f' · عمولة {round(float(ci.get("commission_pct", 0)), 2):g}% · توصيل {round(float(ci.get("delivery", 0)), 2):g} · صافي {net:.2f}'
+        return round(float(ci.get("commission_pct", 0)), 2), round(float(ci.get("delivery", 0)), 2), net
     except Exception:
-        return ""
+        return None
 
 
 def camp_tip(sku, ci=None):
-    """علامة جنب الـ SKU: الأيقونة الأول، وبعدها كل بيانات الحملات (نوع + سعر + فترة + مباع)."""
+    """علامة جنب الـ SKU: كل حملة جارية/قادمة بسطر مرتب (نوع | سعر | عمولة | توصيل | صافي | فترة | مباع)."""
     its = [x for x in _camp_get(sku) if x["state"] in ("جارية", "قادمة")]
     if not its:
         return ""
     parts = []
     for x in its[:4]:
-        pr = "" if pd.isna(x.get("deal_price")) else f' {x["deal_price"]:g}'
-        sold = "" if pd.isna(x.get("items_sold")) else f' · مباع {x["items_sold"]:g}'
-        parts.append(f'{"🟢" if x["state"] == "جارية" else "🕒"} {x["type_ar"]}{pr} ({_camp_fmt_dt(x["start_dt"])} → {_camp_fmt_dt(x["end_dt"])}){sold}{_camp_fin_txt(x.get("deal_price"), ci)}')
-    return " | ".join(parts)
+        f = _camp_fin(x.get("deal_price"), ci)
+        seg = [f'{"🟢" if x["state"] == "جارية" else "🕒"} {x["type_ar"]}']
+        if not pd.isna(x.get("deal_price")):
+            seg.append(f'سعر {x["deal_price"]:g}')
+        if f:
+            seg += [f"عمولة {f[0]:g}%", f"توصيل {f[1]:g}", f"صافي {f[2]:.2f}"]
+        seg.append(f'{_camp_fmt_dt(x["start_dt"])} ← {_camp_fmt_dt(x["end_dt"])}')
+        if not pd.isna(x.get("items_sold")):
+            seg.append(f'مباع {x["items_sold"]:g}')
+        parts.append(" | ".join(seg))
+    return "   ‖   ".join(parts)
 
 
 def camp_cell(sku):
@@ -8532,19 +8539,27 @@ def camp_cell(sku):
 
 
 def render_campaign_chip(sku, ci=None):
-    """في بطاقة المنتج: كل الحملات اللي الـ SKU دخلها (النوع، الفترة، سعر الحملة، المباع)."""
+    """في بطاقة المنتج: بلوك مرتب لكل حملة (النوع والسعر، الفترة، المباع، العمولة/التوصيل/الصافي)."""
     its = _camp_get(sku)
     if not its:
         return
-    lines = []
+    col = {"جارية": "#16a34a", "قادمة": "#d97706"}
+    html = ['<div dir="rtl" style="font-weight:700;margin:6px 0 2px 0;">🎯 الحملات</div>']
     for x in its[:8]:
         pr = "—" if pd.isna(x.get("deal_price")) else f'{x["deal_price"]:g}'
-        sold = "" if pd.isna(x.get("items_sold")) else f' · مباع {x["items_sold"]:g}'
         nm = (x.get("campaign_name") or x.get("deal_code") or "")[:40]
         ic = {"جارية": "🟢", "قادمة": "🕒"}.get(x["state"], "⚪")
-        lines.append(f'{ic} **{x["type_ar"]}** ({nm}) — سعر الحملة **{pr}** · من {_camp_fmt_dt(x["start_dt"])} إلى {_camp_fmt_dt(x["end_dt"])}{sold}{_camp_fin_txt(x.get("deal_price"), ci)} · {x["state"]}')
-    st.markdown("🎯 **الحملات**  \n" + "  \n".join(lines))
-
+        c = col.get(x["state"], "#9ca3af")
+        f = _camp_fin(x.get("deal_price"), ci)
+        rows = [f'<b>{ic} {x["type_ar"]}</b> — سعر الحملة <b><bdi>{pr}</bdi></b> <span style="color:{c};font-weight:700;">({x["state"]})</span>',
+                f'<span style="opacity:.75;font-size:12px;"><bdi>{nm}</bdi></span>',
+                f'📅 من <bdi>{_camp_fmt_dt(x["start_dt"])}</bdi> إلى <bdi>{_camp_fmt_dt(x["end_dt"])}</bdi>']
+        if not pd.isna(x.get("items_sold")):
+            rows.append(f'🛒 مباع في الحملة: <b><bdi>{x["items_sold"]:g}</bdi></b>')
+        if f:
+            rows.append(f'💰 عمولة <bdi>{f[0]:g}%</bdi> · توصيل <bdi>{f[1]:g}</bdi> · صافي بعدهم <b><bdi>{f[2]:.2f}</bdi></b>')
+        html.append(f'<div dir="rtl" style="border-right:4px solid {c};padding:2px 10px;margin:6px 0;line-height:1.7;">' + "<br>".join(rows) + '</div>')
+    st.markdown("".join(html), unsafe_allow_html=True)
 
 
 def get_noon_track(force=False):
