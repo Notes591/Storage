@@ -3677,6 +3677,137 @@ CHINA_STATUS_OPTS = {"🚢 قادمة | Incoming": "incoming", "✅ وصلت ا�
                      "🚫 ملغاة | Cancelled": "cancelled", "الكل | All": None}
 
 
+# ══════════ السجل الكامل لشحنة/حاوية/سطر في تاب الصين ══════════
+_CH_DATE_HINTS = ("etd", "eta", "arrival", "date", "load", "ready", "_at", "port_arr", "wh_arr")
+
+
+def _china_clean(d):
+    """كل الحقول غير الفاضية (من غير الحقول الداخلية اللي بتبدأ بـ _)."""
+    return {k: v for k, v in (d or {}).items() if not str(k).startswith("_") and not isinstance(v, (dict, list, set, tuple))
+            and str(v).strip() not in ("", "None", "nan")}
+
+
+def _china_fields_df(d):
+    c = _china_clean(d)
+    return pd.DataFrame({"الحقل": list(c.keys()), "القيمة": [str(v) for v in c.values()]})
+
+
+def _china_timeline(*dicts, today=None):
+    """كل التواريخ (مخطط/فعلي) مرتبة زمنياً: ✅ فات / ⏳ جاي."""
+    today = today or datetime.now().date()
+    seen, ev = set(), []
+    for d in dicts:
+        for k, v in (d or {}).items():
+            if isinstance(v, (dict, list, set, tuple)):
+                continue
+            kl = str(k).lower().lstrip("_")
+            if not any(h in kl for h in _CH_DATE_HINTS):
+                continue
+            dt_ = calc._china_date(v)
+            if dt_ and (kl, dt_) not in seen:
+                seen.add((kl, dt_))
+                ev.append((dt_, str(k).lstrip("_"), str(v)))
+    ev.sort()
+    return [("✅" if d <= today else "⏳") + f" {d.isoformat()} — {k}" + (f" ({v})" if str(v)[:10] != d.isoformat() else "") for d, k, v in ev]
+
+
+def _china_lines_df(ls):
+    return pd.DataFrame([{
+        "الباركود": l.get("barcode", ""), "الموديل": l.get("model_no") or l.get("sku", ""),
+        "المنتج": l.get("product_name_ar") or l.get("product_name_en", ""), "الكمية": l.get("_qty", ""),
+        "الشحنة": l.get("_shipment_id", ""), "الحاوية": l.get("container_no", ""), "الطلب": l.get("internal_order_no", ""),
+        "المرحلة": l.get("_stage_eff", ""), "الحالة": l.get("_status", ""), "ملاحظات": l.get("notes", ""),
+    } for l in ls])
+
+
+def render_china_record(kind, rec, bundle, today):
+    """kind: ship | cont | line | prod — بيعرض السجل الكامل تحت الجدول."""
+    lines = bundle["lines"]
+    with st.container(border=True):
+        if kind == "ship":
+            sid = rec.get("shipment_id", "")
+            od, po = rec.get("internal_order_no", ""), rec.get("po_no", "")
+            st.markdown(f"### 🧾 سجل الشحنة {sid or od}")
+            ls = [l for l in lines if (sid and l.get("_shipment_id") == sid) or (not sid and l.get("internal_order_no") == od and l.get("po_no") == po)]
+            cs = [c for c in bundle["conts"] if (sid and c.get("shipment_id") == sid) or c.get("container_no") in {l.get("container_no") for l in ls if l.get("container_no")}]
+            tl = _china_timeline(rec, today=today)
+            main = [("بيانات الشحنة", _china_fields_df(rec))]
+        elif kind == "cont":
+            cno = rec.get("container_no", "")
+            st.markdown(f"### 🧱 سجل الحاوية {cno}")
+            ls = [l for l in lines if l.get("container_no") == cno]
+            cs = [rec]
+            sh = next((x for x in bundle["ships"] if x.get("shipment_id") and x.get("shipment_id") == rec.get("shipment_id")), None)
+            tl = _china_timeline(rec, sh, today=today)
+            main = [("بيانات الحاوية", _china_fields_df(rec))] + ([("بيانات الشحنة", _china_fields_df(sh))] if sh else [])
+        elif kind == "line":
+            st.markdown(f"### 📦 سجل السطر — {rec.get('barcode', '')} | {rec.get('product_name_ar') or rec.get('product_name_en', '')}")
+            ls, cs = [rec], ([rec["_ctr"]] if rec.get("_ctr") else [])
+            tl = _china_timeline(rec, rec.get("_d"), rec.get("_ctr"), rec.get("_ship"), today=today)
+            main = [("كل بيانات السطر", _china_fields_df(rec))]
+            if rec.get("_ctr"):
+                main.append(("بيانات الحاوية", _china_fields_df(rec["_ctr"])))
+            if rec.get("_ship"):
+                main.append(("بيانات الشحنة", _china_fields_df(rec["_ship"])))
+        else:      # prod: ملخص منتج = كل أسطره
+            ls = rec
+            st.markdown(f"### 📦 سجل المنتج — {ls[0].get('barcode', '')} | {ls[0].get('product_name_ar') or ls[0].get('product_name_en', '')}")
+            cs, tl, main = [], [], []
+        m1, m2, m3 = st.columns(3)
+        m1.metric("أسطر", len(ls))
+        m2.metric("إجمالي القطع", f'{sum(l.get("_qty", 0) for l in ls):,}')
+        m3.metric("حاويات", len({l.get("container_no") for l in ls if l.get("container_no")}))
+        for ttl, d in main:
+            st.markdown(f"**{ttl}**")
+            st.dataframe(d, use_container_width=True, hide_index=True)
+        if tl:
+            st.markdown("**🕒 الخط الزمني (مخطط وفعلي)**")
+            st.markdown("  \n".join(tl))
+        notes = [str(x.get("notes", "")).strip() for x in ([rec] if kind in ("ship", "cont") else ls) if str(x.get("notes", "")).strip()]
+        if notes:
+            st.markdown("**📝 ملاحظات**")
+            for n_ in dict.fromkeys(notes):
+                st.caption(n_)
+        if kind != "line" and ls:
+            st.markdown(f"**📋 أسطر المنتجات ({len(ls)})**")
+            st.dataframe(_china_lines_df(ls), use_container_width=True, hide_index=True)
+        if kind in ("ship",) and cs:
+            st.markdown(f"**🧱 الحاويات ({len(cs)})**")
+            st.dataframe(pd.DataFrame([{k: v for k, v in _china_clean(c).items()} for c in cs]), use_container_width=True, hide_index=True)
+
+
+def china_pick_table(df, recs, kind, bundle, today, key, height=520):
+    """جدول بيتختار منه صف واحد → السجل الكامل تحته (من غير ما الصفحة كلها تتعاد)."""
+    @st.fragment
+    def _f():
+        rows = []
+        try:
+            ev = st.dataframe(df, use_container_width=True, height=height, on_select="rerun", selection_mode="single-row", key=key)
+            rows = list(ev.selection.rows)
+        except Exception:
+            st.dataframe(df, use_container_width=True, height=height)
+        if rows and rows[0] < len(recs):
+            render_china_record(kind, recs[rows[0]], bundle, today)
+        else:
+            st.caption("👆 اضغط على أي صف يطلعلك سجله الكامل (كل البيانات + التواريخ + الحاويات + الأسطر + الملاحظات)")
+    _f()
+
+
+def render_china_lookup(bundle, today):
+    """بحث برقم (شحنة / حاوية / طلب / PO / B/L) → يفتح السجل الكامل على طول."""
+    q = st.text_input("🔎 افتح سجل برقم (شحنة / حاوية / طلب / PO / B/L)", key="china_lookup").strip().upper()
+    if not q:
+        return
+    hits = [("ship", x) for x in bundle["ships"] if q in " ".join([x.get("shipment_id", ""), x.get("internal_order_no", ""), x.get("po_no", ""), x.get("bl_no", "")]).upper()]
+    hits += [("cont", x) for x in bundle["conts"] if q in " ".join([x.get("container_no", ""), x.get("bl_no", ""), x.get("shipment_id", "")]).upper()]
+    if not hits:
+        st.warning("مفيش نتيجة بالرقم ده")
+        return
+    st.caption(f"لقيت {len(hits)} نتيجة" + (" (معروض أول 4)" if len(hits) > 4 else ""))
+    for k, x in hits[:4]:
+        render_china_record(k, x, bundle, today)
+
+
 def render_china_tab():
     st.subheader("🚢 شحنات الصين | China Shipments")
     st.caption("بضاعة جاية من الصين — بيانات شيت China (شيت واحد في Google Sheet بتعبّيه الموظف مباشرة) مربوطة بالتكويد: "
@@ -3774,6 +3905,7 @@ def render_china_tab():
     k5.metric("قطع وصلت | Received units", f"{q_rec:,}")
     st.caption(f"📦 من القطع القادمة: {q_ship:,} في الطريق (محمّلة/مشحونة/ميناء/تخليص) | {q_fact:,} لسه في المصنع/قبل الشحن")
 
+    render_china_lookup(bundle, today)
     t_jour, t_prod, t_ship, t_cont, t_map = st.tabs(["🧭 مسار الكود | Code Journey", "📦 المنتجات | Products",
                                                      "🧾 الشحنات | Shipments", "🧱 الحاويات | Containers",
                                                      "🔗 الربط بالتكويد | Mapping"])
@@ -3815,6 +3947,7 @@ def render_china_tab():
                                        "model": l.get("model_no") or l.get("sku", ""), "qty": 0, "conts": set(), "ships": set(),
                                        "stages": set(), "etas": [], "skus": set(), "etds": [], "eta_ports": [], "avails": []})
                 a["qty"] += l["_qty"]
+                a.setdefault("_lines", []).append(l)
                 if l.get("container_no"):
                     a["conts"].add(l["container_no"])
                 if l["_shipment_id"]:
@@ -3836,6 +3969,7 @@ def render_china_tab():
                 if d_ep:
                     a["eta_ports"].append(d_ep)
                 a["skus"].update(_store_skus(l))
+            _aggs = sorted(agg.values(), key=lambda x: -x["qty"])
             df_p = pd.DataFrame([{
                 "تكويد/Barcode": a["barcode"], "الموديل | Model": a["model"], "المنتج | Product": a["name"],
                 "SKUs المتجر | Store SKUs": ", ".join(sorted(a["skus"])) or "— غير مربوط",
@@ -3846,13 +3980,13 @@ def render_china_tab():
                 "أقرب وصول": str(min(a["etas"])) if a["etas"] else "",
                 "أقرب إتاحة للبيع (وصول مخزن الرياض)": str(min(a["avails"])) if a["avails"] else "",
                 "المراحل | Stages": ", ".join(sorted(a["stages"])),
-            } for a in sorted(agg.values(), key=lambda x: -x["qty"])])
+            } for a in _aggs])
             c1, c2 = st.columns(2)
             with c1:
                 dl_btn(df_p, "china_products", key="dlbtn_china_products")
             with c2:
                 st.info(f"📦 منتجات: {len(df_p)} | إجمالي القطع: {int(df_p['إجمالي الكمية | Qty'].sum()):,}")
-            st.dataframe(df_p, use_container_width=True, height=520)
+            china_pick_table(df_p, [a["_lines"] for a in _aggs], "prod", bundle, today, "china_pick_prod")
         else:
             rows_d = []
             for l in flt:
@@ -3887,7 +4021,7 @@ def render_china_tab():
                 dl_btn(df_d, "china_lines", key="dlbtn_china_lines")
             with c2:
                 st.info(f"📋 أسطر: {len(df_d)} | إجمالي القطع: {int(df_d['الكمية | Qty'].sum()):,}")
-            st.dataframe(df_d, use_container_width=True, height=520)
+            china_pick_table(df_d, flt, "line", bundle, today, "china_pick_line")
 
     # ═══ الشحنات ═══
     with t_ship:
@@ -3904,13 +4038,14 @@ def render_china_tab():
             sf1, sf2 = st.columns([3, 3])
             sq = sf1.text_input("🔍 بحث | Search", key="china_ship_q").strip().upper()
             ssel = sf2.multiselect("حالة الشحنة | Status", st_opts, key="china_ship_status")
-            rows_s = []
+            rows_s, recs_s = [], []
             for s in ships:
                 if ssel and s.get("shipment_status") not in ssel:
                     continue
                 if sq and sq not in " ".join([s.get("shipment_id", ""), s.get("internal_order_no", ""), s.get("po_no", ""),
                                               s.get("supplier_name", ""), s.get("bl_no", "")]).upper():
                     continue
+                recs_s.append(s)
                 rows_s.append({
                     "shipment_id": s.get("shipment_id", ""), "الطلب | Order": s.get("internal_order_no", ""),
                     "PO": s.get("po_no", ""), "المورد | Supplier": s.get("supplier_name", ""),
@@ -3930,7 +4065,7 @@ def render_china_tab():
                 dl_btn(df_s, "china_shipments", key="dlbtn_china_shipments")
             with c2:
                 st.info(f"🧾 صفوف: {len(df_s)}")
-            st.dataframe(df_s, use_container_width=True, height=520)
+            china_pick_table(df_s, recs_s, "ship", bundle, today, "china_pick_ship")
 
     # ═══ الحاويات ═══
     with t_cont:
@@ -3948,7 +4083,7 @@ def render_china_tab():
             cf1, cf2 = st.columns([3, 3])
             cq = cf1.text_input("🔍 بحث | Search", key="china_cont_q").strip().upper()
             csel = cf2.multiselect("حالة الحاوية | Status", cs_opts, key="china_cont_status")
-            rows_c = []
+            rows_c, recs_c = [], []
             for c in conts:
                 if csel and c.get("container_status") not in csel:
                     continue
@@ -3957,6 +4092,7 @@ def render_china_tab():
                     continue
                 dd, dly = _china_eta_stats(c.get("eta_port", ""), c.get("port_arrival_actual", ""),
                                            c.get("container_status") == "Cancelled", today)
+                recs_c.append(c)
                 rows_c.append({
                     "container_no": c.get("container_no", ""), "shipment_id": c.get("shipment_id", ""),
                     "الحالة | Status": c.get("container_status", ""), "النوع": c.get("container_type", ""),
@@ -3979,7 +4115,7 @@ def render_china_tab():
                 dl_btn(df_c, "china_containers", key="dlbtn_china_containers")
             with c2:
                 st.info(f"🧱 حاويات: {len(df_c)}")
-            st.dataframe(df_c, use_container_width=True, height=520)
+            china_pick_table(df_c, recs_c, "cont", bundle, today, "china_pick_cont")
 
     # ═══ الربط ═══
     with t_map:
