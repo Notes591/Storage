@@ -3632,6 +3632,55 @@ def china_code_decisions(*args, **kwargs):
 def china_build_alerts(*args, **kwargs):
     return calc.china_build_alerts(_ENV, *args, **kwargs)
 
+def _china_alert_rec(row, bundle):
+    """صف تنبيه (حاوية / شحنة / كود) → (kind, السجل الأساسي) أو (None, رسالة)."""
+    lines = bundle["lines"]
+    cn = str(row.get("الحاوية", "") or "").strip()
+    if cn and cn != "—":
+        c = next((x for x in bundle["conts"] if x.get("container_no") == cn), None)
+        if c:
+            return "cont", c
+    sid = str(row.get("الشحنة", "") or "").strip()
+    if sid and sid != "—":
+        sh = next((x for x in bundle["ships"] if x.get("shipment_id") == sid or x.get("internal_order_no") == sid), None)
+        if sh:
+            return "ship", sh
+        ls = [l for l in lines if l.get("_shipment_id") == sid]
+        if ls:
+            return "prod", ls
+    code = str(row.get("الكود", "") or "").strip()
+    if code:
+        nc = calc._china_norm_code(code)
+        ls = [l for l in lines if l.get("_norm") == nc] if nc else []
+        if ls:
+            return "prod", ls
+        return None, f"الكود {code} مالوش أي سطر في ملف الصين — لازم يتضاف له طلب/شحنة في الشيت."
+    return None, "الصف ده مفيهوش كود ولا شحنة ولا حاوية أقدر أفتح بيها سجل."
+
+
+def china_alert_table(rows, key, bundle, today, height=300):
+    """جدول تنبيه: اضغط على صف → السجل الأساسي (شحنة/حاوية/كل أسطر الكود) تحته."""
+    df = pd.DataFrame(rows)
+    @st.fragment
+    def _f():
+        sel = []
+        try:
+            ev = st.dataframe(df, use_container_width=True, hide_index=True, height=height,
+                              on_select="rerun", selection_mode="single-row", key=key)
+            sel = list(ev.selection.rows)
+        except Exception:
+            st.dataframe(df, use_container_width=True, hide_index=True, height=height)
+        if sel and sel[0] < len(rows):
+            kind, rec = _china_alert_rec(rows[sel[0]], bundle)
+            if kind:
+                render_china_record(kind, rec, bundle, today)
+            else:
+                st.info(rec)
+        else:
+            st.caption("👆 اضغط على أي صف يفتحلك سجله الأساسي اللي الموظف مدخل فيه البيانات")
+    _f()
+
+
 def render_china_alerts_board(bundle, today):
     """أول حاجة بتظهر في تاب شحنات الصين: عدد التنبيهات + كل تنبيه مع المطلوب عمله. أي خطأ بيظهر تحذير ومبيوقفش التاب."""
     try:
@@ -3652,11 +3701,10 @@ def render_china_alerts_board(bundle, today):
         m2.metric("🟠 متابعة", n1)
         m3.metric("🔵 قريب", n2)
         m4.metric("🟢 حاويات ماشية في معادها", on_track)
-        for a in alerts:
+        for _ai, a in enumerate(alerts):
             with st.expander(f"{a['icon']} {a['title']} — {len(a['rows'])}", expanded=a["sev"] <= 1):
                 st.markdown(f"🎯 **المطلوب:** {a['action']}")
-                st.dataframe(pd.DataFrame(a["rows"]), use_container_width=True, hide_index=True,
-                             height=min(420, 60 + 36 * len(a["rows"])))
+                china_alert_table(a["rows"], "china_alert_" + str(_ai), bundle, today, height=min(420, 60 + 36 * len(a["rows"])))
         st.caption(f"موعد الطلب والفجوة محسوبين على المتوفر بالمستودع ومعدل سحب الكود | منتجات محللة: {n_prod}"
                    + (f" | {no_stock} كود صين بدون مخزون مستودع مسجل (مش داخلين في الحساب)" if no_stock else "")
                    + f" | مدة التوريد المستخدمة {cfg['china_lead_time_days']} يوم")
