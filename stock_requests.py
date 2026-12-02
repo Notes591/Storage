@@ -9655,24 +9655,45 @@ if st.session_state["nav_page"] == "tab14":
                             fn(r_, _pt)
 
                 def _noon_low_note(items, shown):
-                    """SKUs نون (FBN) مخزونها أقل من نص مبيعاتها الشهرية (ومش مجدولة 4 أيام ولا قيد الموافقة) — سطر صغير «متابعة مخزون»."""
+                    """SKUs نون (FBN) مخزونها أقل من نص مبيعاتها الشهرية: سطر «متابعة مخزون» للأصناف اللي محتاجة تحرك،
+                    وسطر تاني بحالتها (⏳ قيد الموافقة / ✅ مجدول) للأصناف اللي ليها جدولة — عشان محدش يفتكر إننا ناسينها."""
                     _shown = {s for s, _c in shown}
-                    _low = []
+                    _low, _cov = [], []
                     for _s, _c in items:
                         if "FBN" not in _c:
-                            continue
-                        if recent_sched_map_t14.get(_s.upper()) or _s.upper() in pending_approval_skus_t14:     # مجدول آخر 4 أيام أو قيد الموافقة — مش محتاج متابعة
                             continue
                         try:
                             _stk, _mon = fbn_stock_and_month(_c)
                         except Exception:
                             continue
-                        if _mon > 0 and _stk * 2 < _mon:
-                            _low.append((_s, _stk, _mon))
+                        if not (_mon > 0 and _stk * 2 < _mon):
+                            continue
+                        _su = _s.upper()
+                        if _su in pending_approval_skus_t14:
+                            _cov.append((_s, _stk, _mon, "⏳ قيد الموافقة", "#fbbf24"))
+                            continue
+                        _e = recent_sched_map_t14.get(_su)
+                        if not _e:
+                            try:
+                                _l = get_latest_schedule_info(_s)
+                                if _l and _l.get("parsed") and _l["parsed"].date() >= datetime.now().date():
+                                    _e = {"asn": _l.get("asn", ""), "date": _l.get("date", "")}
+                            except Exception:
+                                _e = None
+                        if _e:
+                            _cov.append((_s, _stk, _mon, f"✅ مجدول ASN {_e.get('asn', '')} بتاريخ {_e.get('date', '')}", "#4ade80"))
+                            continue
+                        _low.append((_s, _stk, _mon))
                     if _low:
                         _low.sort(key=lambda x: -x[2])
                         st.markdown('<div dir="rtl" style="font-size:12px;color:#f87171;line-height:1.9;">🔎 <b>متابعة مخزون (FBN):</b> ' +
                                     " &nbsp;|&nbsp; ".join(f'{sku_link_html(s)} مخزون <b>{a:g}</b> من شهري <b>{m:g}</b>' for s, a, m in _low) + '</div>',
+                                    unsafe_allow_html=True)
+                    if _cov:
+                        _cov.sort(key=lambda x: -x[2])
+                        st.markdown('<div dir="rtl" style="font-size:12px;line-height:1.9;">📌 <b>مخزونها قليل وليها جدولة:</b> ' +
+                                    " &nbsp;|&nbsp; ".join(f'{sku_link_html(s)} مخزون <b>{a:g}</b> من شهري <b>{m:g}</b> — <span style="color:{col};font-weight:bold;">{lbl}</span>'
+                                                           for s, a, m, lbl, col in _cov) + '</div>',
                                     unsafe_allow_html=True)
 
                 def _detail_noon(sku, chs):
