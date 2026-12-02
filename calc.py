@@ -173,6 +173,8 @@ def compute_net_price_after_fees(price, com_info, ex_vat=False, amazon=False):
     if ex_vat:
         return net_after_fees, price / NOON_VAT - commission_amount + delivery
     if amazon:        # أمازون: العمولة والتوصيل شاملين الضريبة، فالصافي بدون ضريبة = الباقي ÷ 1.15
+        # توصيل FBA في دفتر أمازون بيجي موجب (تكلفة) فبنطرحه دايمًا (نون/COM_API بيجي سالب)
+        net_after_fees = price - commission_amount - abs(delivery)
         return net_after_fees, net_after_fees / NOON_VAT
     net_after_tax = net_after_fees * 0.85  # خصم 15% ضريبة القيمة المضافة | remove 15% VAT
     return net_after_fees, net_after_tax
