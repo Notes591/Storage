@@ -9827,7 +9827,7 @@ if st.session_state["nav_page"] == "tab14":
                                     for _s, _c in noon_tbl:
                                         _r = _mk_r_noon(_c)
                                         _pr, _ci, _net = _price_info(_r, com_map_t14, live_map_t14, noon=True)
-                                        _stk = "·".join(f"{_c[k]['stock']}" for k in ("FBN", "FBB") if k in _c)
+                                        _stk = "·".join(dict.fromkeys(f"{_c[k]['stock']}" for k in ("FBN", "FBB") if k in _c))   # نفس المخزون للقناتين ← يتعرض مرة
                                         try:
                                             _lk_s, _lk_m = fbn_stock_and_month(_c)
                                             if ("FBN" in _c and _lk_m > 0 and _lk_s * 2 < _lk_m
@@ -9899,7 +9899,7 @@ if st.session_state["nav_page"] == "tab14":
                                     for _a, _c in amz_tbl:
                                         _r = _mk_r_amz(_c)
                                         _pr, _ci, _net = _price_info(_r, com_map_t14, live_map_t14)
-                                        _stk = "·".join(f"{_c[k]['stock']}" for k in ("FSAB", "FBA") if k in _c)
+                                        _stk = "·".join(dict.fromkeys(f"{_c[k]['stock']}" for k in ("FSAB", "FBA") if k in _c))
                                         _rows.append({"id": _a, "img": _r.get("img"), "link": calc.build_amazon_asin_link(_a), "y": _yv(_c, "FSAB") + _yv(_c, "FBA"),
                                                       "tot": _tv(_c, "FSAB") + _tv(_c, "FBA"),
                                                       "mon": sum(_c[k]["sales_month"] for k in ("FSAB", "FBA") if k in _c),
