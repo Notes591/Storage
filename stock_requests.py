@@ -1395,7 +1395,7 @@ def get_live_map(*args, **kwargs):
 
 
 
-def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads_entries_t14, total_orders_t14, total_spends_t14, part="all", reco_noon=False):
+def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads_entries_t14, total_orders_t14, total_spends_t14, part="all", reco_noon=False, amazon=False):
     """يعرض بلوك السعر الأساسي/التوصيل/العمولة/الصافي/الربح لصف SKU واحد في تاب المبيعات
     (بيتنادى من الـ FBN والـ FBB على حد سواء). بيعرض البلوك دايمًا حتى لو بيانات العمولة/
     التوصيل (من تاب COM) أو السعر (من LIVE/الطلبات) ناقصة لهذا الـ SKU — وبيحط صفر في
@@ -1439,7 +1439,7 @@ def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads
     if price_missing_t14:
         latest_price_t14 = 0.0
 
-    net_fees_t14, net_tax_t14 = compute_net_price_after_fees(latest_price_t14, com_info_t14, ex_vat=bool(reco_noon))
+    net_fees_t14, net_tax_t14 = compute_net_price_after_fees(latest_price_t14, com_info_t14, ex_vat=bool(reco_noon), amazon=amazon)
 
     # ── تكلفة الوحدة من تاب التكويد (لو مسجلة) وصافي الربح الفعلي بعدها | Unit
     #    cost from the Tacweed sheet (if recorded) and the actual net profit
@@ -1545,7 +1545,8 @@ def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads
         st.markdown(
             f"💳 **الصافي بعد خصم العمولة والتوصيل:** {net_fees_t14:,.2f} ريال  \n"
             + (f"🧾 **الصافي بعد الضريبة (السعر ÷ 1.15 − العمولة − التوصيل، الاتنين بدون ضريبة):** {net_tax_t14:,.2f} ريال  \n" if reco_noon
-               else f"🧾 **الصافي بعد خصم 15% ضريبة:** {net_tax_t14:,.2f} ريال  \n")
+               else (f"🧾 **الصافي بعد الضريبة ((السعر − العمولة − التوصيل) ÷ 1.15، العمولة والتوصيل شاملين الضريبة):** {net_tax_t14:,.2f} ريال  \n" if amazon
+                     else f"🧾 **الصافي بعد خصم 15% ضريبة:** {net_tax_t14:,.2f} ريال  \n"))
             +
             f"📦 **التكلفة | Cost:** {cost_t14:,.2f} ريال"
             + (f"  \n🏷️ **سعر العرض (معلومة فقط):** {offer_price_t14:,.2f} ريال" if offer_price_t14 is not None else ""))
@@ -7916,7 +7917,7 @@ def _render_ads_performance_tab_amazon():
         latest_price_ad = _ads_latest_price_for_asin(asin_up_ad, primary_sku_ad)
         if latest_price_ad is None:
             continue
-        _, net_tax_ad = compute_net_price_after_fees(latest_price_ad, com_info_ad)
+        _, net_tax_ad = compute_net_price_after_fees(latest_price_ad, com_info_ad, amazon=True)
         # ── تكلفة الوحدة من تاب التكويد الخاص بأمازون (TacweedAmazon) عن طريق
         #    الـ ASIN، وصافي الربح الفعلي بعدها، زي بالظبط منطق تاب المبيعات —
         #    لو التكلفة مش مسجلة بتتحط صفر مع تنبيه، بدل ما تختفي بصمت من
@@ -8880,7 +8881,7 @@ def _t14_amz_part(r, part):
                 'border-radius:6px;font-size:12px;">⚠️ مش موجود في مخزون أمازون المرفوع | Not in uploaded Amazon stock</span>',
                 unsafe_allow_html=True)
     elif part in ("box", "calc", "verdict"):
-        render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ent, tot_o, tot_s, part=part)
+        render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ent, tot_o, tot_s, part=part, amazon=True)
     elif part == "ads" and ent:
         with st.expander(f"📢 إعلانات ({len(ent)})"):
             st.markdown(

@@ -156,7 +156,7 @@ def noon_ex_vat(ci, vat=NOON_VAT):
     return out
 
 
-def compute_net_price_after_fees(price, com_info, ex_vat=False):
+def compute_net_price_after_fees(price, com_info, ex_vat=False, amazon=False):
     """يحسب صافي سعر البيع بعد خصم العمولة ومصاريف التوصيل، وبعدها بعد خصم 15% ضريبة.
     | Computes the net selling price after commission + delivery fees, then after 15% VAT.
     مصاريف التوصيل متوقع تكون رقم سالب في الشيت (زي -30) فبنضيفها مباشرة.
@@ -172,6 +172,8 @@ def compute_net_price_after_fees(price, com_info, ex_vat=False):
     net_after_fees = price - commission_amount + delivery
     if ex_vat:
         return net_after_fees, price / NOON_VAT - commission_amount + delivery
+    if amazon:        # أمازون: العمولة والتوصيل شاملين الضريبة، فالصافي بدون ضريبة = الباقي ÷ 1.15
+        return net_after_fees, net_after_fees / NOON_VAT
     net_after_tax = net_after_fees * 0.85  # خصم 15% ضريبة القيمة المضافة | remove 15% VAT
     return net_after_fees, net_after_tax
 
