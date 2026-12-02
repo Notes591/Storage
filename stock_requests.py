@@ -1440,6 +1440,8 @@ def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads
         latest_price_t14 = 0.0
 
     net_fees_t14, net_tax_t14 = compute_net_price_after_fees(latest_price_t14, com_info_t14, ex_vat=bool(reco_noon), amazon=amazon)
+    if amazon:        # أمازون: العرض بدون ضريبة (الدفتر شامل 15%) — الصافي اتحسب فوق من الأرقام الأصلية
+        com_info_t14 = calc.noon_ex_vat(com_info_t14)
 
     # ── تكلفة الوحدة من تاب التكويد (لو مسجلة) وصافي الربح الفعلي بعدها | Unit
     #    cost from the Tacweed sheet (if recorded) and the actual net profit
@@ -9557,7 +9559,7 @@ if st.session_state["nav_page"] == "tab14":
                             r_["day_prices"][d] = r_["day_prices"].get(d, []) + list(chs["FBA"]["day_prices"].get(d, []))
                     return r_
 
-                def _price_info(r_, cm, lm, noon=False):
+                def _price_info(r_, cm, lm, noon=False, amazon=False):
                     """(سعر البيع, بيانات العمولة/التوصيل, الصافي بعدهم) — نفس مصدر الأرقام في بلوك السعر والربح."""
                     try:
                         _off = get_latest_sku_price(r_, sales_dates)
@@ -9587,9 +9589,11 @@ if st.session_state["nav_page"] == "tab14":
                     if _pr is not None and _ci:
                         try:
                             # نون: الصافي بعد خصم ضريبة البيع (السعر ÷ 1.15 − العمولة − التوصيل، وهما بدون ضريبة). باقي المنصات زي ما كانت.
-                            _net = compute_net_price_after_fees(_pr, _ci, ex_vat=noon)[1 if noon else 0]
+                            _net = compute_net_price_after_fees(_pr, _ci, ex_vat=noon, amazon=amazon)[1 if (noon or amazon) else 0]
                         except Exception:
                             _net = None
+                    if amazon and _ci:                    # أمازون: العرض بدون ضريبة (الصافي اتحسب فوق من الأرقام الأصلية)
+                        _ci = calc.noon_ex_vat(_ci)
                     return _pr, _ci, _net
 
                 def _sku_table(rows, plat, bn=None):
@@ -9928,7 +9932,7 @@ if st.session_state["nav_page"] == "tab14":
                                     _rows = []
                                     for _a, _c in amz_tbl:
                                         _r = _mk_r_amz(_c)
-                                        _pr, _ci, _net = _price_info(_r, com_map_t14, live_map_t14)
+                                        _pr, _ci, _net = _price_info(_r, com_map_t14, live_map_t14, amazon=True)
                                         _stk = "·".join(dict.fromkeys(f"{_c[k]['stock']}" for k in ("FSAB", "FBA") if k in _c))
                                         _rows.append({"id": _a, "img": _r.get("img"), "link": calc.build_amazon_asin_link(_a), "y": _yv(_c, "FSAB") + _yv(_c, "FBA"),
                                                       "tot": _tv(_c, "FSAB") + _tv(_c, "FBA"),
