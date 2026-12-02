@@ -6271,6 +6271,8 @@ def _render_sales_dashboard_body(counts_fn, prices_fn, family_stats_fn, key_suff
     # ── أصناف تحتاج انتباه (معرضة لنفاد المخزون) — محسوبة هنا عشان تُستخدم في
     #    شريط التنبيهات السريعة فوق، وبتتعرض بالتفصيل تحت في قسم "أصناف تحتاج انتباه" ──
     delay_days_td = int(load_settings().get("schedule_delay_days", "3") or 3)
+    recent_sched_map_td = get_recent_schedule_rows(days_back=4)
+    pending_approval_skus_dash = get_pending_approval_skus()
     attention_rows_td = []
     for r_td in rows_td:
         if r_td.get("not_in_inventory"):
@@ -6284,14 +6286,20 @@ def _render_sales_dashboard_body(counts_fn, prices_fn, family_stats_fn, key_suff
         badge_text_td, badge_color_td, sched_td = schedule_coverage_badge(r_td["sku"], days_to_so_td, delay_days_td)
         if "✅" in badge_text_td:
             continue
-        status_td = ("⚠️ لديها جدولة — قد تنفد قبل الوصول | Scheduled — may run out before arrival"
-                     if sched_td else "🚨 محتاج جدولة الآن | Needs scheduling now")
+        _rs_td = recent_sched_map_td.get(r_td["sku_up"])
+        if sched_td:
+            status_td = "⚠️ لديها جدولة — قد تنفد قبل الوصول | Scheduled — may run out before arrival"
+        elif r_td["sku_up"] in pending_approval_skus_dash:
+            status_td = "⏳ قيد الموافقة — لا تطلبه ولا تجدوله تاني | Pending approval — don't re-order"
+        elif _rs_td:
+            status_td = (f"📅 مجدول (ASN {_rs_td.get('asn', '')}) بتاريخ {_rs_td.get('date', '')} — خلال آخر 4 أيام، "
+                         f"لسه في فترة الوصول — لا تطلبه تاني | Recently scheduled")
+        else:
+            status_td = "🚨 محتاج جدولة الآن | Needs scheduling now"
         attention_rows_td.append({**r_td, "days_to_so": days_to_so_td, "avg_d": avg_d_td, "status": status_td})
     attention_rows_td.sort(key=lambda r: r["days_to_so"])
 
     # ── بيانات مساعدة لعرض تفاصيل أوضح تحت كل تنبيه (جدولة حديثة / غير متوفر / اعتماد معلّق) ──
-    recent_sched_map_td = get_recent_schedule_rows(days_back=4)
-    pending_approval_skus_dash = get_pending_approval_skus()
 
     # ── كروت رئيسية (نظرة عامة) | Main overview cards ──
     def _kpi_card_html(icon, icon_bg, label, value, delta_text=None, delta_positive=True):
