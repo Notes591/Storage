@@ -6356,6 +6356,7 @@ def acct_ty_fees(fin, d_from=None, d_to=None):
 # ══════════════════════════════════════════════
 # حسابات أمازون (SP-API) — تاب Amazon_Finance_API + Amazon_Payouts_API
 # ══════════════════════════════════════════════
+AMZ_LOCAL_UTC_OFFSET_H = 3   # توقيت التخزين في Neon (السعودية) مقابل UTC
 ACCT_AMZ_NUM = ("qty", "product_charges", "shipping", "promo", "commission", "fba_fee", "other_fees", "total", "counted")
 
 
@@ -6374,7 +6375,8 @@ def acct_amz_rows_to_df(raw):
         if c in df.columns:
             df[c] = df[c].astype(str).replace("nan", "").str.strip()
     df["_posted"] = pd.to_datetime(df["posted"], errors="coerce")
-    df["_d"] = df["_posted"].dt.date
+    # المخزّن بتوقيت السعودية (UTC+3)؛ المحاسب بيقسم الأيام/الشهور بتوقيت UTC فنطرح 3 ساعات عشان الأرقام تتطابق معاه
+    df["_d"] = (df["_posted"] - pd.Timedelta(hours=AMZ_LOCAL_UTC_OFFSET_H)).dt.date
     df["_pay"] = pd.to_datetime(df["pay_date"], errors="coerce") if "pay_date" in df.columns else pd.NaT
     return df.reset_index(drop=True)
 
