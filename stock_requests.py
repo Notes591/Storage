@@ -1395,7 +1395,7 @@ def get_live_map(*args, **kwargs):
 
 
 
-def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads_entries_t14, total_orders_t14, total_spends_t14, part="all", reco_noon=False, amazon=False):
+def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads_entries_t14, total_orders_t14, total_spends_t14, part="all", reco_noon=False):
     """يعرض بلوك السعر الأساسي/التوصيل/العمولة/الصافي/الربح لصف SKU واحد في تاب المبيعات
     (بيتنادى من الـ FBN والـ FBB على حد سواء). بيعرض البلوك دايمًا حتى لو بيانات العمولة/
     التوصيل (من تاب COM) أو السعر (من LIVE/الطلبات) ناقصة لهذا الـ SKU — وبيحط صفر في
@@ -1439,9 +1439,7 @@ def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads
     if price_missing_t14:
         latest_price_t14 = 0.0
 
-    net_fees_t14, net_tax_t14 = compute_net_price_after_fees(latest_price_t14, com_info_t14, ex_vat=bool(reco_noon), amazon=amazon)
-    if amazon:        # أمازون: العرض بدون ضريبة (الدفتر شامل 15%) — الصافي اتحسب فوق من الأرقام الأصلية
-        com_info_t14 = calc.noon_ex_vat(com_info_t14)
+    net_fees_t14, net_tax_t14 = compute_net_price_after_fees(latest_price_t14, com_info_t14, ex_vat=bool(reco_noon))
 
     # ── تكلفة الوحدة من تاب التكويد (لو مسجلة) وصافي الربح الفعلي بعدها | Unit
     #    cost from the Tacweed sheet (if recorded) and the actual net profit
@@ -1547,8 +1545,7 @@ def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads
         st.markdown(
             f"💳 **الصافي بعد خصم العمولة والتوصيل:** {net_fees_t14:,.2f} ريال  \n"
             + (f"🧾 **الصافي بعد الضريبة (السعر ÷ 1.15 − العمولة − التوصيل، الاتنين بدون ضريبة):** {net_tax_t14:,.2f} ريال  \n" if reco_noon
-               else (f"🧾 **الصافي بعد الضريبة ((السعر − العمولة − التوصيل) ÷ 1.15، العمولة والتوصيل شاملين الضريبة):** {net_tax_t14:,.2f} ريال  \n" if amazon
-                     else f"🧾 **الصافي بعد خصم 15% ضريبة:** {net_tax_t14:,.2f} ريال  \n"))
+               else f"🧾 **الصافي بعد خصم 15% ضريبة:** {net_tax_t14:,.2f} ريال  \n")
             +
             f"📦 **التكلفة | Cost:** {cost_t14:,.2f} ريال"
             + (f"  \n🏷️ **سعر العرض (معلومة فقط):** {offer_price_t14:,.2f} ريال" if offer_price_t14 is not None else ""))
@@ -6274,8 +6271,6 @@ def _render_sales_dashboard_body(counts_fn, prices_fn, family_stats_fn, key_suff
     # ── أصناف تحتاج انتباه (معرضة لنفاد المخزون) — محسوبة هنا عشان تُستخدم في
     #    شريط التنبيهات السريعة فوق، وبتتعرض بالتفصيل تحت في قسم "أصناف تحتاج انتباه" ──
     delay_days_td = int(load_settings().get("schedule_delay_days", "3") or 3)
-    recent_sched_map_td = get_recent_schedule_rows(days_back=4)
-    pending_approval_skus_dash = get_pending_approval_skus()
     attention_rows_td = []
     for r_td in rows_td:
         if r_td.get("not_in_inventory"):
@@ -6289,20 +6284,14 @@ def _render_sales_dashboard_body(counts_fn, prices_fn, family_stats_fn, key_suff
         badge_text_td, badge_color_td, sched_td = schedule_coverage_badge(r_td["sku"], days_to_so_td, delay_days_td)
         if "✅" in badge_text_td:
             continue
-        _rs_td = recent_sched_map_td.get(r_td["sku_up"])
-        if sched_td:
-            status_td = "⚠️ لديها جدولة — قد تنفد قبل الوصول | Scheduled — may run out before arrival"
-        elif r_td["sku_up"] in pending_approval_skus_dash:
-            status_td = "⏳ قيد الموافقة — لا تطلبه ولا تجدوله تاني | Pending approval — don't re-order"
-        elif _rs_td:
-            status_td = (f"📅 مجدول (ASN {_rs_td.get('asn', '')}) بتاريخ {_rs_td.get('date', '')} — خلال آخر 4 أيام، "
-                         f"لسه في فترة الوصول — لا تطلبه تاني | Recently scheduled")
-        else:
-            status_td = "🚨 محتاج جدولة الآن | Needs scheduling now"
+        status_td = ("⚠️ لديها جدولة — قد تنفد قبل الوصول | Scheduled — may run out before arrival"
+                     if sched_td else "🚨 محتاج جدولة الآن | Needs scheduling now")
         attention_rows_td.append({**r_td, "days_to_so": days_to_so_td, "avg_d": avg_d_td, "status": status_td})
     attention_rows_td.sort(key=lambda r: r["days_to_so"])
 
     # ── بيانات مساعدة لعرض تفاصيل أوضح تحت كل تنبيه (جدولة حديثة / غير متوفر / اعتماد معلّق) ──
+    recent_sched_map_td = get_recent_schedule_rows(days_back=4)
+    pending_approval_skus_dash = get_pending_approval_skus()
 
     # ── كروت رئيسية (نظرة عامة) | Main overview cards ──
     def _kpi_card_html(icon, icon_bg, label, value, delta_text=None, delta_positive=True):
@@ -7919,7 +7908,7 @@ def _render_ads_performance_tab_amazon():
         latest_price_ad = _ads_latest_price_for_asin(asin_up_ad, primary_sku_ad)
         if latest_price_ad is None:
             continue
-        _, net_tax_ad = compute_net_price_after_fees(latest_price_ad, com_info_ad, amazon=True)
+        _, net_tax_ad = compute_net_price_after_fees(latest_price_ad, com_info_ad)
         # ── تكلفة الوحدة من تاب التكويد الخاص بأمازون (TacweedAmazon) عن طريق
         #    الـ ASIN، وصافي الربح الفعلي بعدها، زي بالظبط منطق تاب المبيعات —
         #    لو التكلفة مش مسجلة بتتحط صفر مع تنبيه، بدل ما تختفي بصمت من
@@ -8883,7 +8872,7 @@ def _t14_amz_part(r, part):
                 'border-radius:6px;font-size:12px;">⚠️ مش موجود في مخزون أمازون المرفوع | Not in uploaded Amazon stock</span>',
                 unsafe_allow_html=True)
     elif part in ("box", "calc", "verdict"):
-        render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ent, tot_o, tot_s, part=part, amazon=True)
+        render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ent, tot_o, tot_s, part=part)
     elif part == "ads" and ent:
         with st.expander(f"📢 إعلانات ({len(ent)})"):
             st.markdown(
@@ -9559,7 +9548,7 @@ if st.session_state["nav_page"] == "tab14":
                             r_["day_prices"][d] = r_["day_prices"].get(d, []) + list(chs["FBA"]["day_prices"].get(d, []))
                     return r_
 
-                def _price_info(r_, cm, lm, noon=False, amazon=False):
+                def _price_info(r_, cm, lm, noon=False):
                     """(سعر البيع, بيانات العمولة/التوصيل, الصافي بعدهم) — نفس مصدر الأرقام في بلوك السعر والربح."""
                     try:
                         _off = get_latest_sku_price(r_, sales_dates)
@@ -9589,11 +9578,9 @@ if st.session_state["nav_page"] == "tab14":
                     if _pr is not None and _ci:
                         try:
                             # نون: الصافي بعد خصم ضريبة البيع (السعر ÷ 1.15 − العمولة − التوصيل، وهما بدون ضريبة). باقي المنصات زي ما كانت.
-                            _net = compute_net_price_after_fees(_pr, _ci, ex_vat=noon, amazon=amazon)[1 if (noon or amazon) else 0]
+                            _net = compute_net_price_after_fees(_pr, _ci, ex_vat=noon)[1 if noon else 0]
                         except Exception:
                             _net = None
-                    if amazon and _ci:                    # أمازون: العرض بدون ضريبة (الصافي اتحسب فوق من الأرقام الأصلية)
-                        _ci = calc.noon_ex_vat(_ci)
                     return _pr, _ci, _net
 
                 def _sku_table(rows, plat, bn=None):
@@ -9932,7 +9919,7 @@ if st.session_state["nav_page"] == "tab14":
                                     _rows = []
                                     for _a, _c in amz_tbl:
                                         _r = _mk_r_amz(_c)
-                                        _pr, _ci, _net = _price_info(_r, com_map_t14, live_map_t14, amazon=True)
+                                        _pr, _ci, _net = _price_info(_r, com_map_t14, live_map_t14)
                                         _stk = "·".join(dict.fromkeys(f"{_c[k]['stock']}" for k in ("FSAB", "FBA") if k in _c))
                                         _rows.append({"id": _a, "img": _r.get("img"), "link": calc.build_amazon_asin_link(_a), "y": _yv(_c, "FSAB") + _yv(_c, "FBA"),
                                                       "tot": _tv(_c, "FSAB") + _tv(_c, "FBA"),
@@ -10724,11 +10711,20 @@ if st.session_state["nav_page"] == "tab_accts":
                             else:
                                 _akn = _apf[~_apf["تكلفة ناقصة"]]
                                 _al2 = _akn["الربح"].sum()
+                                _acc_tot, _acc_df = calc.acct_amz_account_items(_fa, _af, _at)
                                 _ac = st.columns(4)
                                 _ac[0].metric("📦 صافي الكمية", f"{int(_apf['صافي الكمية'].sum()):,}")
-                                _ac[1].metric("💰 صافي بعد الرسوم (بتكلفة معروفة)", f"{_akn['الصافي بعد الرسوم'].sum():,.0f}")
+                                _ac[1].metric("💰 صافي المبيعات (بدون ضريبة)", f"{_akn['صافي المبيعات (بدون ضريبة)'].sum():,.0f}")
                                 _ac[2].metric("🧮 التكلفة", f"{_akn['إجمالي التكلفة'].sum():,.0f}")
-                                _ac[3].metric("✅ الربح" if _al2 >= 0 else "🔻 الخسارة", f"{_al2:,.0f}")
+                                _ac[3].metric("✅ ربح المنتجات" if _al2 >= 0 else "🔻 خسارة المنتجات", f"{_al2:,.0f}")
+                                _ac2 = st.columns(2)
+                                _ac2[0].metric("📣 إعلانات وتخزين وتسويات الحساب (بدون ضريبة)", f"{_acc_tot:,.0f}",
+                                               help="إعلانات + رسوم الخدمات والتخزين + التسويات + أخرى، كلها ÷ 1.15 زي المحاسب.")
+                                _ac2[1].metric("🏁 الربح النهائي (زي المحاسب)" if (_al2 + _acc_tot) >= 0 else "🔻 الخسارة النهائية (زي المحاسب)", f"{_al2 + _acc_tot:,.0f}",
+                                               help="ربح المنتجات + بنود الحساب (بدون ضريبة).")
+                                if not _acc_df.empty:
+                                    with st.expander("تفصيل بنود الحساب"):
+                                        st.dataframe(_acc_df, use_container_width=True, hide_index=True)
                                 _anm = int(_apf["تكلفة ناقصة"].sum())
                                 if _anm:
                                     st.warning(f"⚠️ {_anm} منتج تكلفته غير مسجلة (في TacweedAmazon/Tacweed) — مش داخلين في الربح/الخسارة فوق. "
@@ -10746,9 +10742,9 @@ if st.session_state["nav_page"] == "tab_accts":
                                     "🔗": [f"https://www.amazon.sa/dp/{str(a).strip()}" if str(a).strip() else None for a in _ash["ASIN"]],
                                     "📷": [_amz_img_map.get(str(a).strip().upper(), "") or None for a in _ash["ASIN"]]})
                                 _acols = ["📷", "🔗", "الحالة", "المنتج", "ASIN", "SKU", "مبيع", "مرتجع", "صافي الكمية", "إجمالي المبيعات", "قيمة المرتجع", "العمولة",
-                                          "رسوم FBA", "باقي الرسوم", "الصافي بعد الرسوم", "تكلفة الوحدة", "إجمالي التكلفة", "الربح", "هامش %"]
+                                          "رسوم FBA", "باقي الرسوم", "الصافي بعد الرسوم", "صافي المبيعات (بدون ضريبة)", "تكلفة الوحدة", "إجمالي التكلفة", "الربح", "هامش %"]
                                 _acfg = {c: st.column_config.NumberColumn(c, format="%.0f") for c in ("إجمالي المبيعات", "قيمة المرتجع", "العمولة", "رسوم FBA", "باقي الرسوم",
-                                                                                                    "الصافي بعد الرسوم", "إجمالي التكلفة", "الربح")}
+                                                                                                    "الصافي بعد الرسوم", "صافي المبيعات (بدون ضريبة)", "إجمالي التكلفة", "الربح")}
                                 _acfg["تكلفة الوحدة"] = st.column_config.NumberColumn("تكلفة الوحدة", format="%.2f")
                                 _acfg["هامش %"] = st.column_config.NumberColumn("هامش %", format="%.1f")
                                 try:
@@ -10759,8 +10755,8 @@ if st.session_state["nav_page"] == "tab_accts":
                                     _acfg["🔗"] = st.column_config.LinkColumn(" ", display_text="🔗")
                                     _acfg["📷"] = st.column_config.ImageColumn(" ")
                                     st.dataframe(_ash[_acols], use_container_width=True, hide_index=True, column_config=_acfg)
-                                st.caption("مرتبة من الأكتر كمية. الصافي بعد الرسوم = إجمالي المعاملات (سعر + شحن − خصم شحن − عمولة − رسوم FBA − رسوم تانية) من غير الإعلانات ورسوم التخزين "
-                                           "(دول مش على منتج). التكلفة = تكلفة الوحدة × (مبيع − مرتجع) على افتراض إن المرتجع رجع للمخزون.")
+                                st.caption("مرتبة من الأكتر كمية. الصافي بعد الرسوم = إجمالي المعاملات (سعر + شحن − خصم شحن − عمولة − رسوم FBA − رسوم تانية). "
+                                           "صافي المبيعات بدون ضريبة = ده ÷ 1.15 (طريقة المحاسب)، والربح = ده − التكلفة. الإعلانات والتخزين والتسويات مش على منتج فبتتخصم في «الربح النهائي» فوق. التكلفة = تكلفة الوحدة × (مبيع − مرتجع) على افتراض إن المرتجع رجع للمخزون.")
                                 st.download_button("⬇️ تحميل الربحية (Excel)", data=to_excel(_ash[[c for c in _acols if c not in ("🔗", "📷")]]), file_name=f"amazon_profit_{file_timestamp()}.xlsx",
                                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_amz_p_dl")
                         elif _asub.startswith("🏷️"):

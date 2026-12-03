@@ -37,22 +37,6 @@ def gap_action(need, whq, avg, cov_days, sched="none"):
         return "low_wh"
     return "send_nowh"
 
-def _norm_key(v):
-    """يطبّع SKU/كود رقمي جه كـ float أو نص (5515551555.0 أو 5.515551555E9) إلى نص صحيح (5515551555)
-    عشان المطابقة مع باركود تريندول/نون تشتغل. أي نص عادي بيرجع زي ما هو."""
-    s = str(v).strip()
-    try:
-        if re.fullmatch(r"-?\d+\.0+", s):
-            return s.split(".")[0]
-        if re.fullmatch(r"-?\d+(\.\d+)?[eE][+-]?\d+", s):
-            from decimal import Decimal
-            d = Decimal(s)
-            if d == d.to_integral_value():
-                return str(int(d))
-    except Exception:
-        pass
-    return s
-
 def _build_tacweed_bundle(raw):
     data_map, code_map, cost_map, code_cost_map = {}, {}, {}, {}
     if raw and len(raw) >= 2:
@@ -68,8 +52,8 @@ def _build_tacweed_bundle(raw):
             sku_raw = col(row, "SKU", "Sku", "sku")
             if not str(sku_raw).strip():
                 continue
-            sku_up = _norm_key(sku_raw).upper()
-            code = _norm_key(col(row, "Code01", "code01", "Code 01"))
+            sku_up = str(sku_raw).strip().upper()
+            code = str(col(row, "Code01", "code01", "Code 01")).strip()
             cost = _f2_or_none(col(row, "Cost", "cost", "التكلفة", "تكلفة"))
             company = str(col(row, "Company", "company", "الشركة", "المجموعة")).strip()
             data_map[sku_up] = {"code": code, "cost": cost, "company": company}
@@ -96,8 +80,8 @@ def _build_tacweed_amazon_bundle(raw):
             asin_raw = col(row, "ASIN", "Asin", "asin")
             if not str(asin_raw).strip():
                 continue
-            asin_up = _norm_key(asin_raw).upper()
-            code = _norm_key(col(row, "Code01", "code01", "Code 01"))
+            asin_up = str(asin_raw).strip().upper()
+            code = str(col(row, "Code01", "code01", "Code 01")).strip()
             cost = _f2_or_none(col(row, "Cost", "cost", "التكلفة", "تكلفة"))
             data_map[asin_up] = {"code": code, "cost": cost}
             if code:
@@ -156,7 +140,7 @@ def noon_ex_vat(ci, vat=NOON_VAT):
     return out
 
 
-def compute_net_price_after_fees(price, com_info, ex_vat=False, amazon=False):
+def compute_net_price_after_fees(price, com_info, ex_vat=False):
     """يحسب صافي سعر البيع بعد خصم العمولة ومصاريف التوصيل، وبعدها بعد خصم 15% ضريبة.
     | Computes the net selling price after commission + delivery fees, then after 15% VAT.
     مصاريف التوصيل متوقع تكون رقم سالب في الشيت (زي -30) فبنضيفها مباشرة.
@@ -172,10 +156,6 @@ def compute_net_price_after_fees(price, com_info, ex_vat=False, amazon=False):
     net_after_fees = price - commission_amount + delivery
     if ex_vat:
         return net_after_fees, price / NOON_VAT - commission_amount + delivery
-    if amazon:        # أمازون: العمولة والتوصيل شاملين الضريبة، فالصافي بدون ضريبة = الباقي ÷ 1.15
-        # توصيل FBA في دفتر أمازون بيجي موجب (تكلفة) فبنطرحه دايمًا (نون/COM_API بيجي سالب)
-        net_after_fees = price - commission_amount - abs(delivery)
-        return net_after_fees, net_after_fees / NOON_VAT
     net_after_tax = net_after_fees * 0.85  # خصم 15% ضريبة القيمة المضافة | remove 15% VAT
     return net_after_fees, net_after_tax
 
@@ -6321,10 +6301,9 @@ def acct_ty_recon(fin):
     return rc, ug, unpaid_total, unpaid_n
 
 
-def acct_ty_profit(fin, d_from=None, d_to=None, cost_fn=None, name_fn=None, vat=1.0):
+def acct_ty_profit(fin, d_from=None, d_to=None, cost_fn=None, name_fn=None):
     """ربحية كل منتج (Barcode). الصافي بعد الرسوم = مجموع صافي البائع (مبيعات − مرتجعات) بعد العمولة.
-    cost_fn(barcode_up) -> تكلفة الوحدة أو None. الربح = الصافي − (التكلفة × الكمية الصافية). الرسوم/الغرامات على الفواتير مش على منتج فمش داخلة.
-    vat > 1 (مثلًا 1.15): الأرقام المالية بتتقسم على الضريبة قبل الربح (زي ما المحاسب بيحسب)."""
+    cost_fn(barcode_up) -> تكلفة الوحدة أو None. الربح = الصافي − (التكلفة × الكمية الصافية). الرسوم/الغرامات على الفواتير مش على منتج فمش داخلة."""
     import pandas as pd
     if fin is None or fin.empty or "_ttype" not in fin.columns:
         return pd.DataFrame()
@@ -6339,9 +6318,6 @@ def acct_ty_profit(fin, d_from=None, d_to=None, cost_fn=None, name_fn=None, vat=
     g = it.groupby("barcode").agg(**{"المنتج": ("description", "first"), "مبيع": ("_sold", "sum"), "مرتجع": ("_ret", "sum"),
                                      "إجمالي المبيعات": ("_sales", "sum"), "قيمة المرتجع": ("_retamt", "sum"),
                                      "العمولة": ("_comm", "sum"), "الصافي بعد الرسوم": ("_net", "sum")}).reset_index().rename(columns={"barcode": "Barcode"})
-    if vat and vat > 1:     # بدون ضريبة 15% (زي المحاسب): المبيعات والمرتجع والعمولة والصافي ÷ 1.15 — التكلفة زي ما هي
-        for _c in ("إجمالي المبيعات", "قيمة المرتجع", "العمولة", "الصافي بعد الرسوم"):
-            g[_c] = g[_c] / vat
     g["صافي الكمية"] = g["مبيع"] - g["مرتجع"]
     costs, missing, names = [], [], []
     for _, r in g.iterrows():
@@ -6514,7 +6490,10 @@ def acct_amz_recon(fin, groups):
     return rc, hg, kp
 
 
-def acct_amz_profit(fin, d_from=None, d_to=None, cost_fn=None):
+AMZ_VAT = 0.15   # ضريبة القيمة المضافة — المحاسب بيحسب صافي المبيعات = المقبوض ÷ 1.15
+
+
+def acct_amz_profit(fin, d_from=None, d_to=None, cost_fn=None, vat=AMZ_VAT):
     """ربحية كل منتج (ASIN): الصافي بعد الرسوم (إجمالي المعاملة) − (تكلفة الوحدة × صافي الكمية).
     cost_fn(sku_up, asin_up) -> تكلفة الوحدة أو None. الإعلانات ورسوم التخزين مش على منتج فمش داخلة."""
     import pandas as pd
@@ -6541,11 +6520,27 @@ def acct_amz_profit(fin, d_from=None, d_to=None, cost_fn=None):
         costs.append(float(c) if c is not None else 0.0)
     g["تكلفة الوحدة"] = costs
     g["إجمالي التكلفة"] = g["تكلفة الوحدة"] * g["صافي الكمية"]
-    g["الربح"] = g["الصافي بعد الرسوم"] - g["إجمالي التكلفة"]
-    base = g["إجمالي المبيعات"] - g["قيمة المرتجع"]
+    g["صافي المبيعات (بدون ضريبة)"] = g["الصافي بعد الرسوم"] / (1.0 + vat)     # زي المحاسب
+    g["الربح"] = g["صافي المبيعات (بدون ضريبة)"] - g["إجمالي التكلفة"]
+    base = (g["إجمالي المبيعات"] - g["قيمة المرتجع"]) / (1.0 + vat)
     g["هامش %"] = (g["الربح"] / base.where(base != 0)).fillna(0) * 100
     g["تكلفة ناقصة"] = missing
     return g.sort_values(["صافي الكمية", "الربح"], ascending=False).reset_index(drop=True)
+
+
+def acct_amz_account_items(fin, d_from=None, d_to=None, vat=AMZ_VAT):
+    """بنود الحساب اللي مش على منتج (إعلانات، تخزين وخدمات، تسويات، أخرى) بدون ضريبة زي المحاسب.
+    يرجع (إجمالي بدون ضريبة, DataFrame تفصيل حسب النوع)."""
+    import pandas as pd
+    if fin is None or fin.empty or "counted" not in fin.columns:
+        return 0.0, pd.DataFrame()
+    df = _amz_counted(fin, d_from, d_to)
+    df = df[~df["type"].isin(["Shipment", "Refund"])]
+    if df.empty:
+        return 0.0, pd.DataFrame()
+    g = df.groupby("type").agg(**{"عدد": ("total", "size"), "المبلغ (شامل الضريبة)": ("total", "sum")}).reset_index().rename(columns={"type": "النوع"})
+    g["المبلغ (بدون ضريبة)"] = g["المبلغ (شامل الضريبة)"] / (1.0 + vat)
+    return float(g["المبلغ (بدون ضريبة)"].sum()), g
 
 
 def acct_amz_fees(fin, d_from=None, d_to=None):
