@@ -6506,7 +6506,7 @@ def acct_amz_profit(fin, d_from=None, d_to=None, cost_fn=None, vat=AMZ_VAT):
     if it.empty:
         return pd.DataFrame()
     it = it.assign(_sold=it["qty"].where((it["type"] == "Shipment") & (it["qty"] > 0), 1.0).where(it["type"] == "Shipment", 0.0),
-                   _ret=(it["type"] == "Refund").astype(int),
+                   _ret=it["qty"].abs().where((it["type"] == "Refund") & (it["qty"].abs() > 0), 1.0).where(it["type"] == "Refund", 0.0),   # كمية المرتجع الحقيقية (زي المحاسب)
                    _sales=it["product_charges"].where(it["type"] == "Shipment", 0.0),
                    _retamt=(-it["product_charges"]).where(it["type"] == "Refund", 0.0),
                    _fees=-(it["commission"] + it["fba_fee"] + it["other_fees"]))
