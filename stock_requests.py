@@ -632,18 +632,21 @@ def _noon_changes_banner(ver=0, fin=None):
         e[1] += n
         e[2][sku or "—"] = e[2].get(sku or "—", 0.0) + tot
     top = sorted(g.items(), key=lambda kv: kv[1][0])[:8]       # الأكبر خصماً الأول
-    lines = []
+    recs = []
     for (mth, stc), (tot, n, skus) in top:
         try:
             y, mo = mth.split("-")
             ml = f"{_AR_MONTHS[int(mo)]} {y}"
         except Exception:
             ml = mth
-        best = sorted(skus.items(), key=lambda kv: kv[1])[:2]
-        more = " · ".join(f"`{k}` ({v:,.0f})" for k, v in best)
-        lines.append(f"• **{ml}** · المتجر **{stc or 'كل المتاجر'}**: خصم رجعي **{tot:,.0f}** ريال (شامل الضريبة) على **{n:,}** أوردر — أكبر المنتجات: {more}")
-    st.error("🔔 **نون عدّلت رسوم أوردرات قديمة بأثر رجعي (الأكبر الأول):**\n\n" + "\n".join(lines) +
-             "\n\nافتح عرض **🔔 تعديلات رجعية** تحت للتفاصيل، واطلب من الدعم سبب التغيير.")
+        best = sorted(skus.items(), key=lambda kv: kv[1])[0]
+        recs.append({"الشهر": ml, "المتجر": stc or "كل المتاجر", "الخصم الرجعي (ريال)": round(tot), "أوردرات": n,
+                     "أكبر منتج": best[0], "خصم المنتج": round(best[1])})
+    st.error("🔔 **نون عدّلت رسوم أوردرات قديمة بأثر رجعي** — الأكبر الأول (المبالغ شاملة الضريبة). افتح عرض «🔔 تعديلات رجعية» للتفاصيل واطلب من الدعم سبب التغيير.")
+    st.dataframe(pd.DataFrame(recs), use_container_width=True, hide_index=True,
+                 column_config={"الخصم الرجعي (ريال)": st.column_config.NumberColumn(format="%d"),
+                                "أوردرات": st.column_config.NumberColumn(format="%d"),
+                                "خصم المنتج": st.column_config.NumberColumn(format="%d")})
 
 
 def _pg_q(sql, params=None):
