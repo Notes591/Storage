@@ -598,8 +598,12 @@ def _noon_changes_alert(ver=0, min_orders=20, months=6):
             return []
         q = lambda h: '"%s"' % col[h]
         tot = '(CASE WHEN %s ~ \'^-?[0-9]+(\\.[0-9]+)?$\' THEN %s::double precision ELSE sheet_copy.acct_num(%s) END)' % (q("Total"), q("Total"), q("Total"))
+        net = ""
+        if "Net Proceeds" in col:                          # تعديل رسوم بس: نستبعد المرتجعات/الإلغاء (اللي بيتغيّر فيها سعر المنتج نفسه)
+            n_ = '(CASE WHEN %s ~ \'^-?[0-9]+(\\.[0-9]+)?$\' THEN %s::double precision ELSE sheet_copy.acct_num(%s) END)' % (q("Net Proceeds"), q("Net Proceeds"), q("Net Proceeds"))
+            net = " AND abs(coalesce(%s, 0)) <= 0.01" % n_
         sql = ('SELECT left(%s, 7) AS m, %s AS store, %s AS sku, count(DISTINCT %s) AS n, sum(%s) AS tot FROM sheet_copy."%s" '
-               "WHERE %s = 'order_update' AND left(%s, 7) >= to_char(now() - interval '%d months', 'YYYY-MM') "
+               "WHERE %s = 'order_update'" + net + " AND left(%s, 7) >= to_char(now() - interval '%d months', 'YYYY-MM') "
                "GROUP BY 1, 2, 3 HAVING count(DISTINCT %s) >= %d AND sum(%s) < 0 ORDER BY 1 DESC, 5 ASC"
                ) % (q("Transaction Date"), q("Store"), q("Partner SKUs"), q("Order Nr"), tot, table,
                     q("Transaction Type"), q("Transaction Date"), int(months), q("Order Nr"), int(min_orders), tot)
