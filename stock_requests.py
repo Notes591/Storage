@@ -572,6 +572,81 @@ def _noon_changes_orders(fin, ref, sku):
     return u[cols].reset_index(drop=True)
 
 
+def _noon_changes_orders_x(fin, ref, sku, stores=None):
+    """إكسيل أوردرات تعديل واحد (كشف + منتج) + بيانات الأوردر الأصلي من الدفتر: سعر البيع، العمولة الأصلية ونسبتها،
+    قيمة التعديل، والعمولة/النسبة بعد التعديل. التجميع من PostgreSQL (صفوف الكشف ده بس). لو فشل → الإكسيل البسيط القديم."""
+    import psycopg2
+    try:
+        conn = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                                user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                                dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15, sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+    except Exception:
+        return _noon_changes_orders(fin, ref, sku)
+    try:
+        cur = conn.cursor()
+        if not _SH.get("noon_fn"):
+            cur.execute(NOON_ACCT_NUM_SQL)
+            conn.commit()
+            _SH["noon_fn"] = True
+        cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", ("Noon_Finance_API",))
+        m = cur.fetchone()
+        if not m:
+            return _noon_changes_orders(fin, ref, sku)
+        table, headers, cols = m
+        col = {str(h).strip(): c for h, c in zip(headers, cols)}
+        num = set(calc.ACCT_FIN_NUM)
+        want = [h for h in ["Store", "Order Nr", "Item Nr", "Order Date", "Transaction Date", "Transaction Type", "Partner SKUs"] + list(calc.ACCT_FIN_NUM) if h in col]
+        sel = [('(CASE WHEN "%s" ~ \'^-?[0-9]+(\\.[0-9]+)?$\' THEN "%s"::double precision ELSE sheet_copy.acct_num("%s") END)' % (col[h], col[h], col[h]))
+               if h in num else ('COALESCE("%s", \'\')' % col[h]) for h in want]
+        nx = lambda h: ('(CASE WHEN "%s" ~ \'^-?[0-9]+(\\.[0-9]+)?$\' THEN "%s"::double precision ELSE sheet_copy.acct_num("%s") END)' % (col[h], col[h], col[h]))
+        where = ['"%s" = \'order_update\'' % col["Transaction Type"], 'btrim(coalesce("%s", \'\')) = %%s' % col["Reference Nr"],
+                 'btrim(coalesce("%s", \'\')) = %%s' % col["Partner SKUs"]]
+        prm = [str(ref).strip(), str(sku).strip() if str(sku).strip() not in ("—", "-") else ""]
+        if "Net Proceeds" in col:
+            where.append("abs(coalesce(%s, 0)) <= 0.01" % nx("Net Proceeds"))
+        if stores:
+            where.append('"%s" = ANY(%%s)' % col["Store"])
+            prm.append(list(stores))
+        cur.execute("SELECT " + ", ".join(sel) + ' FROM sheet_copy."%s" WHERE ' % table + " AND ".join(where), prm)
+        u = pd.DataFrame(cur.fetchall(), columns=want)
+        if u.empty:
+            return _noon_changes_orders(fin, ref, sku)
+        # الأوردرات الأصلية (Transaction Type = order) لنفس أرقام الأوردرات
+        cur.execute("SELECT " + ", ".join(sel) + ' FROM sheet_copy."%s" WHERE "%s" = \'order\' AND "%s" = ANY(%%s)' % (table, col["Transaction Type"], col["Order Nr"]),
+                    [sorted(set(u["Order Nr"].astype(str)))])
+        o = pd.DataFrame(cur.fetchall(), columns=want)
+    finally:
+        conn.close()
+    for c_ in ("Net Proceeds", "Referral Fee including VAT"):
+        if c_ not in o.columns:
+            o[c_] = 0.0
+    o["Item Nr"] = o["Item Nr"].astype(str).str.strip()
+    o["Order Nr"] = o["Order Nr"].astype(str).str.strip()
+    o["Partner SKUs"] = o["Partner SKUs"].astype(str).str.strip()
+    gi = o.groupby(["Store", "Order Nr", "Item Nr"], as_index=False).agg(_p=("Net Proceeds", "sum"), _f=("Referral Fee including VAT", "sum"))
+    gs = o.groupby(["Store", "Order Nr", "Partner SKUs"], as_index=False).agg(_p2=("Net Proceeds", "sum"), _f2=("Referral Fee including VAT", "sum"))
+    u["Item Nr"] = u["Item Nr"].astype(str).str.strip()
+    u["Order Nr"] = u["Order Nr"].astype(str).str.strip()
+    u["Partner SKUs"] = u["Partner SKUs"].astype(str).str.strip()
+    d = u.merge(gi, on=["Store", "Order Nr", "Item Nr"], how="left").merge(gs, on=["Store", "Order Nr", "Partner SKUs"], how="left")
+    d["سعر البيع (شامل الضريبة)"] = d["_p"].fillna(d["_p2"])
+    d["العمولة الأصلية (شاملة الضريبة)"] = d["_f"].fillna(d["_f2"])
+    d["التعديل (شامل الضريبة)"] = d.get("Total", 0.0)
+    pr = d["سعر البيع (شامل الضريبة)"].where(d["سعر البيع (شامل الضريبة)"] > 0)
+    d["نسبة العمولة الأصلية %"] = (-d["العمولة الأصلية (شاملة الضريبة)"] / pr / 1.15 * 100).round(2)
+    d["العمولة بعد التعديل (شاملة الضريبة)"] = d["العمولة الأصلية (شاملة الضريبة)"] + d["التعديل (شامل الضريبة)"]
+    d["نسبة العمولة بعد التعديل %"] = (-d["العمولة بعد التعديل (شاملة الضريبة)"] / pr / 1.15 * 100).round(2)
+    d["زيادة النسبة (نقطة)"] = (d["نسبة العمولة بعد التعديل %"] - d["نسبة العمولة الأصلية %"]).round(2)
+    d["الأوردر الأصلي موجود؟"] = d["سعر البيع (شامل الضريبة)"].notna().map({True: "نعم", False: "لا (الدفتر مبدأه بعده)"})
+    first = [c for c in ("Store", "Order Nr", "Item Nr", "Partner SKUs", "Order Date", "Transaction Date") if c in d.columns]
+    calc_cols = ["سعر البيع (شامل الضريبة)", "العمولة الأصلية (شاملة الضريبة)", "نسبة العمولة الأصلية %", "التعديل (شامل الضريبة)",
+                 "العمولة بعد التعديل (شاملة الضريبة)", "نسبة العمولة بعد التعديل %", "زيادة النسبة (نقطة)", "الأوردر الأصلي موجود؟"]
+    rest = [c for c in ("Referral Fee including VAT", "Fullfilment & Logistics Fees including VAT", "Order Subsidies including VAT") if c in d.columns]
+    for c_ in ("سعر البيع (شامل الضريبة)", "العمولة الأصلية (شاملة الضريبة)", "التعديل (شامل الضريبة)", "العمولة بعد التعديل (شاملة الضريبة)"):
+        d[c_] = d[c_].round(2)
+    return d[first + calc_cols + rest].sort_values("Order Date").reset_index(drop=True)
+
+
 _AR_MONTHS = ["", "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
 
 
@@ -11309,9 +11384,16 @@ if st.session_state["nav_page"] == "tab_accts":
                         _kc(_r3[0], "🔁 تحويل رصيد", _m(_k["transfers"]), "out", "جزء بيتخصم من قيمة كشف وبيتسوّى بتحويل رصيد بدل ما ينزل في البنك (اتأكدت من مطابقة الكشوف في عرض التسوية).")
                         try:
                             _rc, _orph = _noon_light_recon(tuple(_sel) if _sel else None, _nver) if _lok else calc.acct_noon_recon(_f)
-                            _unp = _rc[_rc["الحالة"].str.contains("لسه")]
-                            _kc(_r3[1], f"⏳ لسه ماتحوّلش ({len(_unp)} كشف)", _m(float(_unp["قيمة الكشف"].sum())), "in",
-                                "مجموع الكشوف اللي ماليها دفعة لسه — ده اللي ليك عند نون. (بغض النظر عن فلتر التاريخ فوق)")
+                            if "المتبقي" in _rc.columns:       # المتبقي = اللي لسه ماتسدّدش من كل كشف (بعد توزيع الدفعات والكشوف السالبة)
+                                _unp = _rc[_rc["المتبقي"].abs() > 1]
+                                _unp_v = float(_unp["المتبقي"].sum())
+                            else:
+                                _unp = _rc[_rc["الحالة"].str.contains("لسه")]
+                                _unp_v = float(_unp["قيمة الكشف"].sum())
+                            _orph_v = float(_orph["المبلغ"].sum()) if (_orph is not None and not _orph.empty) else 0.0
+                            _kc(_r3[1], f"⏳ لسه ماتحوّلش ({len(_unp)} كشف)", _m(_unp_v), "in" if _unp_v >= 0 else "out",
+                                "اللي لسه ماتسدّدش من الكشوف بعد توزيع الدفعات والتحويلات بالترتيب الزمني (الكشف السالب بيتخصم من اللي بعده). "
+                                f"دفعات ملهاش كشف في البيانات (كشوف أقدم من بداية السحب): {_orph_v:,.0f}. (بغض النظر عن فلتر التاريخ فوق)")
                         except Exception:
                             _rc, _orph = None, None
                         _kc(_r3[1], "⚖️ الرصيد (مستحق − بنك − تحويل رصيد)", _m(_k["balance"]), "in" if _k["balance"] >= 0 else "out")
@@ -11378,7 +11460,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                 if _opts:
                                     _pk = st.selectbox("أوردرات تعديل معيّن (للإكسيل اللي يتبعت لدعم نون)", _opts, key="acct_noon_chg_pick")
                                     _rf, _sk = [x.strip() for x in _pk.split("|")[:2]]
-                                    _lazy_excel("acct_noon_chg_dl", lambda: _noon_changes_orders(_cf, _rf, _sk), f"noon_changes_{file_timestamp()}.xlsx")
+                                    _lazy_excel("acct_noon_chg_dl", lambda: _noon_changes_orders_x(_cf, _rf, _sk, tuple(_sel) if _sel else None), f"noon_changes_{file_timestamp()}.xlsx")
                         elif _sub.startswith("💹"):
                             _use_ads = False   # الإعلانات بتتحسب في «إعلانات ورسوم برا المنتجات» — الخصم التاني كان بيكرّرها
                             _ads_m = {}
@@ -11650,17 +11732,18 @@ if st.session_state["nav_page"] == "tab_accts":
                                 st.info("مفيش كشوف.")
                             else:
                                 _show_rc = _rc.copy()
-                                _show_rc = _show_rc[["المتجر", "الكشف", "تاريخ الكشف", "قيمة الكشف", "التفاصيل", "الحالة", "دفعة بنكية", "تحويل رصيد", "تاريخ الدفع", "الميعاد المتوقع", "الفرق"]]
+                                _show_rc = _show_rc[[c_ for c_ in ("المتجر", "الكشف", "تاريخ الكشف", "قيمة الكشف", "التفاصيل", "الحالة", "دفعة بنكية", "تحويل رصيد", "المتبقي", "تاريخ الدفع", "الميعاد المتوقع", "الفرق") if c_ in _show_rc.columns]]
                                 for _cc in ("تاريخ الكشف", "تاريخ الدفع", "الميعاد المتوقع"):
                                     _show_rc[_cc] = _show_rc[_cc].astype(str).replace("None", "")
                                 st.caption("كل كشف أسبوعي مقابل الدفعة البنكية اللي سدّدته (ولو في تحويل رصيد اتخصم منه بيظهر جنبها). الربط بالمبلغ، والفروق بالقروش عادية. "
-                                           "«⏳ لسه ماتحوّلش» = كشف ماله دفعة لسه — ده فلوسك عند نون.")
+                                           "الكشف اللي مفيش دفعة بنفس مبلغه بيتوزّع عليه من الدفعات بالترتيب الزمني (دفعة على أكتر من كشف أو كشف على أكتر من دفعة)، "
+                                           "والكشف السالب (خصم رجعي) بيتخصم من الكشوف اللي بعده. «⏳ لسه ماتحوّلش» / «🟡 اتحوّل جزء» = العمود «المتبقي» ده فلوسك عند نون.")
 
                                 def _rc_color(r):
                                     _cl = "#16a34a" if str(r["الحالة"]).startswith("✅") else "#d97706"
                                     return [f"color: {_cl}; font-weight: 600" if c == "الحالة" else "" for c in r.index]
                                 try:
-                                    st.dataframe(_show_rc.style.apply(_rc_color, axis=1).format({c: "{:,.2f}" for c in ("قيمة الكشف", "دفعة بنكية", "تحويل رصيد", "الفرق")}),
+                                    st.dataframe(_show_rc.style.apply(_rc_color, axis=1).format({c: "{:,.2f}" for c in ("قيمة الكشف", "دفعة بنكية", "تحويل رصيد", "الفرق", "المتبقي") if c in _show_rc.columns}),
                                                  use_container_width=True, hide_index=True)
                                 except Exception:
                                     st.dataframe(_show_rc, use_container_width=True, hide_index=True)

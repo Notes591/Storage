@@ -6145,38 +6145,47 @@ def acct_noon_report(fin, d_from=None, d_to=None, cost_fn=None, vat=1.0, order_i
 
 
 def acct_noon_recon(fin):
-    """تسوية: كل كشف أسبوعي (PS-...) مقابل الدفعة البنكية اللي سدّدته (+ تحويلات الرصيد اللي اتخصمت منه).
-    بيرجّع (df الكشوف، df دفعات ملهاش كشف في البيانات). الربط بالمبلغ (فرق أقل من ~0.1% أو 2 ريال) والدفعة بعد تاريخ الكشف.
-    كشف ماله دفعة = لسه ماتحوّلش (فلوس ليك عند نون)."""
+    """تسوية: كل كشف أسبوعي (PS-...) مقابل الدفعات البنكية اللي سدّدته (+ تحويلات الرصيد اللي اتخصمت منه).
+    بيرجّع (df الكشوف، df دفعات ملهاش كشف في البيانات). على مرحلتين:
+      1) مطابقة مباشرة: كشف ↔ دفعة واحدة بنفس المبلغ (فرق أقل من ~0.1% أو 2 ريال، والدفعة بعد تاريخ الكشف) + لحد 3 تحويلات رصيد.
+      2) باقي الكشوف والدفعات بنوزّعهم بالترتيب الزمني (الأقدم الأول): دفعة تغطي أكتر من كشف، أو كشف على أكتر من دفعة، والكشف
+         السالب (خصم رجعي مثلاً) بيتخصم من الدفعة اللي بعده بدل ما يتحسب «لسه ماتحوّلش».
+    عمود «المتبقي» = اللي لسه ليك عند نون من الكشف ده (صفر لو اتسدّد)."""
     import pandas as pd
+    import datetime as _dt
     from itertools import combinations
-    cols = ["المتجر", "الكشف", "تاريخ الكشف", "قيمة الكشف", "دفعة بنكية", "تحويل رصيد", "تاريخ الدفع", "الفرق", "الحالة"]
+    cols = ["المتجر", "الكشف", "تاريخ الكشف", "قيمة الكشف", "دفعة بنكية", "تحويل رصيد", "تاريخ الدفع", "الفرق", "الحالة", "المتبقي"]
     if fin is None or fin.empty:
         return pd.DataFrame(columns=cols), pd.DataFrame()
     df = fin.copy()
     if "Store" not in df.columns:
         df["Store"] = ""
     df["_d"] = pd.to_datetime(df["Transaction Date"], errors="coerce").dt.date
-    tt = df["Transaction Type"].astype(str)
+    MIN_LAG = 3           # يوم — الدفعة بتتأخر عن الكشف على الأقل كام يوم عشان تتوزّع عليه (نون بتدفع بعد حوالي 7-8 أيام)
+    MAX_LAG = 75          # يوم — أقصى مدة بين الكشف والدفعة اللي بتتوزّع عليه في المرحلة التانية
     out, orphans = [], []
     for sname, g in df.groupby("Store"):
         ttg = g["Transaction Type"].astype(str)
         stm = g[g["Reference Nr"].astype(str).str.startswith("PS-") & ttg.isin(["order", "order_update", "statement_fee"])]
-        sts = stm.groupby("Reference Nr").agg(d=("_d", "max"), v=("Total", "sum")).reset_index().sort_values("d")
-        pays = [dict(d=r["_d"], v=-float(r["Total"]), used=False) for _, r in g[ttg == "payment"].iterrows()]
-        bts = [dict(d=r["_d"], v=-float(r["Total"]), used=False) for _, r in g[ttg == "balance_transfer"].iterrows()]
+        sts = stm.groupby("Reference Nr").agg(d=("_d", "max"), v=("Total", "sum")).reset_index().sort_values(["d", "Reference Nr"])
+        pays = [dict(d=r["_d"], v=-float(r["Total"]), used=False, kind="دفعة بنكية") for _, r in g[ttg == "payment"].iterrows()]
+        bts = [dict(d=r["_d"], v=-float(r["Total"]), used=False, kind="تحويل رصيد") for _, r in g[ttg == "balance_transfer"].iterrows()]
         pays.sort(key=lambda x: x["d"])
+        rows = []
         for _, s in sts.iterrows():
+            rows.append(dict(ref=s["Reference Nr"], d=s["d"], v=float(s["v"]), bank=0.0, tr=0.0, pd=None, rem=float(s["v"]), exact=False, note="", n_pay=0))
+        # ── المرحلة 1: مطابقة مباشرة ──
+        for r in rows:
             best = None
             for p in pays:
-                if p["used"] or p["d"] < s["d"]:
+                if p["used"] or p["d"] < r["d"]:
                     continue
                 free = [b for b in bts if not b["used"]]
                 for n in range(0, min(len(free), 3) + 1):
                     for sub in combinations(free, n):
                         tot = p["v"] + sum(b["v"] for b in sub)
-                        diff = tot - float(s["v"])
-                        tol = max(2.0, abs(float(s["v"])) * 0.001)
+                        diff = tot - r["v"]
+                        tol = max(2.0, abs(r["v"]) * 0.001)
                         if abs(diff) <= tol and (best is None or abs(diff) < abs(best[2])):
                             best = (p, sub, diff)
             if best:
@@ -6184,31 +6193,106 @@ def acct_noon_recon(fin):
                 p["used"] = True
                 for b in sub:
                     b["used"] = True
-                out.append({"المتجر": sname, "الكشف": s["Reference Nr"], "تاريخ الكشف": s["d"], "قيمة الكشف": float(s["v"]),
-                            "دفعة بنكية": p["v"], "تحويل رصيد": sum(b["v"] for b in sub), "تاريخ الدفع": p["d"], "الفرق": diff, "الحالة": "✅ اتحوّل"})
+                r.update(bank=p["v"], tr=sum(b["v"] for b in sub), pd=p["d"], rem=0.0, exact=True, diff=diff)
+        # ── المرحلة 2أ: الكشف السالب (خصم رجعي مثلاً) بيتخصم من الكشوف اللي بعده بدل ما يستنى دفعة ──
+        debts = []
+        for r in rows:
+            if r["exact"]:
+                continue
+            if r["rem"] < -0.005:
+                debts.append(r)
+            elif r["rem"] > 0.005 and debts:
+                for dr in debts:
+                    if dr["rem"] >= -0.005 or r["rem"] <= 0.005:
+                        continue
+                    a_ = min(r["rem"], -dr["rem"])
+                    r["rem"] -= a_
+                    dr["rem"] += a_
+                    r["absorbed"] = r.get("absorbed", 0.0) + a_
+                    r["note"] = f"اتخصم {r['absorbed']:,.2f} من كشف سالب ({dr['ref'][-8:]})"
+                    if abs(r["rem"]) <= 0.005:
+                        r["rem"] = 0.0
+                    if abs(dr["rem"]) <= 0.005:
+                        dr["rem"] = 0.0
+                        dr["note"] = "كشف سالب اتخصم بالكامل من الكشوف اللي بعده"
+        # ── المرحلة 2ب: توزيع الدفعات الباقية بالترتيب الزمني (الأقدم الأول) — الدفعة بتتوزّع بس على كشف عدّى عليه الفرق المعتاد ──
+        min_lag = MIN_LAG
+        pool = sorted([x for x in pays + bts if not x["used"]], key=lambda x: (x["d"], x["kind"] != "دفعة بنكية"))
+        for p in pool:
+            carry = p["v"]
+            for r in rows:
+                if r["exact"] or r["rem"] <= 0.005 or (p["d"] - r["d"]).days < min_lag or (p["d"] - r["d"]).days > MAX_LAG:
+                    continue
+                tol = max(2.0, abs(r["v"]) * 0.001)
+                take = min(carry, r["rem"])
+                if take <= 0:
+                    break
+                if p["kind"] == "دفعة بنكية":
+                    r["bank"] += take
+                else:
+                    r["tr"] += take
+                r["rem"] -= take
+                carry -= take
+                r["pd"] = p["d"]
+                r["n_pay"] += 1
+                if abs(r["rem"]) <= tol:
+                    r["rem"] = 0.0
+                if carry <= 0.005:
+                    break
+            if carry > 2.0:
+                orphans.append({"المتجر": sname, "التاريخ": p["d"], "النوع": p["kind"] + (" (باقي بعد التوزيع)" if carry < p["v"] - 0.005 else ""), "المبلغ": carry})
+            p["used"] = True
+        for r in rows:
+            exact = r["exact"]
+            if exact:
+                status = "✅ اتحوّل"
+            elif r["rem"] == 0.0 and r["n_pay"]:
+                status = "✅ اتحوّل"
+            elif r["rem"] == 0.0 and r["note"]:
+                status = "✅ اتسوّى بخصم كشف سالب"
+            elif r["rem"] < 0:
+                status = "➖ خصم لسه هيتسوّى من الكشوف الجاية"
+            elif r["n_pay"] and r["rem"] != 0.0:
+                status = "🟡 اتحوّل جزء"
             else:
-                out.append({"المتجر": sname, "الكشف": s["Reference Nr"], "تاريخ الكشف": s["d"], "قيمة الكشف": float(s["v"]),
-                            "دفعة بنكية": 0.0, "تحويل رصيد": 0.0, "تاريخ الدفع": None, "الفرق": 0.0, "الحالة": "⏳ لسه ماتحوّلش"})
-        for p in pays:
-            if not p["used"]:
-                orphans.append({"المتجر": sname, "التاريخ": p["d"], "النوع": "دفعة بنكية", "المبلغ": p["v"]})
-        for b in bts:
-            if not b["used"]:
-                orphans.append({"المتجر": sname, "التاريخ": b["d"], "النوع": "تحويل رصيد", "المبلغ": b["v"]})
-    res = pd.DataFrame(out, columns=cols)
-    # الميعاد المتوقع للكشوف اللي لسه ماتحوّلتش = تاريخ الكشف + الفرق المعتاد (الوسيط) بين الكشف والدفعة
-    import datetime as _dt
-    lags = [(r["تاريخ الدفع"] - r["تاريخ الكشف"]).days for _, r in res.iterrows() if r["تاريخ الدفع"] is not None and not pd.isna(r["تاريخ الدفع"])]
+                status = "⏳ لسه ماتحوّلش"
+            diff = r.get("diff", 0.0) if exact else (0.0 if status.startswith("✅") else 0.0)
+            out.append({"المتجر": sname, "الكشف": r["ref"], "تاريخ الكشف": r["d"], "قيمة الكشف": r["v"],
+                        "دفعة بنكية": r["bank"], "تحويل رصيد": r["tr"], "تاريخ الدفع": r["pd"], "الفرق": diff, "الحالة": status,
+                        "المتبقي": r["rem"], "_exact": exact, "_note": r["note"], "_n": r["n_pay"]})
+        for pp in pays:
+            if not pp["used"]:
+                orphans.append({"المتجر": sname, "التاريخ": pp["d"], "النوع": "دفعة بنكية", "المبلغ": pp["v"]})
+        for bb in bts:
+            if not bb["used"]:
+                orphans.append({"المتجر": sname, "التاريخ": bb["d"], "النوع": "تحويل رصيد", "المبلغ": bb["v"]})
+    res = pd.DataFrame(out, columns=cols + ["_exact", "_note", "_n"])
+    # الميعاد المتوقع للكشوف اللي لسه ماتحوّلتش = تاريخ الكشف + الفرق المعتاد (الوسيط) بين الكشف والدفعة (من المطابقات المباشرة بس)
+    lags = [(r["تاريخ الدفع"] - r["تاريخ الكشف"]).days for _, r in res.iterrows()
+            if r["_exact"] and r["تاريخ الدفع"] is not None and not pd.isna(r["تاريخ الدفع"])]
     lag = int(sorted(lags)[len(lags) // 2]) if lags else 8
     as_of = df["_d"].max()
     exp_dates, details = [], []
     for _, r in res.iterrows():
-        if r["الحالة"].startswith("✅"):
+        stt = str(r["الحالة"])
+        if stt.startswith("✅"):
             exp_dates.append(None)
-            d = f"اتحوّل {r['دفعة بنكية']:,.2f} بتاريخ {r['تاريخ الدفع']}"
-            if r["تحويل رصيد"]:
-                d += f" + تحويل رصيد {r['تحويل رصيد']:,.2f}"
-            details.append(d)
+            if r["_exact"]:
+                d_ = f"اتحوّل {r['دفعة بنكية']:,.2f} بتاريخ {r['تاريخ الدفع']}"
+                if r["تحويل رصيد"]:
+                    d_ += f" + تحويل رصيد {r['تحويل رصيد']:,.2f}"
+            elif r["_note"] and not r["_n"]:
+                d_ = r["_note"]
+            else:
+                d_ = f"اتسدّد على {int(r['_n'])} دفعة (موزّعة بالترتيب الزمني مع كشوف تانية): بنك {r['دفعة بنكية']:,.2f}" + (f" + تحويل رصيد {r['تحويل رصيد']:,.2f}" if r["تحويل رصيد"] else "") + f" — آخرها {r['تاريخ الدفع']}"
+            details.append(d_)
+        elif stt.startswith("➖"):
+            exp_dates.append(None)
+            d_ = f"خصم رجعي مفتوح: فاضل {abs(r['المتبقي']):,.2f} هيتخصم من الكشوف الجاية"
+            details.append(d_)
+        elif stt.startswith("🟡"):
+            exp_dates.append(None)
+            details.append(f"اتسدّد منه {r['دفعة بنكية'] + r['تحويل رصيد']:,.2f} وفاضل {r['المتبقي']:,.2f} (آخر دفعة {r['تاريخ الدفع']})")
         else:
             ex = r["تاريخ الكشف"] + _dt.timedelta(days=lag)
             exp_dates.append(ex)
@@ -6216,6 +6300,7 @@ def acct_noon_recon(fin):
             details.append(f"لسه ماتحوّلش — متوقع حوالي {ex}" + (" (متأخر عن الميعاد المعتاد ⚠️)" if late else ""))
     res["الميعاد المتوقع"] = exp_dates
     res["التفاصيل"] = details
+    res = res.drop(columns=["_exact", "_note", "_n"])
     res = res.sort_values(["المتجر", "تاريخ الكشف"], ascending=[True, False]).reset_index(drop=True)
     return res, pd.DataFrame(orphans)
 
