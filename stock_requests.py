@@ -527,6 +527,8 @@ def _noon_changes(fin, d_from=None, d_to=None, min_orders=20):
     if fin is None or fin.empty or "Transaction Type" not in fin.columns:
         return pd.DataFrame()
     u = fin[fin["Transaction Type"].astype(str) == "order_update"].copy()
+    if "Net Proceeds" in u.columns:                       # تعديل رسوم بس — المرتجعات (سعر المنتج بيتغيّر) مش داخلة
+        u = u[u["Net Proceeds"].abs() <= 0.01]
     if u.empty:
         return pd.DataFrame()
     td = pd.to_datetime(u["Transaction Date"], errors="coerce")
@@ -660,15 +662,95 @@ def _noon_changes_banner(ver=0, fin=None):
                                 "خصم المنتج": st.column_config.NumberColumn(format="%d")})
 
 
-def _noon_realloc(df):
-    """تعديلات الرسوم الرجعية (order_update من غير تغيير في سعر المنتج) بتتنقل لتاريخ الأوردر الأصلي — فالربحية تتوزع على شهر البيع مش شهر الكشف.
-    المرتجعات (اللي سعر المنتج فيها بيتغيّر) بتفضل على تاريخها."""
-    d = df.copy()
-    tt = d["Transaction Type"].astype(str)
-    od = pd.to_datetime(d.get("Order Date"), errors="coerce")
-    m = (tt == "order_update") & (d["Net Proceeds"].abs() <= 0.01) & od.notna()
-    d.loc[m, "Transaction Date"] = od[m].dt.strftime("%Y-%m-%d")
-    return d, int(m.sum())
+@st.cache_data(ttl=900, show_spinner=False)
+def _noon_updates_df(stores, d_from, d_to, ver=0):
+    """صفوف order_update بس (للفترة والمتاجر) من PostgreSQL — بدل تحميل الدفتر كله في الذاكرة (كان بيوقّع Streamlit Cloud)."""
+    import psycopg2
+    conn = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                            user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                            dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15, sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+    try:
+        cur = conn.cursor()
+        if not _SH.get("noon_fn"):
+            cur.execute(NOON_ACCT_NUM_SQL)
+            conn.commit()
+            _SH["noon_fn"] = True
+        cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", ("Noon_Finance_API",))
+        m = cur.fetchone()
+        if not m:
+            return None
+        table, headers, cols = m
+        col = {str(h).strip(): c for h, c in zip(headers, cols)}
+        want = ["Store", "Reference Nr", "Order Nr", "Item Nr", "Order Date", "Transaction Date", "Transaction Type", "Partner SKUs"] + list(calc.ACCT_FIN_NUM)
+        want = [h for h in want if h in col]
+        num = set(calc.ACCT_FIN_NUM)
+        sel = [('(CASE WHEN "%s" ~ \'^-?[0-9]+(\\.[0-9]+)?$\' THEN "%s"::double precision ELSE sheet_copy.acct_num("%s") END)' % (col[h], col[h], col[h]))
+               if h in num else ('COALESCE("%s", \'\')' % col[h]) for h in want]
+        where = ['"%s" = \'order_update\'' % col["Transaction Type"]]
+        prm = []
+        if d_from is not None:
+            where.append('left("%s", 10) >= %%s' % col["Transaction Date"])
+            prm.append(str(d_from))
+        if d_to is not None:
+            where.append('left("%s", 10) <= %%s' % col["Transaction Date"])
+            prm.append(str(d_to))
+        if stores:
+            where.append('"%s" = ANY(%%s)' % col["Store"])
+            prm.append(list(stores))
+        cur.execute("SELECT " + ", ".join(sel) + ' FROM sheet_copy."%s" WHERE ' % table + " AND ".join(where), prm)
+        return pd.DataFrame(cur.fetchall(), columns=want)
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _noon_period_df(stores, d_from, d_to, ver=0):
+    """صفوف الدفتر لفترة معينة من PostgreSQL، وتعديلات الرسوم الرجعية (order_update من غير تغيير في سعر المنتج) بتتحسب على تاريخ الأوردر الأصلي.
+    الفلترة جوه SQL — فبنحمّل صفوف الفترة بس مش الدفتر كله."""
+    import psycopg2
+    conn = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                            user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                            dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15, sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+    try:
+        cur = conn.cursor()
+        if not _SH.get("noon_fn"):
+            cur.execute(NOON_ACCT_NUM_SQL)
+            conn.commit()
+            _SH["noon_fn"] = True
+        cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", ("Noon_Finance_API",))
+        m = cur.fetchone()
+        if not m:
+            return None
+        table, headers, cols = m
+        hdr = [str(h).strip() for h in headers]
+        col = dict(zip(hdr, cols))
+        num = set(calc.ACCT_FIN_NUM)
+        nx = lambda h: ('(CASE WHEN "%s" ~ \'^-?[0-9]+(\\.[0-9]+)?$\' THEN "%s"::double precision ELSE sheet_copy.acct_num("%s") END)' % (col[h], col[h], col[h]))
+        eff = ("(CASE WHEN \"%s\" = 'order_update' AND abs(coalesce(%s, 0)) <= 0.01 AND btrim(coalesce(\"%s\", '')) <> '' "
+               "THEN left(btrim(\"%s\"), 10) ELSE left(btrim(coalesce(\"%s\", '')), 10) END)"
+               % (col["Transaction Type"], nx("Net Proceeds"), col["Order Date"], col["Order Date"], col["Transaction Date"]))
+        sel = []
+        for h in hdr:
+            if h == "Transaction Date":
+                sel.append(eff)
+            elif h in num:
+                sel.append(nx(h))
+            else:
+                sel.append('COALESCE("%s", \'\')' % col[h])
+        where, prm = [], []
+        if d_from is not None:
+            where.append(eff + " >= %s")
+            prm.append(str(d_from))
+        if d_to is not None:
+            where.append(eff + " <= %s")
+            prm.append(str(d_to))
+        if stores:
+            where.append('"%s" = ANY(%%s)' % col["Store"])
+            prm.append(list(stores))
+        cur.execute("SELECT " + ", ".join(sel) + ' FROM sheet_copy."%s"' % table + (" WHERE " + " AND ".join(where) if where else ""), prm)
+        return pd.DataFrame(cur.fetchall(), columns=hdr)
+    finally:
+        conn.close()
 
 
 def _pg_q(sql, params=None):
@@ -11194,9 +11276,17 @@ if st.session_state["nav_page"] == "tab_accts":
                             st.caption("تعديلات نون الرجعية على أوردرات قديمة (order_update). خصم كبير على منتج واحد في كشف واحد = غالباً تغيير عمولة بأثر رجعي. "
                                        "نون بتحطها تحت «إعانات الطلب» مش تحت العمولة.")
                             try:
-                                _cf = _fin_all if _fin_all is not None else _acct_load("Noon_Finance_API")
-                                if "Store" in _cf.columns and _sel:
-                                    _cf = _cf[_cf["Store"].isin(_sel)]
+                                _cf = None
+                                if _pg_enabled():
+                                    try:
+                                        _cf = _noon_updates_df(tuple(_sel) if _sel else None, _df_from, _df_to, _nver)
+                                    except Exception as _e2:
+                                        print("noon updates sql failed ->", _e2)
+                                        _cf = None
+                                if _cf is None:
+                                    _cf = _fin_all if _fin_all is not None else _acct_load("Noon_Finance_API")
+                                    if "Store" in _cf.columns and _sel:
+                                        _cf = _cf[_cf["Store"].isin(_sel)]
                                 _CH = _noon_changes(_cf, _df_from, _df_to)
                             except Exception as _e:
                                 _CH = None
@@ -11250,20 +11340,17 @@ if st.session_state["nav_page"] == "tab_accts":
                                                       "فالربحية تظهر على الشهر اللي اتباع فيه المنتج. (بيحمّل الدفتر كامل فبيبطّأ شوية)")
                             if _re_on:
                                 try:
-                                    if _fin_all is None:
-                                        _fin_all = _acct_load("Noon_Finance_API")
-                                    _f = _fin_all[_fin_all["Store"].isin(_sel)] if "Store" in _fin_all.columns and _sel else _fin_all
-                                    _f, _n_mv = _noon_realloc(_f)
-                                    if _ord_all is None:
-                                        _ord_all = _acct_load("Noon_Orders_API")
-                                    _o_ = _ord_all
-                                    if _o_ is not None and not _o_.empty and "Store" in _o_.columns and _sel:
-                                        _ord_all = _o_[_o_["Store"].isin(_sel)]
-                                    _lok = False
-                                    st.caption(f"📅 اتنقل {_n_mv:,} تعديل رجعي لتاريخ أوردره. ملحوظة: لو الأوردرات الأصلية أقدم من تاريخ بداية سحب الدفتر (مش في الدفتر)، "
-                                               "التعديل هيظهر في شهره من غير مبيعاتها — اسحب الأشهر دي الأول عشان الصورة تكمل.")
+                                    _f = _noon_period_df(tuple(_sel) if _sel else None, _df_from, _df_to, _nver)
+                                    if _f is None:
+                                        raise RuntimeError("دفتر نون مش موجود في PostgreSQL")
+                                    _parts = calc.acct_noon_profit_raw(_f, _df_from, _df_to, True)
+                                    _pf = calc.acct_noon_profit_finish(_parts, _p_cost, _p_ads if _use_ads else None, _vat_p, True, _noon_pg_order_items)
+                                    _sql_tot, _lok = None, False
+                                    st.caption("📅 التعديلات الرجعية محسوبة على تاريخ الأوردر الأصلي (من PostgreSQL، صفوف الفترة بس). ملحوظة: لو الأوردرات الأصلية أقدم من "
+                                               "بداية الدفتر، التعديل هيظهر في شهره من غير مبيعاتها — اسحب الأشهر دي الأول.")
                                 except Exception as _e:
                                     st.error(f"تعذّر توزيع التعديلات: {_e}")
+                                    _pf, _sql_tot, _lok = pd.DataFrame(), None, False
                             if _lok:
                                 try:
                                     _pp, _e_tot, _a_tot = _noon_light_profit(tuple(_sel) if _sel else None, _df_from, _df_to, _nver)
