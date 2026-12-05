@@ -573,7 +573,7 @@ def _noon_changes_orders(fin, ref, sku):
 _AR_MONTHS = ["", "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=10800, show_spinner=False)
 def _noon_changes_alert(ver=0, min_orders=20, months=6):
     """تنبيه تلقائي: تعديلات نون الرجعية (order_update) الكبيرة لكل شهر ومتجر ومنتج — محسوبة جوه PostgreSQL من غير تحميل الدفتر.
     بيرجّع قايمة [(شهر yyyy-mm, متجر, منتج, عدد أوردرات, إجمالي)] للخصومات بس، أحدث شهر الأول."""
@@ -617,7 +617,12 @@ def _noon_changes_banner(ver=0, fin=None):
     """فوق صفحة حسابات نون، من غير ما تختار أي عرض: لو في تعديل رجعي كبير يطلع تنبيه بالشهر والمتجر والمنتج والمبلغ."""
     try:
         if _pg_enabled():
-            rows = _noon_changes_alert(ver)
+            _k = f"_noon_chg_rows_{ver}"
+            if _k not in st.session_state:                  # مرة واحدة في الجلسة (مش كل تفاعل) — وبنقيس الوقت
+                _t0 = time.time()
+                st.session_state[_k] = _noon_changes_alert(ver)
+                st.session_state["_noon_chg_secs"] = time.time() - _t0
+            rows = st.session_state[_k]
         elif fin is not None and not fin.empty:
             ch = _noon_changes(fin)
             ch = ch[ch["الحالة"].str.startswith("🔴")] if not ch.empty else ch
@@ -646,6 +651,8 @@ def _noon_changes_banner(ver=0, fin=None):
         best = sorted(skus.items(), key=lambda kv: kv[1])[0]
         recs.append({"الشهر": ml, "المتجر": stc or "كل المتاجر", "الخصم الرجعي (ريال)": round(tot), "أوردرات": n,
                      "أكبر منتج": best[0], "خصم المنتج": round(best[1])})
+    if st.session_state.get("_noon_chg_secs", 0) > 1:
+        st.caption(f"⏱ حساب التنبيه أخد {st.session_state['_noon_chg_secs']:.1f} ث (مرة واحدة في الجلسة)")
     st.error("🔔 **نون عدّلت رسوم أوردرات قديمة بأثر رجعي** — الأكبر الأول (المبالغ شاملة الضريبة). افتح عرض «🔔 تعديلات رجعية» للتفاصيل واطلب من الدعم سبب التغيير.")
     st.dataframe(pd.DataFrame(recs), use_container_width=True, hide_index=True,
                  column_config={"الخصم الرجعي (ريال)": st.column_config.NumberColumn(format="%d"),
