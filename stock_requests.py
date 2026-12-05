@@ -704,6 +704,77 @@ def _noon_updates_df(stores, d_from, d_to, ver=0):
 
 
 @st.cache_data(ttl=900, show_spinner=False)
+def _noon_light_profit_re(stores, d_from, d_to, ver=0):
+    """زي _noon_light_profit بس التعديلات الرجعية (order_update من غير تغيير في سعر المنتج) محسوبة على تاريخ الأوردر الأصلي.
+    كله تجميع جوه PostgreSQL (جدول مؤقت على السيرفر) — مفيش صفوف بتتحمّل في الذاكرة، فالسنة كاملة عادي."""
+    import psycopg2
+    conn = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                            user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                            dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15, sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+    try:
+        cur = conn.cursor()
+        if not _SH.get("noon_fn"):
+            cur.execute(NOON_ACCT_NUM_SQL)
+            conn.commit()
+            _SH["noon_fn"] = True
+        cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", ("Noon_Finance_API",))
+        m = cur.fetchone()
+        if not m:
+            raise RuntimeError("دفتر نون مش موجود في PostgreSQL")
+        table, headers, cols = m
+        col = {str(h).strip(): c for h, c in zip(headers, cols)}
+        q = lambda h: '"%s"' % col[h]
+        nx = lambda h: ('(CASE WHEN %s ~ \'^-?[0-9]+(\\.[0-9]+)?$\' THEN %s::double precision ELSE sheet_copy.acct_num(%s) END)' % (q(h), q(h), q(h)))
+        ttx = "lower(btrim(coalesce(%s, '')))" % q("Transaction Type")
+        eff = ("(CASE WHEN %s = 'order_update' AND abs(coalesce(%s, 0)) <= 0.01 AND btrim(coalesce(%s, '')) <> '' "
+               "THEN left(btrim(%s), 10) ELSE left(btrim(coalesce(%s, '')), 10) END)" % (ttx, nx("Net Proceeds"), q("Order Date"), q("Order Date"), q("Transaction Date")))
+        where, prm = [], []
+        if d_from is not None:
+            where.append(eff + " >= %s")
+            prm.append(str(d_from))
+        if d_to is not None:
+            where.append(eff + " <= %s")
+            prm.append(str(d_to))
+        if stores:
+            where.append(q("Store") + " = ANY(%s)")
+            prm.append(list(stores))
+        cur.execute(
+            "CREATE TEMP TABLE _b ON COMMIT PRESERVE ROWS AS SELECT " + ttx + " AS tt, btrim(coalesce(" + q("Item Nr") + ", '')) AS item, "
+            "btrim(coalesce(" + q("SKUs") + ", '')) AS skus, coalesce(" + q("Title") + ", '') AS title, coalesce(" + q("Partner SKUs") + ", '') AS psku, "
+            "btrim(coalesce(" + q("Order Nr") + ", '')) AS on_, " + nx("Net Proceeds") + " AS net, "
+            "(" + nx("Referral Fee including VAT") + " + " + nx("Fullfilment & Logistics Fees including VAT") + " + " + nx("Other Order Fees including VAT") + " + " + nx("Non-Order Fees including VAT") + ") AS fee, "
+            "(" + nx("Order Subsidies including VAT") + " + " + nx("Non-Order Subsidies including VAT") + ") AS sub, " + nx("Order Subsidies including VAT") + " AS osub, "
+            + nx("Total") + " AS tot FROM sheet_copy.\"" + table + "\" WHERE " + " AND ".join(where or ["true"]), prm)
+        cur.execute("SELECT coalesce(sum(tot) FILTER (WHERE tt IN ('order','order_update','statement_fee')), 0), coalesce(sum(tot) FILTER (WHERE tt = 'statement_fee'), 0) FROM _b")
+        earn_tot, ads_tot = (float(x) for x in cur.fetchone())
+        cur.execute("SELECT skus AS \"SKU\", min(title) AS \"المنتج\", min(psku) AS \"Partner SKU\", sum((net > 0)::int) AS \"مبيع\", "
+                    "sum((tt = 'order_update' AND net < 0)::int) AS \"مرتجع\", sum(net) AS \"صافي المبيعات\", sum(CASE WHEN net > 0 THEN net ELSE 0 END) AS \"_بيع\", "
+                    "sum(fee) AS \"الرسوم\", sum(sub) AS \"دعم\", sum(tot) AS \"الصافي بعد الرسوم\" FROM _b "
+                    "WHERE tt IN ('order','order_update') AND item <> '' AND skus <> '' GROUP BY skus")
+        gc = [d[0] for d in cur.description]
+        g = pd.DataFrame(cur.fetchall(), columns=gc)
+        if g.empty:
+            return None, earn_tot, ads_tot
+        for c_ in g.columns:
+            if c_ not in ("SKU", "المنتج", "Partner SKU"):
+                g[c_] = pd.to_numeric(g[c_]).astype(int) if c_ in ("مبيع", "مرتجع") else pd.to_numeric(g[c_]).astype(float).round(6)
+        cur.execute("SELECT on_, sum(tot), sum(osub) FROM _b WHERE tt IN ('order','order_update') AND skus = '' AND on_ <> '' GROUP BY on_")
+        orr = cur.fetchall()
+        o_tot = o_sub = im = None
+        if orr:
+            o_tot = pd.Series([float(r[1]) for r in orr], index=[r[0] for r in orr])
+            o_sub = pd.Series([float(r[2]) for r in orr], index=[r[0] for r in orr])
+            o_tot.index.name = o_sub.index.name = "_on"
+            cur.execute("SELECT DISTINCT ON (on_, item) on_, skus FROM _b WHERE tt IN ('order','order_update') AND item <> '' AND skus <> '' "
+                        "AND on_ IN (SELECT on_ FROM _b WHERE tt IN ('order','order_update') AND skus = '' AND on_ <> '')")
+            im = pd.DataFrame(cur.fetchall(), columns=["_on", "SKUs"])
+            im = im[im["_on"].isin(o_tot.index)].reset_index(drop=True)
+        return (g, o_tot, o_sub, im), earn_tot, ads_tot
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=900, show_spinner=False)
 def _noon_period_df(stores, d_from, d_to, ver=0):
     """صفوف الدفتر لفترة معينة من PostgreSQL، وتعديلات الرسوم الرجعية (order_update من غير تغيير في سعر المنتج) بتتحسب على تاريخ الأوردر الأصلي.
     الفلترة جوه SQL — فبنحمّل صفوف الفترة بس مش الدفتر كله."""
@@ -11340,13 +11411,10 @@ if st.session_state["nav_page"] == "tab_accts":
                                                       "فالربحية تظهر على الشهر اللي اتباع فيه المنتج. (بيحمّل الدفتر كامل فبيبطّأ شوية)")
                             if _re_on:
                                 try:
-                                    _f = _noon_period_df(tuple(_sel) if _sel else None, _df_from, _df_to, _nver)
-                                    if _f is None:
-                                        raise RuntimeError("دفتر نون مش موجود في PostgreSQL")
-                                    _parts = calc.acct_noon_profit_raw(_f, _df_from, _df_to, True)
-                                    _pf = calc.acct_noon_profit_finish(_parts, _p_cost, _p_ads if _use_ads else None, _vat_p, True, _noon_pg_order_items)
-                                    _sql_tot, _lok = None, False
-                                    st.caption("📅 التعديلات الرجعية محسوبة على تاريخ الأوردر الأصلي (من PostgreSQL، صفوف الفترة بس). ملحوظة: لو الأوردرات الأصلية أقدم من "
+                                    _pp, _e_tot, _a_tot = _noon_light_profit_re(tuple(_sel) if _sel else None, _df_from, _df_to, _nver)
+                                    _pf = calc.acct_noon_profit_finish(_pp, _p_cost, _p_ads if _use_ads else None, _vat_p, True, _noon_pg_order_items)
+                                    _sql_tot, _lok = (_e_tot, _a_tot), False
+                                    st.caption("📅 التعديلات الرجعية محسوبة على تاريخ الأوردر الأصلي — كله جوه PostgreSQL (من غير تحميل صفوف). ملحوظة: لو الأوردرات الأصلية أقدم من "
                                                "بداية الدفتر، التعديل هيظهر في شهره من غير مبيعاتها — اسحب الأشهر دي الأول.")
                                 except Exception as _e:
                                     st.error(f"تعذّر توزيع التعديلات: {_e}")
