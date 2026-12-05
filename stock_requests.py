@@ -10899,7 +10899,7 @@ if st.session_state["nav_page"] == "tab_accts":
                 _nver = st.session_state.get("acct_noon_ver", 0)
                 _nv0 = str(st.session_state.get("acct_noon_view", ""))
                 _lmeta = None
-                if _pg_enabled() and hasattr(calc, "acct_noon_brk_labels") and (_nv0 == "" or _nv0.startswith(("📊", "🧾", "📦", "📅", "💹", "🆕", "🏷️", "⏳", "🧮"))):
+                if _pg_enabled() and hasattr(calc, "acct_noon_brk_labels") and (_nv0 == "" or _nv0.startswith(("📊", "🧾", "📦", "📅", "💹", "🆕", "🏷️", "⏳", "🧮", "🔔"))):
                     # عرض «ملخص زي نون»: بيتحسب جوه PostgreSQL من غير ما نحمّل الدفتر كله (لو فشل بنرجع للطريقة القديمة)
                     try:
                         _lmeta = _noon_light_meta(_nver)
@@ -11014,7 +11014,7 @@ if st.session_state["nav_page"] == "tab_accts":
                         st.caption((f"الرصيد = المستحق (شامل الضريبة {_k['earned']:,.0f}) − المدفوع = {_bal:,.0f} " if _vk > 1 else f"الرصيد = المستحق − المدفوع = {_bal:,.0f} ") +
                                    f"({'مدفوع أكتر من المستحق في الفترة دي — غالباً رصيد من قبل 1/10' if _bal < 0 else 'لسه مستحق لك'}). "
                                    f"ملحوظة: بيان الفترة من تاريخ أول كشف تم سحبه فقط.")
-                        _sub = st.radio("العرض", ["📊 ملخص زي نون", "💹 ربحية المنتجات", "🆕 آخر أوردر", "🏷️ العمولة والتوصيل", "🧾 الكشوف والدفعات", "🧮 تسوية الكشوف والدفعات", "📦 حسب الصنف (SKU)", "📅 يومي", "⏳ اتسلّمت ولسه ماظهرتش", "📄 كل الصفوف"],
+                        _sub = st.radio("العرض", ["📊 ملخص زي نون", "💹 ربحية المنتجات", "🆕 آخر أوردر", "🏷️ العمولة والتوصيل", "🧾 الكشوف والدفعات", "🧮 تسوية الكشوف والدفعات", "🔔 تعديلات رجعية", "📦 حسب الصنف (SKU)", "📅 يومي", "⏳ اتسلّمت ولسه ماظهرتش", "📄 كل الصفوف"],
                                         horizontal=True, key="acct_noon_view", label_visibility="collapsed")
                         if _sub.startswith("📊"):
                             _stm_all = _S["statements"]
@@ -11038,6 +11038,34 @@ if st.session_state["nav_page"] == "tab_accts":
                             except Exception:
                                 st.dataframe(_bd, use_container_width=True, hide_index=True, column_config={"القيمة": st.column_config.NumberColumn("القيمة", format="%.2f")})
                             st.caption("الأرقام بتطابق كشوف نون في كل البنود تقريباً (فروق بسيطة بالقروش). نون بتفصل «عودة التالفة» عن «إدارية للإرجاع» لكن التقرير بيدمجهم في عمود واحد، فهنا سطر واحد.")
+                        elif _sub.startswith("🔔"):
+                            st.caption("تعديلات نون الرجعية على أوردرات قديمة (order_update). خصم كبير على منتج واحد في كشف واحد = غالباً تغيير عمولة بأثر رجعي. "
+                                       "نون بتحطها تحت «إعانات الطلب» مش تحت العمولة.")
+                            try:
+                                _cf = _fin_all if _fin_all is not None else _acct_load("Noon_Finance_API")
+                                if "Store" in _cf.columns and _sel:
+                                    _cf = _cf[_cf["Store"].isin(_sel)]
+                                _CH = calc.acct_noon_changes(_cf, _df_from, _df_to)
+                            except Exception as _e:
+                                _CH = None
+                                st.error(f"تعذّر قراءة التعديلات: {_e}")
+                            if _CH is None:
+                                pass
+                            elif _CH.empty:
+                                st.success("مفيش تعديلات رجعية في الفترة ✅")
+                            else:
+                                _bad = _CH[_CH["الحالة"].str.startswith("🔴")]
+                                _good = _CH[_CH["الحالة"].str.startswith("🟢")]
+                                _cc = st.columns(3)
+                                _kc(_cc[0], "🔴 تعديلات رجعية (خصم)", _m(float(_bad["الإجمالي"].sum())), "out", sub=f"{len(_bad)} تعديل · {int(_bad['أوردرات'].sum()):,} أوردر")
+                                _kc(_cc[1], "🟢 تعديلات رجعية (رجوع)", _m(float(_good["الإجمالي"].sum())), "in", sub=f"{len(_good)} تعديل · {int(_good['أوردرات'].sum()):,} أوردر")
+                                _kc(_cc[2], "الصافي (شامل الضريبة)", _m(float(_CH["الإجمالي"].sum())), "in" if _CH["الإجمالي"].sum() >= 0 else "out")
+                                st.dataframe(_CH, use_container_width=True, hide_index=True, column_config=_acct_fmt(_CH))
+                                _opts = [f"{r['الكشف']} | {r['المنتج (Partner SKU)']} | {r['أوردرات']} أوردر | {r['الإجمالي']:,.0f}" for _, r in _bad.head(30).iterrows()]
+                                if _opts:
+                                    _pk = st.selectbox("أوردرات تعديل معيّن (للإكسيل اللي يتبعت لدعم نون)", _opts, key="acct_noon_chg_pick")
+                                    _rf, _sk = [x.strip() for x in _pk.split("|")[:2]]
+                                    _lazy_excel("acct_noon_chg_dl", lambda: calc.acct_noon_changes_orders(_cf, _rf, _sk), f"noon_changes_{file_timestamp()}.xlsx")
                         elif _sub.startswith("💹"):
                             _use_ads = False   # الإعلانات بتتحسب في «إعلانات ورسوم برا المنتجات» — الخصم التاني كان بيكرّرها
                             _ads_m = {}

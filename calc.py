@@ -5727,6 +5727,56 @@ def acct_rows_to_df(raw):
     return df
 
 
+def acct_noon_changes(fin, d_from=None, d_to=None, min_orders=20):
+    """تعديلات نون الرجعية (order_update): لكل كشف + منتج → عدد الأوردرات وإجمالي الخصم/الرجوع.
+    الخصم الكبير على منتج واحد في كشف واحد = غالباً تغيير عمولة بأثر رجعي."""
+    import pandas as pd
+    if fin is None or fin.empty or "Transaction Type" not in fin.columns:
+        return pd.DataFrame()
+    u = fin[fin["Transaction Type"].astype(str) == "order_update"].copy()
+    if u.empty:
+        return pd.DataFrame()
+    td = pd.to_datetime(u["Transaction Date"], errors="coerce")
+    od = pd.to_datetime(u.get("Order Date"), errors="coerce")
+    if d_from is not None:
+        u = u[td.dt.date >= d_from]
+        td, od = td.loc[u.index], od.loc[u.index]
+    if d_to is not None:
+        u = u[td.dt.date <= d_to]
+        td, od = td.loc[u.index], od.loc[u.index]
+    if u.empty:
+        return pd.DataFrame()
+    u["_td"], u["_od"] = td, od
+    u["_sku"] = u.get("Partner SKUs", "").astype(str).replace({"nan": "", "None": ""})
+    g = u.groupby(["Reference Nr", "_sku"], dropna=False).agg(
+        التاريخ=("_td", "max"), أوردرات=("Order Nr", "nunique"), أسطر=("Total", "size"),
+        أقدم_أوردر=("_od", "min"), أحدث_أوردر=("_od", "max"),
+        رسوم_الإحالة=("Referral Fee including VAT", "sum"), رسوم_الشحن=("Fullfilment & Logistics Fees including VAT", "sum"),
+        إعانات_الطلب=("Order Subsidies including VAT", "sum"), الإجمالي=("Total", "sum")).reset_index()
+    g["متوسط_للأوردر"] = (g["الإجمالي"] / g["أوردرات"].where(g["أوردرات"] > 0, 1)).round(2)
+    g["رجعي_يوم"] = (g["التاريخ"] - g["أقدم_أوردر"]).dt.days
+    g["الحالة"] = ""
+    big = g["أوردرات"] >= min_orders
+    g.loc[big & (g["الإجمالي"] < 0), "الحالة"] = "🔴 تعديل رجعي (خصم)"
+    g.loc[big & (g["الإجمالي"] > 0), "الحالة"] = "🟢 تعديل رجعي (رجوع)"
+    g = g.rename(columns={"Reference Nr": "الكشف", "_sku": "المنتج (Partner SKU)"})
+    for c in ("التاريخ", "أقدم_أوردر", "أحدث_أوردر"):
+        g[c] = g[c].dt.date
+    for c in ("رسوم_الإحالة", "رسوم_الشحن", "إعانات_الطلب", "الإجمالي"):
+        g[c] = g[c].round(2)
+    return g.sort_values("الإجمالي").reset_index(drop=True)
+
+
+def acct_noon_changes_orders(fin, ref, sku):
+    """أوردرات تعديل واحد (كشف + منتج) — للإكسيل اللي يتبعت لدعم نون."""
+    import pandas as pd
+    u = fin[(fin["Transaction Type"].astype(str) == "order_update") & (fin["Reference Nr"].astype(str) == str(ref)) &
+            (fin.get("Partner SKUs", "").astype(str) == str(sku))]
+    cols = [c for c in ("Order Nr", "Item Nr", "Order Date", "Transaction Date", "Referral Fee including VAT",
+                        "Fullfilment & Logistics Fees including VAT", "Order Subsidies including VAT", "Total") if c in u.columns]
+    return u[cols].reset_index(drop=True)
+
+
 def acct_noon_summary(fin, d_from=None, d_to=None):
     """يلخّص دفتر المالية (DataFrame لمتجر واحد أو أكتر). يرجع dict فيه الإجماليات والجداول."""
     import pandas as pd
