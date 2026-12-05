@@ -574,7 +574,7 @@ _AR_MONTHS = ["", "يناير", "فبراير", "مارس", "أبريل", "ما�
 
 
 @st.cache_data(ttl=10800, show_spinner=False)
-def _noon_changes_alert(ver=0, min_orders=20, months=6):
+def _noon_changes_alert(ver=0, min_orders=20, months=12):
     """تنبيه تلقائي: تعديلات نون الرجعية (order_update) الكبيرة لكل شهر ومتجر ومنتج — محسوبة جوه PostgreSQL من غير تحميل الدفتر.
     بيرجّع قايمة [(شهر yyyy-mm, متجر, منتج, عدد أوردرات, إجمالي)] للخصومات بس، أحدث شهر الأول."""
     import psycopg2
@@ -658,6 +658,17 @@ def _noon_changes_banner(ver=0, fin=None):
                  column_config={"الخصم الرجعي (ريال)": st.column_config.NumberColumn(format="%d"),
                                 "أوردرات": st.column_config.NumberColumn(format="%d"),
                                 "خصم المنتج": st.column_config.NumberColumn(format="%d")})
+
+
+def _noon_realloc(df):
+    """تعديلات الرسوم الرجعية (order_update من غير تغيير في سعر المنتج) بتتنقل لتاريخ الأوردر الأصلي — فالربحية تتوزع على شهر البيع مش شهر الكشف.
+    المرتجعات (اللي سعر المنتج فيها بيتغيّر) بتفضل على تاريخها."""
+    d = df.copy()
+    tt = d["Transaction Type"].astype(str)
+    od = pd.to_datetime(d.get("Order Date"), errors="coerce")
+    m = (tt == "order_update") & (d["Net Proceeds"].abs() <= 0.01) & od.notna()
+    d.loc[m, "Transaction Date"] = od[m].dt.strftime("%Y-%m-%d")
+    return d, int(m.sum())
 
 
 def _pg_q(sql, params=None):
@@ -11077,7 +11088,7 @@ if st.session_state["nav_page"] == "tab_accts":
                     else:
                         _dmin = pd.to_datetime(_fin_all["Transaction Date"], errors="coerce").dt.date.min()
                         _dmax = pd.to_datetime(_fin_all["Transaction Date"], errors="coerce").dt.date.max()
-                    _df_from = _c2.date_input("من (تاريخ المعاملة)", value=_dmin, min_value=_dmin, max_value=_dmax, key="acct_noon_from")
+                    _df_from = _c2.date_input("من (تاريخ المعاملة)", value=max(_dmin, _dmax - timedelta(days=62)), min_value=_dmin, max_value=_dmax, key="acct_noon_from")
                     _df_to = _c3.date_input("إلى", value=_dmax, min_value=_dmin, max_value=_dmax, key="acct_noon_to")
                     _f = None if _lmeta is not None else (_fin_all[_fin_all["Store"].isin(_sel)] if "Store" in _fin_all.columns and _sel else _fin_all)
                     _o = _ord_all
@@ -11234,6 +11245,25 @@ if st.session_state["nav_page"] == "tab_accts":
                             _vat_p = calc.NOON_VAT if st.checkbox("🧾 بدون ضريبة 15% (العمولة والتوصيل والصافي ÷ 1.15)", value=True, key="acct_noon_p_vat",
                                                                   help="دفتر نون بيعرض كل الأرقام شاملة الضريبة. التفعيل بيقسمها على 1.15 عشان الربح يتحسب بدون الضريبة.") else 1.0
                             _pf, _sql_tot = None, None
+                            _re_on = st.checkbox("📅 وزّع التعديلات الرجعية على شهر الأوردر", value=False, key="acct_noon_p_realloc",
+                                                 help="نون بتعدّل رسوم أوردرات قديمة (زي زيادة العمولة) وبتسجّلها في تاريخ الكشف. التفعيل بينقل التعديل لتاريخ الأوردر الأصلي، "
+                                                      "فالربحية تظهر على الشهر اللي اتباع فيه المنتج. (بيحمّل الدفتر كامل فبيبطّأ شوية)")
+                            if _re_on:
+                                try:
+                                    if _fin_all is None:
+                                        _fin_all = _acct_load("Noon_Finance_API")
+                                    _f = _fin_all[_fin_all["Store"].isin(_sel)] if "Store" in _fin_all.columns and _sel else _fin_all
+                                    _f, _n_mv = _noon_realloc(_f)
+                                    if _ord_all is None:
+                                        _ord_all = _acct_load("Noon_Orders_API")
+                                    _o_ = _ord_all
+                                    if _o_ is not None and not _o_.empty and "Store" in _o_.columns and _sel:
+                                        _ord_all = _o_[_o_["Store"].isin(_sel)]
+                                    _lok = False
+                                    st.caption(f"📅 اتنقل {_n_mv:,} تعديل رجعي لتاريخ أوردره. ملحوظة: لو الأوردرات الأصلية أقدم من تاريخ بداية سحب الدفتر (مش في الدفتر)، "
+                                               "التعديل هيظهر في شهره من غير مبيعاتها — اسحب الأشهر دي الأول عشان الصورة تكمل.")
+                                except Exception as _e:
+                                    st.error(f"تعذّر توزيع التعديلات: {_e}")
                             if _lok:
                                 try:
                                     _pp, _e_tot, _a_tot = _noon_light_profit(tuple(_sel) if _sel else None, _df_from, _df_to, _nver)
