@@ -520,6 +520,123 @@ import acct_sql as _asql
 globals().update({_k: _v for _k, _v in vars(_asql).items() if _k.startswith("NOON_") or _k in ("_N_TYPED", "_nt", "_EARN")})
 
 
+def _noon_changes(fin, d_from=None, d_to=None, min_orders=20):
+    """تعديلات نون الرجعية (order_update): لكل كشف + منتج → عدد الأوردرات وإجمالي الخصم/الرجوع.
+    الخصم الكبير على منتج واحد في كشف واحد = غالباً تغيير عمولة بأثر رجعي."""
+    import pandas as pd
+    if fin is None or fin.empty or "Transaction Type" not in fin.columns:
+        return pd.DataFrame()
+    u = fin[fin["Transaction Type"].astype(str) == "order_update"].copy()
+    if u.empty:
+        return pd.DataFrame()
+    td = pd.to_datetime(u["Transaction Date"], errors="coerce")
+    od = pd.to_datetime(u.get("Order Date"), errors="coerce")
+    if d_from is not None:
+        u = u[td.dt.date >= d_from]
+        td, od = td.loc[u.index], od.loc[u.index]
+    if d_to is not None:
+        u = u[td.dt.date <= d_to]
+        td, od = td.loc[u.index], od.loc[u.index]
+    if u.empty:
+        return pd.DataFrame()
+    u["_td"], u["_od"] = td, od
+    u["_sku"] = u.get("Partner SKUs", "").astype(str).replace({"nan": "", "None": ""})
+    g = u.groupby(["Reference Nr", "_sku"], dropna=False).agg(
+        التاريخ=("_td", "max"), أوردرات=("Order Nr", "nunique"), أسطر=("Total", "size"),
+        أقدم_أوردر=("_od", "min"), أحدث_أوردر=("_od", "max"),
+        رسوم_الإحالة=("Referral Fee including VAT", "sum"), رسوم_الشحن=("Fullfilment & Logistics Fees including VAT", "sum"),
+        إعانات_الطلب=("Order Subsidies including VAT", "sum"), الإجمالي=("Total", "sum")).reset_index()
+    g["متوسط_للأوردر"] = (g["الإجمالي"] / g["أوردرات"].where(g["أوردرات"] > 0, 1)).round(2)
+    g["رجعي_يوم"] = (g["التاريخ"] - g["أقدم_أوردر"]).dt.days
+    g["الحالة"] = ""
+    big = g["أوردرات"] >= min_orders
+    g.loc[big & (g["الإجمالي"] < 0), "الحالة"] = "🔴 تعديل رجعي (خصم)"
+    g.loc[big & (g["الإجمالي"] > 0), "الحالة"] = "🟢 تعديل رجعي (رجوع)"
+    g = g.rename(columns={"Reference Nr": "الكشف", "_sku": "المنتج (Partner SKU)"})
+    for c in ("التاريخ", "أقدم_أوردر", "أحدث_أوردر"):
+        g[c] = g[c].dt.date
+    for c in ("رسوم_الإحالة", "رسوم_الشحن", "إعانات_الطلب", "الإجمالي"):
+        g[c] = g[c].round(2)
+    return g.sort_values("الإجمالي").reset_index(drop=True)
+
+
+def _noon_changes_orders(fin, ref, sku):
+    """أوردرات تعديل واحد (كشف + منتج) — للإكسيل اللي يتبعت لدعم نون."""
+    import pandas as pd
+    u = fin[(fin["Transaction Type"].astype(str) == "order_update") & (fin["Reference Nr"].astype(str) == str(ref)) &
+            (fin.get("Partner SKUs", "").astype(str) == str(sku))]
+    cols = [c for c in ("Order Nr", "Item Nr", "Order Date", "Transaction Date", "Referral Fee including VAT",
+                        "Fullfilment & Logistics Fees including VAT", "Order Subsidies including VAT", "Total") if c in u.columns]
+    return u[cols].reset_index(drop=True)
+
+
+_AR_MONTHS = ["", "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _noon_changes_alert(ver=0, min_orders=20, months=6):
+    """تنبيه تلقائي: تعديلات نون الرجعية (order_update) الكبيرة لكل شهر ومتجر ومنتج — محسوبة جوه PostgreSQL من غير تحميل الدفتر.
+    بيرجّع قايمة [(شهر yyyy-mm, متجر, منتج, عدد أوردرات, إجمالي)] للخصومات بس، أحدث شهر الأول."""
+    import psycopg2
+    conn = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                            user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                            dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15, sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+    try:
+        cur = conn.cursor()
+        if not _SH.get("noon_fn"):
+            cur.execute(NOON_ACCT_NUM_SQL)
+            conn.commit()
+            _SH["noon_fn"] = True
+        cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", ("Noon_Finance_API",))
+        m = cur.fetchone()
+        if not m:
+            return []
+        table, headers, cols = m
+        col = {str(h).strip(): c for h, c in zip(headers, cols)}
+        need = ("Store", "Transaction Type", "Transaction Date", "Partner SKUs", "Order Nr", "Total")
+        if any(k not in col for k in need):
+            return []
+        q = lambda h: '"%s"' % col[h]
+        tot = '(CASE WHEN %s ~ \'^-?[0-9]+(\\.[0-9]+)?$\' THEN %s::double precision ELSE sheet_copy.acct_num(%s) END)' % (q("Total"), q("Total"), q("Total"))
+        sql = ('SELECT left(%s, 7) AS m, %s AS store, %s AS sku, count(DISTINCT %s) AS n, sum(%s) AS tot FROM sheet_copy."%s" '
+               "WHERE %s = 'order_update' AND left(%s, 7) >= to_char(now() - interval '%d months', 'YYYY-MM') "
+               "GROUP BY 1, 2, 3 HAVING count(DISTINCT %s) >= %d AND sum(%s) < 0 ORDER BY 1 DESC, 5 ASC"
+               ) % (q("Transaction Date"), q("Store"), q("Partner SKUs"), q("Order Nr"), tot, table,
+                    q("Transaction Type"), q("Transaction Date"), int(months), q("Order Nr"), int(min_orders), tot)
+        cur.execute(sql)
+        return [(r[0], r[1], r[2], int(r[3]), float(r[4])) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def _noon_changes_banner(ver=0, fin=None):
+    """فوق صفحة حسابات نون، من غير ما تختار أي عرض: لو في تعديل رجعي كبير يطلع تنبيه بالشهر والمتجر والمنتج والمبلغ."""
+    try:
+        if _pg_enabled():
+            rows = _noon_changes_alert(ver)
+        elif fin is not None and not fin.empty:
+            ch = _noon_changes(fin)
+            ch = ch[ch["الحالة"].str.startswith("🔴")] if not ch.empty else ch
+            rows = [(str(r["التاريخ"])[:7], "", r["المنتج (Partner SKU)"], int(r["أوردرات"]), float(r["الإجمالي"])) for _, r in ch.iterrows()]
+        else:
+            rows = []
+    except Exception as _e:
+        print("noon changes alert failed ->", _e)
+        rows = []
+    if not rows:
+        return
+    lines = []
+    for mth, stc, sku, n, tot in rows[:6]:
+        try:
+            y, mo = mth.split("-")
+            ml = f"{_AR_MONTHS[int(mo)]} {y}"
+        except Exception:
+            ml = mth
+        lines.append(f"• **{ml}** · المتجر **{stc or 'كل المتاجر'}** · المنتج `{sku}`: خصم رجعي **{tot:,.0f}** ريال (شامل الضريبة) على **{n:,}** أوردر")
+    st.error("🔔 **نون عدّلت رسوم أوردرات قديمة بأثر رجعي:**\n\n" + "\n".join(lines) +
+             "\n\nافتح عرض **🔔 تعديلات رجعية** تحت للتفاصيل، واطلب من الدعم سبب التغيير.")
+
+
 def _pg_q(sql, params=None):
     """بينفّذ استعلام على PostgreSQL ويرجّع (أسماء الأعمدة، الصفوف). أي خطأ بيطلع للي ناداه (اللي بيرجع للطريقة القديمة)."""
     import psycopg2
@@ -10929,6 +11046,7 @@ if st.session_state["nav_page"] == "tab_accts":
                         _stores = _lmeta["stores"]
                     else:
                         _stores = sorted({x for x in _fin_all.get("Store", pd.Series(dtype=str)).astype(str) if x}) or [""]
+                    _noon_changes_banner(_nver, _fin_all)
                     _c1, _c2, _c3 = st.columns([2, 1, 1])
                     _sel = _c1.multiselect("المتجر | Store", _stores, default=_stores, key="acct_noon_stores")
                     if _lmeta is not None:
@@ -11045,7 +11163,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                 _cf = _fin_all if _fin_all is not None else _acct_load("Noon_Finance_API")
                                 if "Store" in _cf.columns and _sel:
                                     _cf = _cf[_cf["Store"].isin(_sel)]
-                                _CH = calc.acct_noon_changes(_cf, _df_from, _df_to)
+                                _CH = _noon_changes(_cf, _df_from, _df_to)
                             except Exception as _e:
                                 _CH = None
                                 st.error(f"تعذّر قراءة التعديلات: {_e}")
@@ -11065,7 +11183,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                 if _opts:
                                     _pk = st.selectbox("أوردرات تعديل معيّن (للإكسيل اللي يتبعت لدعم نون)", _opts, key="acct_noon_chg_pick")
                                     _rf, _sk = [x.strip() for x in _pk.split("|")[:2]]
-                                    _lazy_excel("acct_noon_chg_dl", lambda: calc.acct_noon_changes_orders(_cf, _rf, _sk), f"noon_changes_{file_timestamp()}.xlsx")
+                                    _lazy_excel("acct_noon_chg_dl", lambda: _noon_changes_orders(_cf, _rf, _sk), f"noon_changes_{file_timestamp()}.xlsx")
                         elif _sub.startswith("💹"):
                             _use_ads = False   # الإعلانات بتتحسب في «إعلانات ورسوم برا المنتجات» — الخصم التاني كان بيكرّرها
                             _ads_m = {}
