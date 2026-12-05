@@ -625,15 +625,24 @@ def _noon_changes_banner(ver=0, fin=None):
         rows = []
     if not rows:
         return
+    g = {}                                                    # (شهر، متجر) → [إجمالي، أوردرات، {منتج: مبلغ}]
+    for mth, stc, sku, n, tot in rows:
+        e = g.setdefault((mth, stc or ""), [0.0, 0, {}])
+        e[0] += tot
+        e[1] += n
+        e[2][sku or "—"] = e[2].get(sku or "—", 0.0) + tot
+    top = sorted(g.items(), key=lambda kv: kv[1][0])[:8]       # الأكبر خصماً الأول
     lines = []
-    for mth, stc, sku, n, tot in rows[:6]:
+    for (mth, stc), (tot, n, skus) in top:
         try:
             y, mo = mth.split("-")
             ml = f"{_AR_MONTHS[int(mo)]} {y}"
         except Exception:
             ml = mth
-        lines.append(f"• **{ml}** · المتجر **{stc or 'كل المتاجر'}** · المنتج `{sku}`: خصم رجعي **{tot:,.0f}** ريال (شامل الضريبة) على **{n:,}** أوردر")
-    st.error("🔔 **نون عدّلت رسوم أوردرات قديمة بأثر رجعي:**\n\n" + "\n".join(lines) +
+        best = sorted(skus.items(), key=lambda kv: kv[1])[:2]
+        more = " · ".join(f"`{k}` ({v:,.0f})" for k, v in best)
+        lines.append(f"• **{ml}** · المتجر **{stc or 'كل المتاجر'}**: خصم رجعي **{tot:,.0f}** ريال (شامل الضريبة) على **{n:,}** أوردر — أكبر المنتجات: {more}")
+    st.error("🔔 **نون عدّلت رسوم أوردرات قديمة بأثر رجعي (الأكبر الأول):**\n\n" + "\n".join(lines) +
              "\n\nافتح عرض **🔔 تعديلات رجعية** تحت للتفاصيل، واطلب من الدعم سبب التغيير.")
 
 
