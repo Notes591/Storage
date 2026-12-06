@@ -1753,7 +1753,7 @@ _NOON_RETRO_CUTOFF = "2026-07-01"   # بداية العقد: التعديل عل
 
 
 @st.cache_data(ttl=10800, show_spinner=False)
-def _noon_changes_alert(ver=0, min_orders=20, months=12, fmt=4):
+def _noon_changes_alert(ver=0, min_orders=20, months=12, fmt=5):
     """تنبيه تلقائي: تعديلات نون الرجعية (order_update) الكبيرة لكل شهر ومتجر ومنتج — محسوبة جوه PostgreSQL من غير تحميل الدفتر.
     بيرجّع قايمة [(شهر yyyy-mm, متجر, منتج, عدد أوردرات, إجمالي)] للخصومات بس، أحدث شهر الأول."""
     import psycopg2
@@ -1809,10 +1809,10 @@ def _noon_changes_banner(ver=0, fin=None):
     """فوق صفحة حسابات نون، من غير ما تختار أي عرض: لو في تعديل رجعي كبير يطلع تنبيه بالشهر والمتجر والمنتج والمبلغ."""
     try:
         if _pg_enabled():
-            _k = f"_noon_chg_rows4_{ver}"
+            _k = f"_noon_chg_rows5_{ver}"
             if _k not in st.session_state:                  # مرة واحدة في الجلسة (مش كل تفاعل) — وبنقيس الوقت
                 _t0 = time.time()
-                st.session_state[_k] = _noon_changes_alert(ver, fmt=4)
+                st.session_state[_k] = _noon_changes_alert(ver, fmt=5)
                 st.session_state["_noon_chg_secs"] = time.time() - _t0
             rows = st.session_state[_k]
         elif fin is not None and not fin.empty:
