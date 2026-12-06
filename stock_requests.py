@@ -655,6 +655,8 @@ _CT_DDL = [
     "CREATE TABLE IF NOT EXISTS app_contract_terms (id SERIAL PRIMARY KEY, contract TEXT NOT NULL, kind TEXT DEFAULT 'flat_commission', "
     "stores TEXT, rate NUMERIC, check_from TEXT, check_to TEXT, note TEXT)",
     "ALTER TABLE app_contract_terms ADD COLUMN IF NOT EXISTS fam_rates TEXT",
+    "ALTER TABLE app_contract_terms ADD COLUMN IF NOT EXISTS storage_incl BOOLEAN DEFAULT TRUE",
+    "ALTER TABLE app_contract_terms ADD COLUMN IF NOT EXISTS scope TEXT DEFAULT 'FBN'",
 ]
 
 
@@ -718,21 +720,21 @@ def _ct_summary_set(name, text):
 def _ct_terms(name=None):
     def f(cur):
         if name:
-            cur.execute("SELECT id, contract, kind, stores, rate, check_from, check_to, note, fam_rates FROM app_contract_terms WHERE contract=%s ORDER BY id", (name,))
+            cur.execute("SELECT id, contract, kind, stores, rate, check_from, check_to, note, fam_rates, storage_incl, scope FROM app_contract_terms WHERE contract=%s ORDER BY id", (name,))
         else:
-            cur.execute("SELECT id, contract, kind, stores, rate, check_from, check_to, note, fam_rates FROM app_contract_terms ORDER BY id")
-        return [dict(zip(("id", "contract", "kind", "stores", "rate", "check_from", "check_to", "note", "fam_rates"), r)) for r in cur.fetchall()]
+            cur.execute("SELECT id, contract, kind, stores, rate, check_from, check_to, note, fam_rates, storage_incl, scope FROM app_contract_terms ORDER BY id")
+        return [dict(zip(("id", "contract", "kind", "stores", "rate", "check_from", "check_to", "note", "fam_rates", "storage_incl", "scope"), r)) for r in cur.fetchall()]
     return _ct_pg(f)
 
 
-def _ct_term_add(name, stores, rate, check_from, check_to, note="", fam_rates=""):
-    _ct_pg(lambda cur: cur.execute("INSERT INTO app_contract_terms (contract, kind, stores, rate, check_from, check_to, note, fam_rates) VALUES (%s,'flat_commission',%s,%s,%s,%s,%s,%s)",
-                                   (name, ",".join(stores), float(rate), check_from, check_to, note, fam_rates)))
+def _ct_term_add(name, stores, rate, check_from, check_to, note="", fam_rates="", storage_incl=True, scope="FBN"):
+    _ct_pg(lambda cur: cur.execute("INSERT INTO app_contract_terms (contract, kind, stores, rate, check_from, check_to, note, fam_rates, storage_incl, scope) VALUES (%s,'flat_commission',%s,%s,%s,%s,%s,%s,%s,%s)",
+                                   (name, ",".join(stores), float(rate), check_from, check_to, note, fam_rates, bool(storage_incl), scope)))
 
 
-def _ct_term_update(term_id, stores, rate, check_from, check_to, note, fam_rates):
-    _ct_pg(lambda cur: cur.execute("UPDATE app_contract_terms SET stores=%s, rate=%s, check_from=%s, check_to=%s, note=%s, fam_rates=%s WHERE id=%s",
-                                   (",".join(stores), float(rate), check_from, check_to, note, fam_rates, int(term_id))))
+def _ct_term_update(term_id, stores, rate, check_from, check_to, note, fam_rates, storage_incl=True, scope="FBN"):
+    _ct_pg(lambda cur: cur.execute("UPDATE app_contract_terms SET stores=%s, rate=%s, check_from=%s, check_to=%s, note=%s, fam_rates=%s, storage_incl=%s, scope=%s WHERE id=%s",
+                                   (",".join(stores), float(rate), check_from, check_to, note, fam_rates, bool(storage_incl), scope, int(term_id))))
 
 
 def _ct_term_del(term_id):
@@ -1044,7 +1046,7 @@ def _noon_contract_check(stores, m_from, m_to, ver=0):
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def _noon_contract_unknown_skus(stores, m_from, m_to, ver=0):
+def _noon_contract_unknown_skus(stores, m_from, m_to, ver=0, fbn_only=True):
     """الـ SKUs اللي مبيعاتها اتحسبت في المطابقة لكن قسمها مش معروف (مش في DailyOrders_API ولا بالـ SKU). FBB مستبعد. بيرجّع DataFrame."""
     import psycopg2
     conn = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
@@ -1090,7 +1092,7 @@ def _noon_contract_unknown_skus(stores, m_from, m_to, ver=0):
         if t_o and "order_nr" in c_o and "is_fulfilled_by_noon" in c_o:
             j += ('LEFT JOIN (SELECT btrim("%s") AS o, bool_or(lower(btrim("%s")) = \'true\') AS fbn FROM sheet_copy."%s" GROUP BY 1) ob ON ob.o = btrim(f."%s") '
                   % (c_o["order_nr"], c_o["is_fulfilled_by_noon"], t_o, col["Order Nr"]))
-            not_fbb = "(ob.fbn IS NULL OR ob.fbn)"
+            not_fbb = "(ob.fbn IS NULL OR ob.fbn)" if fbn_only else "TRUE"
         else:
             not_fbb = "TRUE"
         sk = 'btrim(coalesce(f."%s", \'\'))' % col["SKUs"] if "SKUs" in col else "''"
@@ -1170,7 +1172,7 @@ def _ct_rate_sql(fam_expr, rate, fr=None):
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def _noon_contract_sku(stores, m_from, m_to, rate, fr=None, ver=0):
+def _noon_contract_sku(stores, m_from, m_to, rate, fr=None, ver=0, fbn_only=True):
     """مطابقة العقد لكل SKU (إحالة + شحن FBN + تعديلات رجعية + إعانات، من غير التخزين لأنه مش مربوط بـ SKU).
     بيرجّع (df SKU×شهر، df أوردرات مخالفة بالتفصيل — أكبر 50 ألف زيادة)."""
     import psycopg2
@@ -1190,7 +1192,7 @@ def _noon_contract_sku(stores, m_from, m_to, rate, fr=None, ver=0):
         sk = ('btrim(coalesce(f."%s", \'\'))' % col["SKUs"]) if "SKUs" in col else "''"
         ps = ('btrim(coalesce(f."%s", \'\'))' % col["Partner SKUs"]) if "Partner SKUs" in col else "''"
         ti = ('max(btrim(coalesce(f."%s", \'\')))' % col["Title"]) if "Title" in col else "''"
-        nofbb = "(%s) <> 'B'" % c["mdl"]
+        nofbb = ("(%s) <> 'B'" % c["mdl"]) if fbn_only else "TRUE"
         where = ("%s IN ('order','order_update') AND left(btrim(%s), 7) BETWEEN %%s AND %%s AND %s = ANY(%%s) AND %s"
                  % (c["ty"], c["od"], c["st"], nofbb))
         sql = ("SELECT left(btrim(%s), 7) AS m, %s AS store, %s AS sku, %s AS psku, %s AS fam, %s AS title, sum(coalesce(%s,0)) AS sales, "
@@ -1549,13 +1551,15 @@ def _ct_skufam_upload_ui(key_prefix, fr=None):
 
 
 
-def _noon_contract_table(d, ex, rate, today=None, fr=None):
+def _noon_contract_table(d, ex, rate, today=None, fr=None, storage_incl=True, fbn_only=True):
     """يحوّل أرقام _noon_contract_check لجدول مطابقة. FBB بيتشال، وأي قسم برا العقد بيتشال، والنسبة المتفق عليها بتتحسب حسب قسم كل أوردر (ألعاب 20%).
     بيرجّع (الجدول، جدول الأقسام للمراجعة، dict إجماليات)."""
     import datetime as _d
     today = today or _d.date.today()
     d = d.copy()
     d["rate_i"] = d["fam"].map(lambda f: _ct_family_rate(f, rate, fr))
+    if not fbn_only:
+        d["mdl"] = d["mdl"].where(d["mdl"] != "B", "N")   # FBB داخل الحساب
     fbb = d[d["mdl"] == "B"].groupby(["الشهر", "المتجر"])["sales"].sum()
     out_c = d[(d["mdl"] != "B") & d["rate_i"].isna()].groupby(["الشهر", "المتجر"])["sales"].sum()
     unk = d[(d["mdl"] != "B") & (d["fam"] == "?")].groupby(["الشهر", "المتجر"])["sales"].sum()
@@ -1589,7 +1593,8 @@ def _noon_contract_table(d, ex, rate, today=None, fr=None):
     x["رسوم أخرى % (للعرض)"] = pct(-x["oth"])
     x["تخزين برا العقد (مستبعد)"] = x["stor_out"]
     x["تخزين قسمه مجهول (خارج الحساب)"] = x["stor_unk"]
-    x["الإجمالي %"] = x["إحالة %"] + x["شحن FBN %"] + x["تعديل رجعي %"] + x["إعانات %"] + x["تخزين (صافي) %"]
+    _stor_in = x["تخزين (صافي) %"] if storage_incl else 0.0
+    x["الإجمالي %"] = x["إحالة %"] + x["شحن FBN %"] + x["تعديل رجعي %"] + x["إعانات %"] + _stor_in
     x["المتفق %"] = x["exp"] / x["pos"].where(x["pos"] > 0) * 100.0
     x["الفرق (نقطة)"] = x["الإجمالي %"] - x["المتفق %"]
     x["الفرق (ريال)"] = x["الفرق (نقطة)"] / 100.0 * x["sales"]
@@ -1613,7 +1618,7 @@ def _noon_contract_table(d, ex, rate, today=None, fr=None):
         if pd.isna(r["الإجمالي %"]):
             return "مفيش مبيعات أصلية للشهر ده في الدفتر — فيه تعديلات بس، فمفيش نسبة تتحسب."
         parts = (f"إحالة {r['إحالة %']:.2f} + شحن FBN {r['شحن FBN %']:.2f} + تعديل رجعي {r['تعديل رجعي %']:.2f} + إعانات {r['إعانات %']:.2f} "
-                 f"+ تخزين {r['تخزين (صافي) %']:.2f} = {r['الإجمالي %']:.2f}% (المتفق {r['المتفق %']:.2f}%)")
+                 f"+ تخزين {(r['تخزين (صافي) %'] if storage_incl else 0.0):.2f}{'' if storage_incl else ' (مش داخل العمولة)'} = {r['الإجمالي %']:.2f}% (المتفق {r['المتفق %']:.2f}%)")
         df_, sar = r["الفرق (نقطة)"], r["الفرق (ريال)"]
         st_ = r["الحالة"]
         if st_.startswith("🔴"):
@@ -1630,7 +1635,7 @@ def _noon_contract_table(d, ex, rate, today=None, fr=None):
     x["FBB مستبعد (مبيعات)"] = [float(fbb.get(i, 0.0)) for i in idx]
     x["قسم برا العقد مستبعد"] = [float(out_c.get(i, 0.0)) for i in idx]
     x["قسم غير معروف %"] = [float(unk.get(i, 0.0)) for i in idx] / sales * 100.0
-    cost = (-x["ref"] - x["ful"] - x["retro"] - x["subs"] + x["stor_ch"] + x["stor_sub"])
+    cost = (-x["ref"] - x["ful"] - x["retro"] - x["subs"] + ((x["stor_ch"] + x["stor_sub"]) if storage_incl else 0.0))
     tot = {"sales": float(x["sales"].sum()), "cost": float(cost.sum()), "exp": float(x["exp"].sum()), "pos": float(x["pos"].sum()),
            "fbb": float(fbb.sum()), "out": float(out_c.sum()), "unk": float(unk.sum())}
     x = x.rename(columns={"sales": "المبيعات (شامل الضريبة)", "orders": "أوردرات"})
@@ -10420,29 +10425,30 @@ def render_contracts_tab():
                         st.markdown(_s0.replace("\n", "  \n"))
         else:
             st.info("لا يوجد عقود مسجلة بعد | No contracts yet")
-        with st.form("ct_add_form", clear_on_submit=True):
-            c1, c2, c3 = st.columns([2, 1, 1])
-            nm = c1.text_input("اسم العقد | Contract name")
-            sd = c2.date_input("تاريخ البداية | Start date", value=today, key="ct_sd")
-            ed = c3.date_input("تاريخ النهاية | End date", value=today + timedelta(days=365), key="ct_ed")
-            nt = st.text_input("ملاحظات (اختياري) | Notes (optional)")
-            if st.form_submit_button("➕ إضافة عقد | Add contract"):
-                if not nm.strip():
-                    st.error("اكتب اسم العقد | Enter a contract name")
-                elif ed <= sd:
-                    st.error("تاريخ النهاية لازم يكون بعد البداية | End must be after start")
-                else:
-                    contracts_sheet.append_row([nm.strip(), str(sd), str(ed), nt.strip(), "", "", str(today)], value_input_option="USER_ENTERED")
+        with st.expander("➕ إضافة عقد / 🗑️ حذف عقد | Add / delete a contract"):
+            with st.form("ct_add_form", clear_on_submit=True):
+                c1, c2, c3 = st.columns([2, 1, 1])
+                nm = c1.text_input("اسم العقد | Contract name")
+                sd = c2.date_input("تاريخ البداية | Start date", value=today, key="ct_sd")
+                ed = c3.date_input("تاريخ النهاية | End date", value=today + timedelta(days=365), key="ct_ed")
+                nt = st.text_input("ملاحظات (اختياري) | Notes (optional)")
+                if st.form_submit_button("➕ إضافة عقد | Add contract"):
+                    if not nm.strip():
+                        st.error("اكتب اسم العقد | Enter a contract name")
+                    elif ed <= sd:
+                        st.error("تاريخ النهاية لازم يكون بعد البداية | End must be after start")
+                    else:
+                        contracts_sheet.append_row([nm.strip(), str(sd), str(ed), nt.strip(), "", "", str(today)], value_input_option="USER_ENTERED")
+                        clear_cache(contracts_sheet)
+                        st.success("✅ تمت الإضافة | Added")
+                        st.rerun()
+            if rows:
+                d1, d2 = st.columns([3, 1])
+                pick = d1.selectbox("حذف عقد | Delete a contract", [""] + [f"{c['row']} — {c['name']}" for c in rows], key="ct_del_pick")
+                if d2.button("🗑️ حذف | Delete", key="ct_del_btn", disabled=not pick):
+                    contracts_sheet.delete_rows(int(pick.split(" — ")[0]))
                     clear_cache(contracts_sheet)
-                    st.success("✅ تمت الإضافة | Added")
                     st.rerun()
-        if rows:
-            d1, d2 = st.columns([3, 1])
-            pick = d1.selectbox("حذف عقد | Delete a contract", [""] + [f"{c['row']} — {c['name']}" for c in rows], key="ct_del_pick")
-            if d2.button("🗑️ حذف | Delete", key="ct_del_btn", disabled=not pick):
-                contracts_sheet.delete_rows(int(pick.split(" — ")[0]))
-                clear_cache(contracts_sheet)
-                st.rerun()
 
         # ═══ ملخص بالعربي + ملفات + بنود قابلة للمطابقة ═══
         st.divider()
@@ -10466,67 +10472,80 @@ def render_contracts_tab():
             if _names:
                 _cn = st.selectbox("العقد | Contract", _names, key="ct_files_pick")
                 _sm = _ct_summary_get(_cn)
-                with st.expander("📝 الملخص بالعربي (إيه اللي هيتم)", expanded=bool(_sm)):
-                    _new_sm = st.text_area("الملخص (تقدر تعدّله)", value=_sm, height=420, key=f"ct_sum_{_cn}")
-                    if st.button("💾 حفظ الملخص", key=f"ct_sum_save_{_cn}"):
-                        _ct_summary_set(_cn, _new_sm)
-                        st.success("اتحفظ ✅")
-                st.markdown("**📂 الملفات**")
-                _docs = _ct_docs(_cn)
-                if not _docs:
-                    st.caption("مفيش ملفات لسه — ارفع من تحت.")
-                for _did, _fn, _mime, _sz, _ts in _docs:
-                    _c1, _c2, _c3 = st.columns([5, 2, 1])
-                    _c1.write(f"📄 {_fn}  ({(_sz or 0) / 1024:,.0f} KB)")
-                    _c2.download_button("⬇️ تحميل", data=_ct_doc_data(_did), file_name=_fn, mime=_mime or "application/octet-stream", key=f"ct_dl_{_did}")
-                    if _c3.button("🗑️", key=f"ct_dd_{_did}"):
-                        _ct_doc_del(_did)
-                        st.rerun()
-                _ups = st.file_uploader("➕ ارفع ملفات العقد (PDF / Word)", accept_multiple_files=True, key=f"ct_up_{_cn}_{len(_docs)}")
-                if _ups and st.button("📤 حفظ الملفات", key=f"ct_up_btn_{_cn}"):
-                    for _u in _ups:
-                        _ct_doc_add(_cn, _u.name, _u.type, _u.getvalue())
-                    st.success(f"اتحفظ {len(_ups)} ملف ✅")
-                    st.rerun()
-                st.markdown("**🎯 بنود بتتطابق على الحسابات**")
-                _tm = _ct_terms(_cn)
-                if _tm:
-                    st.dataframe(pd.DataFrame([{"#": t["id"], "المتاجر": t["stores"], "العمولة الشاملة %": float(t["rate"] or 0),
-                                                 "من شهر": t["check_from"], "إلى شهر": t["check_to"], "الأقسام": (t.get("fam_rates") or _CT_DEFAULT_FR), "ملاحظة": t["note"]} for t in _tm]),
-                                 use_container_width=True, hide_index=True)
-                    _dt = st.selectbox("حذف بند", [""] + [str(t["id"]) for t in _tm], key=f"ct_td_{_cn}")
-                    if _dt and st.button("🗑️ حذف البند", key=f"ct_tdb_{_cn}"):
-                        _ct_term_del(_dt)
-                        st.rerun()
-                else:
-                    st.caption("مفيش بنود لسه. أضف بند عمولة ثابتة تحت عشان يتطابق في «حسابات نون ← 📑 مطابقة العقود».")
-                with st.form(f"ct_term_form_{_cn}", clear_on_submit=True):
-                    _t1, _t2, _t3, _t4 = st.columns([3, 1, 1, 1])
-                    _ts_ = _t1.text_input("المتاجر (بينهم فاصلة)", value="noon14163,noon21164,noon40627")
-                    _tr_ = _t2.number_input("العمولة الشاملة %", value=25.0, step=0.5)
-                    _tf_ = _t3.text_input("من شهر (yyyy-mm)", value="2026-04")
-                    _tt_ = _t4.text_input("إلى شهر", value="2026-12")
-                    st.markdown("**الأقسام ونسبها**")
-                    _tfr_ = _ct_fr_editor(f"ct_fr_new_{_cn}", _CT_DEFAULT_FR)
-                    _tn_ = st.text_input("ملاحظة (اختياري)")
-                    if st.form_submit_button("➕ إضافة بند عمولة ثابتة"):
-                        _ct_term_add(_cn, [x.strip() for x in _ts_.split(",") if x.strip()], _tr_, _tf_.strip(), _tt_.strip(), _tn_.strip(), _tfr_.strip())
-                        st.rerun()
-                if _tm:
-                    with st.expander("✏️ تعديل بند (المتاجر / النسبة / المدة / الأقسام)"):
-                        _ep = st.selectbox("البند", [str(t["id"]) for t in _tm], key=f"ct_ep_{_cn}")
-                        _et = next(t for t in _tm if str(t["id"]) == _ep)
-                        _e1, _e2, _e3, _e4 = st.columns([3, 1, 1, 1])
-                        _es = _e1.text_input("المتاجر", value=_et["stores"] or "", key=f"ct_es_{_cn}_{_ep}")
-                        _er = _e2.number_input("العمولة الشاملة %", value=float(_et["rate"] or 25), step=0.5, key=f"ct_er_{_cn}_{_ep}")
-                        _ef = _e3.text_input("من شهر", value=_et["check_from"] or "", key=f"ct_ef_{_cn}_{_ep}")
-                        _ee = _e4.text_input("إلى شهر", value=_et["check_to"] or "", key=f"ct_ee_{_cn}_{_ep}")
-                        st.markdown("**الأقسام ونسبها**")
-                        _efr = _ct_fr_editor(f"ct_efr_{_cn}_{_ep}", _et.get("fam_rates") or _CT_DEFAULT_FR)
-                        _en = st.text_input("ملاحظة", value=_et["note"] or "", key=f"ct_en_{_cn}_{_ep}")
-                        if st.button("💾 حفظ التعديل", key=f"ct_eb_{_cn}_{_ep}"):
-                            _ct_term_update(_ep, [x.strip() for x in _es.split(",") if x.strip()], _er, _ef.strip(), _ee.strip(), _en.strip(), _efr.strip())
+                _tb_s, _tb_f, _tb_t = st.tabs(["📝 الملخص", "📂 الملفات", "🎯 البنود"])
+                with _tb_s:
+                    with st.expander("📝 الملخص بالعربي (إيه اللي هيتم)", expanded=bool(_sm)):
+                        _new_sm = st.text_area("الملخص (تقدر تعدّله)", value=_sm, height=420, key=f"ct_sum_{_cn}")
+                        if st.button("💾 حفظ الملخص", key=f"ct_sum_save_{_cn}"):
+                            _ct_summary_set(_cn, _new_sm)
+                            st.success("اتحفظ ✅")
+                with _tb_f:
+                    st.markdown("**📂 الملفات**")
+                    _docs = _ct_docs(_cn)
+                    if not _docs:
+                        st.caption("مفيش ملفات لسه — ارفع من تحت.")
+                    for _did, _fn, _mime, _sz, _ts in _docs:
+                        _c1, _c2, _c3 = st.columns([5, 2, 1])
+                        _c1.write(f"📄 {_fn}  ({(_sz or 0) / 1024:,.0f} KB)")
+                        _c2.download_button("⬇️ تحميل", data=_ct_doc_data(_did), file_name=_fn, mime=_mime or "application/octet-stream", key=f"ct_dl_{_did}")
+                        if _c3.button("🗑️", key=f"ct_dd_{_did}"):
+                            _ct_doc_del(_did)
                             st.rerun()
+                    _ups = st.file_uploader("➕ ارفع ملفات العقد (PDF / Word)", accept_multiple_files=True, key=f"ct_up_{_cn}_{len(_docs)}")
+                    if _ups and st.button("📤 حفظ الملفات", key=f"ct_up_btn_{_cn}"):
+                        for _u in _ups:
+                            _ct_doc_add(_cn, _u.name, _u.type, _u.getvalue())
+                        st.success(f"اتحفظ {len(_ups)} ملف ✅")
+                        st.rerun()
+                with _tb_t:
+                    st.markdown("**🎯 بنود بتتطابق على الحسابات**")
+                    _tm = _ct_terms(_cn)
+                    if _tm:
+                        st.dataframe(pd.DataFrame([{"#": t["id"], "المتاجر": t["stores"], "العمولة الشاملة %": float(t["rate"] or 0),
+                                                     "من شهر": t["check_from"], "إلى شهر": t["check_to"], "الأقسام": (t.get("fam_rates") or _CT_DEFAULT_FR), "التخزين داخل العمولة": "نعم" if t.get("storage_incl") is not False else "لا",
+                                                     "النطاق": "FBN بس" if (t.get("scope") or "FBN") == "FBN" else "FBN وFBB", "ملاحظة": t["note"]} for t in _tm]),
+                                     use_container_width=True, hide_index=True)
+                        _dt = st.selectbox("حذف بند", [""] + [str(t["id"]) for t in _tm], key=f"ct_td_{_cn}")
+                        if _dt and st.button("🗑️ حذف البند", key=f"ct_tdb_{_cn}"):
+                            _ct_term_del(_dt)
+                            st.rerun()
+                    else:
+                        st.caption("مفيش بنود لسه. أضف بند عمولة ثابتة تحت عشان يتطابق في «حسابات نون ← 📑 مطابقة العقود».")
+                    with st.form(f"ct_term_form_{_cn}", clear_on_submit=True):
+                        _t1, _t2, _t3, _t4 = st.columns([3, 1, 1, 1])
+                        _ts_ = _t1.text_input("المتاجر (بينهم فاصلة)", value="noon14163,noon21164,noon40627")
+                        _tr_ = _t2.number_input("العمولة الشاملة %", value=25.0, step=0.5)
+                        _tf_ = _t3.text_input("من شهر (yyyy-mm)", value="2026-04")
+                        _tt_ = _t4.text_input("إلى شهر", value="2026-12")
+                        st.markdown("**الأقسام ونسبها**")
+                        _tfr_ = _ct_fr_editor(f"ct_fr_new_{_cn}", _CT_DEFAULT_FR)
+                        _o1, _o2 = st.columns(2)
+                        _tsi_ = _o1.radio("التخزين داخل العمولة؟", ["نعم", "لا"], horizontal=True, key=f"ct_si_new_{_cn}")
+                        _tsc_ = _o2.radio("النطاق", ["FBN بس", "FBN وFBB"], horizontal=True, key=f"ct_sc_new_{_cn}")
+                        _tn_ = st.text_input("ملاحظة (اختياري)")
+                        if st.form_submit_button("➕ إضافة بند عمولة ثابتة"):
+                            _ct_term_add(_cn, [x.strip() for x in _ts_.split(",") if x.strip()], _tr_, _tf_.strip(), _tt_.strip(), _tn_.strip(), _tfr_.strip(),
+                                         _tsi_ == "نعم", "FBN" if _tsc_ == "FBN بس" else "ALL")
+                            st.rerun()
+                    if _tm:
+                        with st.expander("✏️ تعديل بند (المتاجر / النسبة / المدة / الأقسام)"):
+                            _ep = st.selectbox("البند", [str(t["id"]) for t in _tm], key=f"ct_ep_{_cn}")
+                            _et = next(t for t in _tm if str(t["id"]) == _ep)
+                            _e1, _e2, _e3, _e4 = st.columns([3, 1, 1, 1])
+                            _es = _e1.text_input("المتاجر", value=_et["stores"] or "", key=f"ct_es_{_cn}_{_ep}")
+                            _er = _e2.number_input("العمولة الشاملة %", value=float(_et["rate"] or 25), step=0.5, key=f"ct_er_{_cn}_{_ep}")
+                            _ef = _e3.text_input("من شهر", value=_et["check_from"] or "", key=f"ct_ef_{_cn}_{_ep}")
+                            _ee = _e4.text_input("إلى شهر", value=_et["check_to"] or "", key=f"ct_ee_{_cn}_{_ep}")
+                            st.markdown("**الأقسام ونسبها**")
+                            _efr = _ct_fr_editor(f"ct_efr_{_cn}_{_ep}", _et.get("fam_rates") or _CT_DEFAULT_FR)
+                            _x1, _x2 = st.columns(2)
+                            _esi = _x1.radio("التخزين داخل العمولة؟", ["نعم", "لا"], index=0 if _et.get("storage_incl") is not False else 1, horizontal=True, key=f"ct_esi_{_cn}_{_ep}")
+                            _esc = _x2.radio("النطاق", ["FBN بس", "FBN وFBB"], index=0 if (_et.get("scope") or "FBN") == "FBN" else 1, horizontal=True, key=f"ct_esc_{_cn}_{_ep}")
+                            _en = st.text_input("ملاحظة", value=_et["note"] or "", key=f"ct_en_{_cn}_{_ep}")
+                            if st.button("💾 حفظ التعديل", key=f"ct_eb_{_cn}_{_ep}"):
+                                _ct_term_update(_ep, [x.strip() for x in _es.split(",") if x.strip()], _er, _ef.strip(), _ee.strip(), _en.strip(), _efr.strip(),
+                                               _esi == "نعم", "FBN" if _esc == "FBN بس" else "ALL")
+                                st.rerun()
         except Exception as _ce:
             st.warning(f"⚠️ ملفات/ملخص العقود محتاجة PostgreSQL: {_ce}")
 
@@ -12581,7 +12600,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                     st.info("مفيش أوردرات للمتاجر دي في الفترة.")
                                 else:
                                     _rate = float(_t["rate"] or 25)
-                                    _T, _FAM, _TOT = _noon_contract_table(_ctd, _cex, _rate, None, _t.get("fam_rates"))
+                                    _T, _FAM, _TOT = _noon_contract_table(_ctd, _cex, _rate, None, _t.get("fam_rates"), _t.get("storage_incl") is not False, (_t.get("scope") or "FBN") == "FBN")
                                     _allin = (_TOT["cost"] / _TOT["sales"] * 100) if _TOT["sales"] else 0.0
                                     _expd = (_TOT["exp"] / _TOT["pos"] * 100) if _TOT["pos"] else _rate
                                     _bad_ = _T[_T["الحالة"].str.startswith("🔴")]
@@ -12612,13 +12631,14 @@ if st.session_state["nav_page"] == "tab_accts":
                                             st.dataframe(_AD, use_container_width=True, hide_index=True,
                                                          column_config={c0: st.column_config.NumberColumn(c0, format="%.0f") for c0 in _AD.columns if c0.startswith(("دعم", "صرف"))})
                                             st.caption("القراءة: لو «الحالة» ✅ يبقى صرفك في الشهر اللي بعد الدعم وصل أو عدّى مبلغ الدعم. لو 🟡 يبقى فيه فرق ممكن نون تطالب بيه. «التحليل» بيشرح كل صف بالأرقام.")
-                                    st.caption(f"مستبعد من الحساب: مبيعات FBB {_TOT['fbb']:,.0f} (العقد FBN بس) · أقسام برا العقد {_TOT['out']:,.0f}. "
+                                    st.caption(f"نطاق البند: {'FBN بس' if (_t.get('scope') or 'FBN') == 'FBN' else 'FBN وFBB'} · التخزين {'داخل العمولة' if _t.get('storage_incl') is not False else 'مش داخل العمولة (للعرض بس)'}. "
+                                               f"مستبعد من الحساب: مبيعات FBB {_TOT['fbb']:,.0f} · أقسام برا العقد {_TOT['out']:,.0f}. "
                                                f"أوردرات مالهاش قسم معروف: {(_TOT['unk'] / _TOT['sales'] * 100 if _TOT['sales'] else 0):.1f}% من المبيعات (اتحسبت بالنسبة العامة). "
                                                "التخزين بيتقسم حسب قسم كل SKU (داخل العقد بيتحسب، وبرا العقد بيتستبعد في عمود «تخزين برا العقد»)؛ والتخزين اللي قسمه مجهول بيتوزع بنفس النسبة. «رسوم أخرى %» و«ريبيت/دعم بدون أوردر» للعرض بس ومش داخلين في الإجمالي.")
                                     if st.button("🔎 تفصيل كل SKU (+ Excel بالتواريخ)", key="acct_ct_sku_go"):
                                         with st.spinner("بحسب لكل SKU... (ممكن ياخد دقيقة)"):
                                             try:
-                                                _skd, _sko = _noon_contract_sku(_tstores, _mf, _mt_, _rate, _t.get("fam_rates"), _nver)
+                                                _skd, _sko = _noon_contract_sku(_tstores, _mf, _mt_, _rate, _t.get("fam_rates"), _nver, (_t.get("scope") or "FBN") == "FBN")
                                                 _skt, _skm = _noon_contract_sku_table(_skd, _rate, None, _t.get("fam_rates"))
                                                 st.session_state["acct_ct_sku_res"] = (_skt, _skm, _sko, _tp, _mf, _mt_)
                                             except Exception as _e:
@@ -12697,7 +12717,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_ct_sto_dl")
                                                 st.caption("الملف فيه 3 شيتات: ملخص شهري · حسب SKU · التفاصيل الخام (حد أقصى 100 ألف صف).")
                                     try:
-                                        _us = _noon_contract_unknown_skus(_tstores, _mf, _mt_, _nver)
+                                        _us = _noon_contract_unknown_skus(_tstores, _mf, _mt_, _nver, (_t.get("scope") or "FBN") == "FBN")
                                     except Exception as _e:
                                         _us = None
                                         st.caption(f"تعذّر جلب الـ SKUs بدون قسم: {_e}")
