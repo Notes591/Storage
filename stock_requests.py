@@ -12163,7 +12163,9 @@ if st.session_state["nav_page"] == "tab_accts":
                             else:
                                 _tp = st.selectbox("العقد / البند", [f"{t['id']} — {t['contract']} — {float(t['rate']):g}% — {t['stores']}" for t in _terms], key="acct_ct_pick")
                                 _t = next(t for t in _terms if str(t["id"]) == _tp.split(" — ")[0])
-                                _mm = _ct_months(_t["check_from"] or "2026-04", datetime.now().strftime("%Y-%m"))
+                                _now_m = datetime.now().strftime("%Y-%m")
+                                _end_m = min(_now_m, _t["check_to"]) if _t["check_to"] else _now_m   # بعد انتهاء البند مابنحسبش شهور جديدة
+                                _mm = _ct_months(_t["check_from"] or "2026-04", _end_m) or [_end_m]
                                 _cc1, _cc2 = st.columns(2)
                                 _mf = _cc1.selectbox("من شهر", _mm, index=0, key="acct_ct_mf")
                                 _mt_ = _cc2.selectbox("إلى شهر", _mm, index=len(_mm) - 1, key="acct_ct_mt")
