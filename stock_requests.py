@@ -1206,19 +1206,26 @@ def _noon_contract_sku(stores, m_from, m_to, rate, fr=None, ver=0, fbn_only=True
         # أوردرات (بند) مخالفة بالتفصيل
         item = ('f."%s"' % col["Item Nr"]) if "Item Nr" in col else "''"
         td = ('max(btrim(f."%s"))' % col["Transaction Date"]) if "Transaction Date" in col else "''"
+        if "Reference Nr" in col:
+            _rf = 'btrim(coalesce(f."%s", \'\'))' % col["Reference Nr"]
+            st_o = "coalesce(string_agg(DISTINCT %s, ', ') FILTER (WHERE NOT %s AND %s <> ''), '')" % (_rf, c["fee_only"], _rf)
+            st_r = "coalesce(string_agg(DISTINCT %s, ', ') FILTER (WHERE %s AND %s <> ''), '')" % (_rf, c["fee_only"], _rf)
+        else:
+            st_o = st_r = "''"
         rate_c = _ct_rate_sql("fam", rate, fr)
         inner = ("SELECT btrim(f.\"%s\") AS order_nr, btrim(%s) AS item_nr, %s AS store, min(btrim(%s)) AS order_date, %s AS last_txn, "
                  "%s AS sku, %s AS psku, %s AS fam, sum(coalesce(%s,0)) AS sales, sum(coalesce(%s,0)) AS ref, sum(coalesce(%s,0)) AS ful, "
-                 "sum(CASE WHEN %s THEN coalesce(%s,0) ELSE 0 END) AS retro, sum(CASE WHEN %s THEN 0 ELSE coalesce(%s,0) END) AS subs "
+                 "sum(CASE WHEN %s THEN coalesce(%s,0) ELSE 0 END) AS retro, sum(CASE WHEN %s THEN 0 ELSE coalesce(%s,0) END) AS subs, "
+                 "%s AS stm_o, %s AS stm_r "
                  "FROM sheet_copy.\"%s\" f %s WHERE %s GROUP BY 1, 2, 3, 6, 7, 8"
                  % (col["Order Nr"], item, c["st"], c["od"], td, sk, ps, c["fam"], c["net"], c["ref"], c["ful"], c["fee_only"], c["subs"],
-                    c["fee_only"], c["subs"], c["table"], c["j"], where))
+                    c["fee_only"], c["subs"], st_o, st_r, c["table"], c["j"], where))
         sql2 = ("SELECT * FROM (SELECT *, %s AS rate, -(ref + ful + retro + subs) AS cost FROM (%s) q) z "
                 "WHERE rate IS NOT NULL AND sales > 0 AND cost * 100.0 / sales > rate + 0.5 "
                 "ORDER BY cost - rate / 100.0 * sales DESC LIMIT 50000" % (rate_c, inner))
         cur.execute(sql2, (m_from, m_to, list(stores)))
         o = pd.DataFrame(cur.fetchall(), columns=["رقم الأوردر", "رقم البند", "المتجر", "تاريخ الأوردر", "آخر حركة", "SKU", "Partner SKU", "القسم",
-                                                   "سعر البيع (شامل الضريبة)", "الإحالة", "شحن FBN", "تعديل رجعي", "إعانات", "نسبة العقد %", "إجمالي الخصم"])
+                                                   "سعر البيع (شامل الضريبة)", "الإحالة", "شحن FBN", "تعديل رجعي", "إعانات", "كشف الأوردر", "كشف التعديل الرجعي", "نسبة العقد %", "إجمالي الخصم"])
         for _c0 in ("sales", "ref", "ful", "retro", "subs"):
             d[_c0] = d[_c0].astype(float)
         for _c0 in ("سعر البيع (شامل الضريبة)", "الإحالة", "شحن FBN", "تعديل رجعي", "إعانات", "نسبة العقد %", "إجمالي الخصم"):
@@ -1290,7 +1297,80 @@ def _noon_contract_sku_table(d, rate, today=None, fr=None):
     return t, m
 
 
-def _noon_contract_sku_xlsx(t, m, o):
+@st.cache_data(ttl=900, show_spinner=False)
+def _noon_contract_statements(stores, m_from, m_to, fbn_only=True, ver=0):
+    """كل الكشوف (Reference Nr / PS-...) اللي فيها حركات المتاجر في الفترة، لكل نوع حركة: مبيعات + إحالة + شحن + إعانات + رسوم/دعم بدون أوردر.
+    للأوردرات: حسب شهر الأوردر. للحركات التانية: حسب تاريخ الحركة. للإكسيل (عشان نكلم نون برقم الكشف)."""
+    import psycopg2
+    conn = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                            user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                            dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15, sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+    try:
+        cur = conn.cursor()
+        if not _SH.get("noon_fn"):
+            cur.execute(NOON_ACCT_NUM_SQL)
+            conn.commit()
+            _SH["noon_fn"] = True
+        c = _ct_ctx(cur)
+        if not c or "Reference Nr" not in c["col"]:
+            return pd.DataFrame()
+        col, nx = c["col"], c["nx"]
+        rf = 'btrim(coalesce(f."%s", \'\'))' % col["Reference Nr"]
+        td = ('f."%s"' % col["Transaction Date"]) if "Transaction Date" in col else c["od"]
+        is_ord = "(%s IN ('order','order_update'))" % c["ty"]
+        cond = "((%s AND left(btrim(%s), 7) BETWEEN %%s AND %%s) OR (NOT %s AND left(btrim(%s), 7) BETWEEN %%s AND %%s))" % (is_ord, c["od"], is_ord, td)
+        fb = ("AND (NOT %s OR (%s) <> 'B')" % (is_ord, c["mdl"])) if fbn_only else ""
+        sql = ("SELECT %s AS store, %s AS ref_nr, %s AS ty, max(btrim(%s)) AS last_d, count(DISTINCT f.\"%s\") AS orders, sum(coalesce(%s,0)) AS net, "
+               "sum(coalesce(%s,0)) AS ref, sum(coalesce(%s,0)) AS ful, sum(coalesce(%s,0)) AS oth, sum(coalesce(%s,0)) AS subs, "
+               "sum(coalesce(%s,0)) AS no_sub, sum(coalesce(%s,0)) AS no_fee "
+               "FROM sheet_copy.\"%s\" f %s WHERE %s = ANY(%%s) AND %s %s GROUP BY 1, 2, 3 ORDER BY 1, 4, 2"
+               % (c["st"], rf, c["ty"], td, col["Order Nr"], c["net"], c["ref"], c["ful"], nx("Other Order Fees including VAT"), c["subs"],
+                  nx("Non-Order Subsidies including VAT"), nx("Non-Order Fees including VAT"), c["table"], c["j"], c["st"], cond, fb))
+        cur.execute(sql, (list(stores), m_from, m_to, m_from, m_to))
+        d = pd.DataFrame(cur.fetchall(), columns=["المتجر", "رقم الكشف (Reference Nr)", "نوع الحركة", "آخر تاريخ", "أوردرات", "الصافي", "الإحالة", "شحن FBN",
+                                                   "رسوم أوردر أخرى", "إعانات الأوردر", "دعم بدون أوردر", "رسوم بدون أوردر"])
+        for k in d.columns[5:]:
+            d[k] = d[k].astype(float)
+        return d
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _noon_contract_retro_stm(stores, m_from, m_to, fbn_only=True, ver=0):
+    """التعديلات الرجعية (order_update بمبلغ في الإعانات بس) لكل SKU ولكل كشف نزلت فيه — عشان نقول لنون «الكشف ده فيه خصم كذا على SKU كذا»."""
+    import psycopg2
+    conn = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                            user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                            dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15, sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+    try:
+        cur = conn.cursor()
+        if not _SH.get("noon_fn"):
+            cur.execute(NOON_ACCT_NUM_SQL)
+            conn.commit()
+            _SH["noon_fn"] = True
+        c = _ct_ctx(cur)
+        if not c or "Reference Nr" not in c["col"]:
+            return pd.DataFrame()
+        col = c["col"]
+        rf = 'btrim(coalesce(f."%s", \'\'))' % col["Reference Nr"]
+        td = ('max(btrim(f."%s"))' % col["Transaction Date"]) if "Transaction Date" in col else "''"
+        sk = ('btrim(coalesce(f."%s", \'\'))' % col["SKUs"]) if "SKUs" in col else "''"
+        ps = ('btrim(coalesce(f."%s", \'\'))' % col["Partner SKUs"]) if "Partner SKUs" in col else "''"
+        fb = ("AND (%s) <> 'B'" % c["mdl"]) if fbn_only else ""
+        sql = ("SELECT %s AS store, %s AS ref_nr, left(btrim(%s), 7) AS m, %s AS sku, %s AS psku, %s AS fam, %s AS last_d, count(DISTINCT f.\"%s\") AS orders, "
+               "sum(coalesce(%s,0)) AS retro FROM sheet_copy.\"%s\" f %s WHERE %s AND left(btrim(%s), 7) BETWEEN %%s AND %%s AND %s = ANY(%%s) %s "
+               "GROUP BY 1, 2, 3, 4, 5, 6 HAVING abs(sum(coalesce(%s,0))) > 0.005 ORDER BY 1, 2, 3, 9 LIMIT 100000"
+               % (c["st"], rf, c["od"], sk, ps, c["fam"], td, col["Order Nr"], c["subs"], c["table"], c["j"], c["fee_only"], c["od"], c["st"], fb, c["subs"]))
+        cur.execute(sql, (m_from, m_to, list(stores)))
+        d = pd.DataFrame(cur.fetchall(), columns=["المتجر", "رقم الكشف (Reference Nr)", "شهر الأوردر", "SKU", "Partner SKU", "القسم", "تاريخ الحركة", "أوردرات", "تعديل رجعي (سالب = خصم)"])
+        d["تعديل رجعي (سالب = خصم)"] = d["تعديل رجعي (سالب = خصم)"].astype(float)
+        return d
+    finally:
+        conn.close()
+
+
+def _noon_contract_sku_xlsx(t, m, o, extra=None):
     """إكسيل: ملخص SKU، SKU×شهر، وأوردرات مخالفة بالتفصيل (بتواريخها)."""
     import io
     buf = io.BytesIO()
@@ -1310,6 +1390,9 @@ def _noon_contract_sku_xlsx(t, m, o):
             oo["نسبة الخصم %"] = oo["إجمالي الخصم"] / oo["سعر البيع (شامل الضريبة)"] * 100.0
             oo["الزيادة (ريال)"] = oo["إجمالي الخصم"] - oo["نسبة العقد %"] / 100.0 * oo["سعر البيع (شامل الضريبة)"]
         oo.to_excel(w, sheet_name="أوردرات مخالفة", index=False)
+        for _nm, _df in (extra or []):
+            if _df is not None and len(_df):
+                _df.to_excel(w, sheet_name=_nm[:31], index=False)
     return buf.getvalue()
 
 
@@ -1499,7 +1582,26 @@ def _noon_contract_storage_xlsx(t, sk, raw):
         t.to_excel(w, sheet_name="ملخص شهري", index=False)
         sk.to_excel(w, sheet_name="حسب SKU", index=False)
         (raw if raw is not None else pd.DataFrame()).to_excel(w, sheet_name="التفاصيل الخام", index=False)
+        sb = _noon_storage_by_stm(raw)
+        if not sb.empty:
+            sb.to_excel(w, sheet_name="حسب الكشف", index=False)
     return buf.getvalue()
+
+
+def _noon_storage_by_stm(raw):
+    """رسوم ودعم التخزين لكل كشف (soa_reference_nr) — لو العمود موجود في التفاصيل الخام."""
+    if raw is None or raw.empty or "soa_reference_nr" not in raw.columns or "charged_amount" not in raw.columns:
+        return pd.DataFrame()
+    r = raw.copy()
+    r["_v"] = pd.to_numeric(r["charged_amount"], errors="coerce").fillna(0.0)
+    r["_s"] = r["description_en"].astype(str).str.lower().str.contains("subsidy") if "description_en" in r.columns else False
+    r["رسوم (بدون ضريبة)"] = r["_v"].where(~r["_s"], 0.0)
+    r["دعم (بدون ضريبة)"] = r["_v"].where(r["_s"], 0.0)
+    by = [k for k in ("Store", "service_month", "soa_reference_nr") if k in r.columns]
+    g = r.groupby(by, dropna=False).agg(**{"رسوم (بدون ضريبة)": ("رسوم (بدون ضريبة)", "sum"), "دعم (بدون ضريبة)": ("دعم (بدون ضريبة)", "sum")}).reset_index()
+    g["الصافي (بدون ضريبة)"] = g["رسوم (بدون ضريبة)"] + g["دعم (بدون ضريبة)"]
+    g["الصافي (شامل الضريبة 15%)"] = g["الصافي (بدون ضريبة)"] * 1.15
+    return g.rename(columns={"Store": "المتجر", "service_month": "شهر الخدمة", "soa_reference_nr": "رقم الكشف (SOA)"})
 
 
 def _ct_skufam_upload_ui(key_prefix, fr=None):
@@ -12581,6 +12683,15 @@ if st.session_state["nav_page"] == "tab_accts":
                                     _pk = st.selectbox("أوردرات تعديل معيّن (للإكسيل اللي يتبعت لدعم نون)", _opts, key="acct_noon_chg_pick")
                                     _rf, _sk = [x.strip() for x in _pk.split("|")[:2]]
                                     _lazy_excel("acct_noon_chg_dl", lambda: _noon_changes_orders_x(_cf, _rf, _sk, tuple(_sel) if _sel else None), f"noon_changes_{file_timestamp()}.xlsx")
+                                try:
+                                    _stm_opts = sorted({str(x) for x in _CH["الكشف"].dropna()}, reverse=True)
+                                    if _stm_opts and _cf is not None and "Reference Nr" in _cf.columns:
+                                        st.markdown("**📄 تحميل دفعة (كشف) كاملة**")
+                                        _sp = st.selectbox("الكشف", _stm_opts, key="acct_noon_stm_full_pick")
+                                        _lazy_excel("acct_noon_stm_full_dl", lambda: _cf[_cf["Reference Nr"].astype(str).str.strip() == _sp].drop(columns=[c for c in ("_d",) if c in _cf.columns]),
+                                                    f"statement_{_sp}_{file_timestamp()}.xlsx", label="⬇️ تحميل الكشف كامل (كل الصفوف)")
+                                except Exception as _e:
+                                    st.caption(f"تعذّر تجهيز تحميل الكشف: {_e}")
                         elif _sub.startswith("📑"):
                             st.caption("بيطابق العقد على الحسابات الفعلية: إجمالي اللي اتخصم (إحالة + شحن FBN + التعديلات الرجعية/الإعانات + تخزين) كنسبة من مبيعات كل شهر "
                                        "(بتاريخ الأوردر) مقابل العمولة الشاملة المتفق عليها. الأرقام شاملة الضريبة (النسبة زي بعض). التخزين بيتسحب من تاب Noon_Storage_API.")
@@ -12637,7 +12748,17 @@ if st.session_state["nav_page"] == "tab_accts":
                                     for _c0 in ("المبيعات (شامل الضريبة)", "الفرق (ريال)", "FBB مستبعد (مبيعات)", "قسم برا العقد مستبعد"):
                                         _cfg[_c0] = st.column_config.NumberColumn(_c0, format="%.0f")
                                     st.dataframe(_T, use_container_width=True, hide_index=True, column_config=_cfg)
-                                    _lazy_excel("acct_ct_m_dl", lambda: _T, f"contract_monthly_{file_timestamp()}.xlsx", label="⬇️ تحميل الفروقات الشهرية (Excel)")
+                                    _fo_ = (_t.get("scope") or "FBN") == "FBN"
+                                    if st.button("📥 جهّز Excel الفروقات الشهرية (+ أرقام الكشوف)", key="acct_ct_m_prep"):
+                                        with st.spinner("بجهّز الملف..."):
+                                            try:
+                                                _stm_x = _noon_contract_statements(_tstores, _mf, _mt_, _fo_, _nver)
+                                            except Exception:
+                                                _stm_x = None
+                                            st.session_state["acct_ct_m_xl"] = _xl_multi([("الفروقات الشهرية", _T), ("الكشوف", _stm_x)])
+                                    if st.session_state.get("acct_ct_m_xl") is not None:
+                                        st.download_button("⬇️ تحميل الفروقات الشهرية (Excel)", data=st.session_state["acct_ct_m_xl"], file_name=f"contract_monthly_{file_timestamp()}.xlsx",
+                                                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_ct_m_dl")
                                     _AD = _noon_contract_ads_table(_cex, set(_T["الشهر"]))
                                     if not _AD.empty:
                                         with st.expander(f"📣 دعم الإعلانات المستلم ({float(_AD['دعم إعلانات مستلم'].sum()):,.0f} ريال) مقابل صرف الإعلانات"):
@@ -12690,7 +12811,13 @@ if st.session_state["nav_page"] == "tab_accts":
                                             st.caption(f"ملف الـ Excel فيه 5 شيتات: SKUs مخالفة (للإرسال لنون) · ملخص الأقسام · ملخص SKU · SKU × شهر · أوردرات مخالفة بالتفصيل بتواريخها (أكبر {len(_sko):,} زيادة، حد أقصى 50 ألف).")
                                             if st.button("📥 جهّز Excel لكل SKU", key="acct_ct_sku_xl_prep"):
                                                 with st.spinner("بجهّز الملف..."):
-                                                    st.session_state["acct_ct_sku_xl"] = _noon_contract_sku_xlsx(_skt, _skm, _sko)
+                                                    _fo = (_t.get("scope") or "FBN") == "FBN"
+                                                    try:
+                                                        _xt = [("الكشوف", _noon_contract_statements(_tstores, _mf, _mt_, _fo, _nver)),
+                                                               ("تعديل رجعي بالكشف و SKU", _noon_contract_retro_stm(_tstores, _mf, _mt_, _fo, _nver))]
+                                                    except Exception:
+                                                        _xt = []
+                                                    st.session_state["acct_ct_sku_xl"] = _noon_contract_sku_xlsx(_skt, _skm, _sko, _xt)
                                             if st.session_state.get("acct_ct_sku_xl") is not None:
                                                 st.download_button("⬇️ تحميل Excel (SKU)", data=st.session_state["acct_ct_sku_xl"],
                                                                    file_name=f"contract_sku_{file_timestamp()}.xlsx",
@@ -12755,12 +12882,14 @@ if st.session_state["nav_page"] == "tab_accts":
                                         st.caption("لو قسم داخل العقد ظاهر «برا العقد» (أو العكس)، ابعتلي أسماء الأقسام وأظبط القايمة.")
                                         _lazy_excel("acct_ct_fam_dl", lambda: _FAM, f"contract_families_{file_timestamp()}.xlsx", label="⬇️ تحميل جدول الأقسام (Excel)")
                                     with st.expander("📦 كل التفاصيل في ملف Excel واحد"):
-                                        st.caption("شيتات: الفروقات الشهرية · دعم الإعلانات · التخزين الشهري · الأقسام · SKUs بدون قسم. (تفصيل كل SKU والتخزين الخام ليهم زرارهم فوق.)")
+                                        st.caption("شيتات: الفروقات الشهرية · دعم الإعلانات · التخزين الشهري · الأقسام · SKUs بدون قسم · الكشوف (أرقام PS) · التعديل الرجعي بالكشف. (تفصيل كل SKU والتخزين الخام ليهم زرارهم فوق.)")
                                         if st.button("📥 جهّز الملف الشامل", key="acct_ct_all_prep"):
                                             with st.spinner("بجهّز الملف..."):
                                                 st.session_state["acct_ct_all_xl"] = _xl_multi([
                                                     ("الفروقات الشهرية", _T), ("دعم الإعلانات", _AD), ("التخزين الشهري", _stt),
-                                                    ("الأقسام", _FAM), ("SKUs بدون قسم", _us if _us is not None else None)])
+                                                    ("الأقسام", _FAM), ("SKUs بدون قسم", _us if _us is not None else None),
+                                                    ("الكشوف", _noon_contract_statements(_tstores, _mf, _mt_, (_t.get("scope") or "FBN") == "FBN", _nver)),
+                                                    ("تعديل رجعي بالكشف و SKU", _noon_contract_retro_stm(_tstores, _mf, _mt_, (_t.get("scope") or "FBN") == "FBN", _nver))])
                                         if st.session_state.get("acct_ct_all_xl") is not None:
                                             st.download_button("⬇️ تحميل الملف الشامل (Excel)", data=st.session_state["acct_ct_all_xl"],
                                                                file_name=f"contract_all_{file_timestamp()}.xlsx",
