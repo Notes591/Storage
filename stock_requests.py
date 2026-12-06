@@ -654,6 +654,7 @@ _CT_DDL = [
     "CREATE TABLE IF NOT EXISTS app_contract_info (contract TEXT PRIMARY KEY, summary TEXT, updated_at TIMESTAMPTZ DEFAULT now())",
     "CREATE TABLE IF NOT EXISTS app_contract_terms (id SERIAL PRIMARY KEY, contract TEXT NOT NULL, kind TEXT DEFAULT 'flat_commission', "
     "stores TEXT, rate NUMERIC, check_from TEXT, check_to TEXT, note TEXT)",
+    "ALTER TABLE app_contract_terms ADD COLUMN IF NOT EXISTS fam_rates TEXT",
 ]
 
 
@@ -717,16 +718,21 @@ def _ct_summary_set(name, text):
 def _ct_terms(name=None):
     def f(cur):
         if name:
-            cur.execute("SELECT id, contract, kind, stores, rate, check_from, check_to, note FROM app_contract_terms WHERE contract=%s ORDER BY id", (name,))
+            cur.execute("SELECT id, contract, kind, stores, rate, check_from, check_to, note, fam_rates FROM app_contract_terms WHERE contract=%s ORDER BY id", (name,))
         else:
-            cur.execute("SELECT id, contract, kind, stores, rate, check_from, check_to, note FROM app_contract_terms ORDER BY id")
-        return [dict(zip(("id", "contract", "kind", "stores", "rate", "check_from", "check_to", "note"), r)) for r in cur.fetchall()]
+            cur.execute("SELECT id, contract, kind, stores, rate, check_from, check_to, note, fam_rates FROM app_contract_terms ORDER BY id")
+        return [dict(zip(("id", "contract", "kind", "stores", "rate", "check_from", "check_to", "note", "fam_rates"), r)) for r in cur.fetchall()]
     return _ct_pg(f)
 
 
-def _ct_term_add(name, stores, rate, check_from, check_to, note=""):
-    _ct_pg(lambda cur: cur.execute("INSERT INTO app_contract_terms (contract, kind, stores, rate, check_from, check_to, note) VALUES (%s,'flat_commission',%s,%s,%s,%s,%s)",
-                                   (name, ",".join(stores), float(rate), check_from, check_to, note)))
+def _ct_term_add(name, stores, rate, check_from, check_to, note="", fam_rates=""):
+    _ct_pg(lambda cur: cur.execute("INSERT INTO app_contract_terms (contract, kind, stores, rate, check_from, check_to, note, fam_rates) VALUES (%s,'flat_commission',%s,%s,%s,%s,%s,%s)",
+                                   (name, ",".join(stores), float(rate), check_from, check_to, note, fam_rates)))
+
+
+def _ct_term_update(term_id, stores, rate, check_from, check_to, note, fam_rates):
+    _ct_pg(lambda cur: cur.execute("UPDATE app_contract_terms SET stores=%s, rate=%s, check_from=%s, check_to=%s, note=%s, fam_rates=%s WHERE id=%s",
+                                   (",".join(stores), float(rate), check_from, check_to, note, fam_rates, int(term_id))))
 
 
 def _ct_term_del(term_id):
@@ -769,19 +775,109 @@ def _ct_months(a, b):
     return out
 
 
-_CT_COVERED_FAMS = {"kitchen_dining", "home_decor", "home_improvement", "bath_bedding", "bedding", "bath", "sports", "sports_outdoor", "sports_outdoors"}
+_CT_SKUFAM_DDL = "CREATE TABLE IF NOT EXISTS app_sku_family (k TEXT PRIMARY KEY, family TEXT, updated_at TIMESTAMPTZ DEFAULT now())"
 
 
-def _ct_family_rate(fam, rate):
-    """نسبة العقد للقسم: ألعاب 20% (أو أقل لو النسبة العامة أقل)، أقسام العقد التانية = النسبة العامة، أي قسم تاني = None (برا العقد). '?' = قسم غير معروف → النسبة العامة."""
+def _ct_manual_joins(col, cur):
+    """joins لجدول التصنيفات اليدوية (SKU / Partner SKU → قسم) اللي رفعها المستخدم. بيرجّع (نص الـ joins، قايمة أعمدة القسم بالترتيب)."""
+    cur.execute(_CT_SKUFAM_DDL)
+    j, srcs = "", []
+    for _fk, _al in (("Partner SKUs", "mkp"), ("SKUs", "mks")):
+        if _fk in col:
+            j += ' LEFT JOIN app_sku_family %s ON %s.k = btrim(f."%s") ' % (_al, _al, col[_fk])
+            srcs.append("lower(btrim(%s.family))" % _al)
+    return j, srcs
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _ct_known_fams():
+    """كل الأقسام الموجودة في دفترك (DailyOrders_API + Inventory_API_Raw) — عشان تختار منها بدل ما تكتب."""
+    def f(cur):
+        out = set()
+        for title, fam_h in (("DailyOrders_API", "family"), ("Inventory_API_Raw", "family")):
+            cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", (title,))
+            m = cur.fetchone()
+            if not m:
+                continue
+            cm = {str(h).strip(): c for h, c in zip(m[1], m[2])}
+            if fam_h in cm:
+                cur.execute('SELECT DISTINCT lower(btrim("%s")) FROM sheet_copy."%s" WHERE btrim(coalesce("%s", \'\')) <> \'\'' % (cm[fam_h], m[0], cm[fam_h]))
+                out |= {r[0] for r in cur.fetchall()}
+        return sorted(out)
+    try:
+        return _ct_pg(f)
+    except Exception:
+        return []
+
+
+def _ct_skufam_import(rows):
+    """rows: قايمة (مفتاح SKU أو Partner SKU، قسم). بيحفظهم/يحدّثهم في app_sku_family."""
+    def f(cur):
+        cur.execute(_CT_SKUFAM_DDL)
+        n = 0
+        for k, fam in rows:
+            k, fam = str(k or "").strip(), str(fam or "").strip().lower()
+            if k and fam:
+                cur.execute("INSERT INTO app_sku_family (k, family, updated_at) VALUES (%s,%s,now()) "
+                            "ON CONFLICT (k) DO UPDATE SET family=EXCLUDED.family, updated_at=now()", (k, fam))
+                n += 1
+        return n
+    return _ct_pg(f)
+
+
+def _ct_skufam_count():
+    def f(cur):
+        cur.execute(_CT_SKUFAM_DDL)
+        cur.execute("SELECT count(*) FROM app_sku_family")
+        return cur.fetchone()[0]
+    return _ct_pg(f)
+
+
+def _ct_skufam_clear():
+    def f(cur):
+        cur.execute(_CT_SKUFAM_DDL)
+        cur.execute("DELETE FROM app_sku_family")
+    _ct_pg(f)
+
+
+def _ct_fr_editor(key, text):
+    """محرر الأقسام ونسبها: جدول، اسم القسم بتختاره من قايمة الأقسام اللي في دفترك (مفيش كتابة)، والنسبة رقم. بيرجّع النص «قسم=نسبة, ...»."""
+    base = _ct_parse_fr(text)
+    opts = sorted(set(_ct_known_fams()) | set(base))
+    df0 = pd.DataFrame([{"القسم": k, "النسبة %": v} for k, v in base.items()], columns=["القسم", "النسبة %"])
+    ed = st.data_editor(df0, num_rows="dynamic", hide_index=True, use_container_width=True, key=key,
+                        column_config={"القسم": st.column_config.SelectboxColumn("القسم (اختار من القايمة)", options=opts, required=True),
+                                       "النسبة %": st.column_config.NumberColumn("النسبة %", min_value=0.0, max_value=100.0, step=0.5, required=True)})
+    st.caption("أي قسم مش في الجدول ده بيتحسب برا العقد. اضغط ➕ في آخر الجدول لإضافة قسم.")
+    return ", ".join(f"{str(r['القسم']).strip()}={float(r['النسبة %']):g}" for _, r in ed.iterrows() if str(r.get("القسم") or "").strip() and pd.notna(r.get("النسبة %")))
+
+
+_CT_DEFAULT_FR = "toys=20, kitchen_dining=25, home_decor=25, home_improvement=25, bath_bedding=25, bedding=25, bath=25, sports_outdoor=25"
+
+
+def _ct_parse_fr(text):
+    """«toys=20, kitchen_dining=25» → {'toys': 20.0, ...}. فاضي = الافتراضي (عقد Five Star). أي قسم مش مكتوب = برا العقد."""
+    import re as _re
+    t = text if (text and str(text).strip()) else _CT_DEFAULT_FR
+    out = {}
+    for part in _re.split(r"[,;\n]+", str(t)):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k = k.strip().lower()
+        try:
+            out[k] = float(v.strip().replace("%", ""))
+        except ValueError:
+            continue
+    return out
+
+
+def _ct_family_rate(fam, rate, fr=None):
+    """نسبة العقد للقسم من جدول الأقسام (fr). قسم مش في الجدول = None (برا العقد). '?' = قسم غير معروف → النسبة العامة."""
     f = str(fam or "").strip().lower()
     if f in ("", "?"):
         return float(rate)
-    if f.startswith("toy"):
-        return min(float(rate), 20.0)
-    if f in _CT_COVERED_FAMS:
-        return float(rate)
-    return None
+    return _ct_parse_fr(fr).get(f)
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -848,6 +944,9 @@ def _noon_contract_check(stores, m_from, m_to, ver=0):
                                 'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = btrim(f."%s") '
                                 % (c_i[_ik], c_i["family"], t_i, c_i["family"], c_i[_ik], _al, _al, col[_fk]))
                         _sk.append("%s.fam" % _al)
+            _mj, _ms = _ct_manual_joins(col, cur)
+            j_d += _mj
+            _sk = _ms + _sk
             if _sk:
                 fam = "coalesce(db.fam, %s, '?')" % ", ".join(_sk)
         ty, od, st_ = 'f."%s"' % col["Transaction Type"], 'f."%s"' % col["Order Date"], 'f."%s"' % col["Store"]
@@ -924,6 +1023,11 @@ def _noon_contract_unknown_skus(stores, m_from, m_to, ver=0):
         j = ('LEFT JOIN (SELECT btrim("%s") AS o FROM sheet_copy."%s" WHERE btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) db ON db.o = btrim(f."%s") '
              % (c_d["order_nr"], t_d, c_d["family"], col["Order Nr"]))
         fams = ["db.o IS NOT NULL"]
+        cur.execute(_CT_SKUFAM_DDL)
+        for _fk, _al in (("Partner SKUs", "mkp"), ("SKUs", "mks")):
+            if _fk in col:
+                j += ' LEFT JOIN app_sku_family %s ON %s.k = btrim(f."%s") AND btrim(coalesce(%s.family, \'\')) <> \'\' ' % (_al, _al, col[_fk], _al)
+                fams.append("%s.k IS NOT NULL" % _al)
         for _fk, _dk in (("Partner SKUs", "partner_sku"), ("SKUs", "sku")):
             if _fk in col and _dk in c_d:
                 _a = "k_" + _dk
@@ -1004,6 +1108,10 @@ def _ct_ctx(cur):
                       'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = btrim(f."%s") '
                       % (c_i[_ik], c_i["family"], t_i, c_i["family"], c_i[_ik], _al, _al, col[_fk]))
                 srcs.append("%s.fam" % _al)
+    _mj, _ms = _ct_manual_joins(col, cur)
+    j += _mj
+    if _ms:
+        srcs = (srcs[:1] + _ms + srcs[1:]) if srcs and srcs[0] == "db.fam" else (_ms + srcs)
     if srcs:
         fam = "coalesce(%s, '?')" % ", ".join(srcs)
     ty = 'f."%s"' % col["Transaction Type"]
@@ -1014,15 +1122,15 @@ def _ct_ctx(cur):
                 fee_only="(%s = 'order_update' AND abs(coalesce(%s, 0)) <= 0.01)" % (ty, net))
 
 
-def _ct_rate_sql(fam_expr, rate):
-    """نفس منطق _ct_family_rate بس كـ CASE في SQL: ألعاب = min(rate,20)، أقسام العقد/المجهول = rate، غيرهم NULL."""
-    covered = ",".join("'%s'" % f for f in sorted(_CT_COVERED_FAMS))
-    return ("(CASE WHEN %s LIKE 'toy%%%%' THEN %s WHEN %s IN (%s) OR %s IN ('', '?') THEN %s ELSE NULL END)"
-            % (fam_expr, min(float(rate), 20.0), fam_expr, covered, fam_expr, float(rate)))
+def _ct_rate_sql(fam_expr, rate, fr=None):
+    """نفس منطق _ct_family_rate بس كـ CASE في SQL."""
+    import re as _re
+    whens = " ".join("WHEN %s = '%s' THEN %s" % (fam_expr, k.replace("'", "''"), v) for k, v in _ct_parse_fr(fr).items() if _re.fullmatch(r"[a-z0-9_ &\-]+", k))
+    return "(CASE WHEN %s IN ('', '?') THEN %s %s ELSE NULL END)" % (fam_expr, float(rate), whens)
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def _noon_contract_sku(stores, m_from, m_to, rate, ver=0):
+def _noon_contract_sku(stores, m_from, m_to, rate, fr=None, ver=0):
     """مطابقة العقد لكل SKU (إحالة + شحن FBN + تعديلات رجعية + إعانات، من غير التخزين لأنه مش مربوط بـ SKU).
     بيرجّع (df SKU×شهر، df أوردرات مخالفة بالتفصيل — أكبر 50 ألف زيادة)."""
     import psycopg2
@@ -1056,7 +1164,7 @@ def _noon_contract_sku(stores, m_from, m_to, rate, ver=0):
         # أوردرات (بند) مخالفة بالتفصيل
         item = ('f."%s"' % col["Item Nr"]) if "Item Nr" in col else "''"
         td = ('max(btrim(f."%s"))' % col["Transaction Date"]) if "Transaction Date" in col else "''"
-        rate_c = _ct_rate_sql("fam", rate)
+        rate_c = _ct_rate_sql("fam", rate, fr)
         inner = ("SELECT btrim(f.\"%s\") AS order_nr, btrim(%s) AS item_nr, %s AS store, min(btrim(%s)) AS order_date, %s AS last_txn, "
                  "%s AS sku, %s AS psku, %s AS fam, sum(coalesce(%s,0)) AS sales, sum(coalesce(%s,0)) AS ref, sum(coalesce(%s,0)) AS ful, "
                  "sum(CASE WHEN %s THEN coalesce(%s,0) ELSE 0 END) AS retro, sum(CASE WHEN %s THEN 0 ELSE coalesce(%s,0) END) AS subs "
@@ -1078,14 +1186,14 @@ def _noon_contract_sku(stores, m_from, m_to, rate, ver=0):
         conn.close()
 
 
-def _noon_contract_sku_table(d, rate, today=None):
+def _noon_contract_sku_table(d, rate, today=None, fr=None):
     """بيحوّل أرقام SKU×شهر لجدول مطابقة لكل SKU (على الفترة كلها) + جدول SKU×شهر. الحالة: 🔴 مخالف / ✅ مطبّق / 🟡 أقل / ⏳ لسه، ومعاها «السبب»."""
     import datetime as _d
     today = today or _d.date.today()
     if d is None or d.empty:
         return pd.DataFrame(), pd.DataFrame()
     d = d.copy()
-    d["rate"] = d["fam"].map(lambda f: _ct_family_rate(f, rate))
+    d["rate"] = d["fam"].map(lambda f: _ct_family_rate(f, rate, fr))
     d = d[d["rate"].notna()].copy()
     if d.empty:
         return pd.DataFrame(), pd.DataFrame()
@@ -1176,13 +1284,13 @@ def _noon_contract_ads_table(ex, months):
     return pd.DataFrame(rows)
 
 
-def _noon_contract_table(d, ex, rate, today=None):
+def _noon_contract_table(d, ex, rate, today=None, fr=None):
     """يحوّل أرقام _noon_contract_check لجدول مطابقة. FBB بيتشال، وأي قسم برا العقد بيتشال، والنسبة المتفق عليها بتتحسب حسب قسم كل أوردر (ألعاب 20%).
     بيرجّع (الجدول، جدول الأقسام للمراجعة، dict إجماليات)."""
     import datetime as _d
     today = today or _d.date.today()
     d = d.copy()
-    d["rate_i"] = d["fam"].map(lambda f: _ct_family_rate(f, rate))
+    d["rate_i"] = d["fam"].map(lambda f: _ct_family_rate(f, rate, fr))
     fbb = d[d["mdl"] == "B"].groupby(["الشهر", "المتجر"])["sales"].sum()
     out_c = d[(d["mdl"] != "B") & d["rate_i"].isna()].groupby(["الشهر", "المتجر"])["sales"].sum()
     unk = d[(d["mdl"] != "B") & (d["fam"] == "?")].groupby(["الشهر", "المتجر"])["sales"].sum()
@@ -10078,7 +10186,7 @@ def render_contracts_tab():
                 _ct_summary_set(_FIVESTAR_H2_NAME, _FIVESTAR_H2_SUMMARY)
                 if not _ct_terms(_FIVESTAR_H2_NAME):
                     _ct_term_add(_FIVESTAR_H2_NAME, ["noon14163", "noon21164", "noon40627"], 25, "2026-04", "2026-12",
-                                 "عمولة ثابتة شاملة (إحالة + شحن FBN + تخزين) — المطابقة من أبريل 2026 بطلب الإدارة")
+                                 "عمولة ثابتة شاملة (إحالة + شحن FBN + تخزين) — المطابقة من أبريل 2026 بطلب الإدارة", _CT_DEFAULT_FR)
                 st.success("✅ اتجهّز — ارفع ملفّي العقد من تحت")
                 st.rerun()
             if _names:
@@ -10110,7 +10218,7 @@ def render_contracts_tab():
                 _tm = _ct_terms(_cn)
                 if _tm:
                     st.dataframe(pd.DataFrame([{"#": t["id"], "المتاجر": t["stores"], "العمولة الشاملة %": float(t["rate"] or 0),
-                                                 "من شهر": t["check_from"], "إلى شهر": t["check_to"], "ملاحظة": t["note"]} for t in _tm]),
+                                                 "من شهر": t["check_from"], "إلى شهر": t["check_to"], "الأقسام": (t.get("fam_rates") or _CT_DEFAULT_FR), "ملاحظة": t["note"]} for t in _tm]),
                                  use_container_width=True, hide_index=True)
                     _dt = st.selectbox("حذف بند", [""] + [str(t["id"]) for t in _tm], key=f"ct_td_{_cn}")
                     if _dt and st.button("🗑️ حذف البند", key=f"ct_tdb_{_cn}"):
@@ -10124,10 +10232,27 @@ def render_contracts_tab():
                     _tr_ = _t2.number_input("العمولة الشاملة %", value=25.0, step=0.5)
                     _tf_ = _t3.text_input("من شهر (yyyy-mm)", value="2026-04")
                     _tt_ = _t4.text_input("إلى شهر", value="2026-12")
+                    st.markdown("**الأقسام ونسبها**")
+                    _tfr_ = _ct_fr_editor(f"ct_fr_new_{_cn}", _CT_DEFAULT_FR)
                     _tn_ = st.text_input("ملاحظة (اختياري)")
                     if st.form_submit_button("➕ إضافة بند عمولة ثابتة"):
-                        _ct_term_add(_cn, [x.strip() for x in _ts_.split(",") if x.strip()], _tr_, _tf_.strip(), _tt_.strip(), _tn_.strip())
+                        _ct_term_add(_cn, [x.strip() for x in _ts_.split(",") if x.strip()], _tr_, _tf_.strip(), _tt_.strip(), _tn_.strip(), _tfr_.strip())
                         st.rerun()
+                if _tm:
+                    with st.expander("✏️ تعديل بند (المتاجر / النسبة / المدة / الأقسام)"):
+                        _ep = st.selectbox("البند", [str(t["id"]) for t in _tm], key=f"ct_ep_{_cn}")
+                        _et = next(t for t in _tm if str(t["id"]) == _ep)
+                        _e1, _e2, _e3, _e4 = st.columns([3, 1, 1, 1])
+                        _es = _e1.text_input("المتاجر", value=_et["stores"] or "", key=f"ct_es_{_cn}_{_ep}")
+                        _er = _e2.number_input("العمولة الشاملة %", value=float(_et["rate"] or 25), step=0.5, key=f"ct_er_{_cn}_{_ep}")
+                        _ef = _e3.text_input("من شهر", value=_et["check_from"] or "", key=f"ct_ef_{_cn}_{_ep}")
+                        _ee = _e4.text_input("إلى شهر", value=_et["check_to"] or "", key=f"ct_ee_{_cn}_{_ep}")
+                        st.markdown("**الأقسام ونسبها**")
+                        _efr = _ct_fr_editor(f"ct_efr_{_cn}_{_ep}", _et.get("fam_rates") or _CT_DEFAULT_FR)
+                        _en = st.text_input("ملاحظة", value=_et["note"] or "", key=f"ct_en_{_cn}_{_ep}")
+                        if st.button("💾 حفظ التعديل", key=f"ct_eb_{_cn}_{_ep}"):
+                            _ct_term_update(_ep, [x.strip() for x in _es.split(",") if x.strip()], _er, _ef.strip(), _ee.strip(), _en.strip(), _efr.strip())
+                            st.rerun()
         except Exception as _ce:
             st.warning(f"⚠️ ملفات/ملخص العقود محتاجة PostgreSQL: {_ce}")
 
@@ -12169,7 +12294,8 @@ if st.session_state["nav_page"] == "tab_accts":
                                 _cc1, _cc2 = st.columns(2)
                                 _mf = _cc1.selectbox("من شهر", _mm, index=0, key="acct_ct_mf")
                                 _mt_ = _cc2.selectbox("إلى شهر", _mm, index=len(_mm) - 1, key="acct_ct_mt")
-                                _tstores = tuple(x.strip() for x in (_t["stores"] or "").split(",") if x.strip())
+                                _tstores_all = [x.strip() for x in (_t["stores"] or "").split(",") if x.strip()]
+                                _tstores = tuple(st.multiselect("المتاجر (اختار متجر أو أكتر)", _tstores_all, default=_tstores_all, key=f"acct_ct_st_{_t['id']}") or _tstores_all)
                                 try:
                                     _ctd, _cex = _noon_contract_check(_tstores, _mf, _mt_, _nver)
                                 except Exception as _e:
@@ -12181,7 +12307,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                     st.info("مفيش أوردرات للمتاجر دي في الفترة.")
                                 else:
                                     _rate = float(_t["rate"] or 25)
-                                    _T, _FAM, _TOT = _noon_contract_table(_ctd, _cex, _rate)
+                                    _T, _FAM, _TOT = _noon_contract_table(_ctd, _cex, _rate, None, _t.get("fam_rates"))
                                     _allin = (_TOT["cost"] / _TOT["sales"] * 100) if _TOT["sales"] else 0.0
                                     _expd = (_TOT["exp"] / _TOT["pos"] * 100) if _TOT["pos"] else _rate
                                     _bad_ = _T[_T["الحالة"].str.startswith("🔴")]
@@ -12217,8 +12343,8 @@ if st.session_state["nav_page"] == "tab_accts":
                                     if st.button("🔎 تفصيل كل SKU (+ Excel بالتواريخ)", key="acct_ct_sku_btn"):
                                         with st.spinner("بحسب لكل SKU... (ممكن ياخد دقيقة)"):
                                             try:
-                                                _skd, _sko = _noon_contract_sku(_tstores, _mf, _mt_, _rate, _nver)
-                                                _skt, _skm = _noon_contract_sku_table(_skd, _rate)
+                                                _skd, _sko = _noon_contract_sku(_tstores, _mf, _mt_, _rate, _t.get("fam_rates"), _nver)
+                                                _skt, _skm = _noon_contract_sku_table(_skd, _rate, None, _t.get("fam_rates"))
                                                 st.session_state["acct_ct_sku_res"] = (_skt, _skm, _sko, _tp, _mf, _mt_)
                                             except Exception as _e:
                                                 st.session_state["acct_ct_sku_res"] = None
@@ -12270,7 +12396,53 @@ if st.session_state["nav_page"] == "tab_accts":
                                             else:
                                                 st.dataframe(_us, use_container_width=True, hide_index=True,
                                                              column_config={"المبيعات (شامل الضريبة)": st.column_config.NumberColumn(format="%.0f")})
-                                                _lazy_excel("ct_unk_dl", lambda: _us, f"skus_no_family_{file_timestamp()}.xlsx")
+                                                _tpl = _us.copy()
+                                                _tpl["القسم"] = ""
+                                                _lazy_excel("ct_unk_dl", lambda: _tpl, f"skus_no_family_{file_timestamp()}.xlsx", label="⬇️ تحميل نموذج (املا عمود «القسم»)")
+                                            st.markdown("**📤 ارفع الملف بعد ما تملا عمود «القسم»**")
+                                            st.caption("الأعمدة المطلوبة: SKU و/أو Partner SKU، وعمود القسم (اسم القسم زي ما في قايمة الأقسام). الصفوف اللي القسم فيها فاضي بتتتجاهل.")
+                                            _upf = st.file_uploader("ملف التصنيفات (Excel / CSV)", type=["xlsx", "xls", "csv"], key="ct_skufam_up")
+                                            if _upf is not None:
+                                                try:
+                                                    _udf = pd.read_csv(_upf) if _upf.name.lower().endswith(".csv") else pd.read_excel(_upf)
+                                                    _cm = {str(c0).strip().lower(): c0 for c0 in _udf.columns}
+                                                    _fc = _cm.get("القسم") or _cm.get("family")
+                                                    _kc1, _kc2 = _cm.get("sku"), _cm.get("partner sku") or _cm.get("partner_sku")
+                                                    if not _fc or not (_kc1 or _kc2):
+                                                        st.error("لازم عمود «القسم» (أو family) وعمود SKU أو Partner SKU.")
+                                                    else:
+                                                        _pairs = []
+                                                        for _, _r in _udf.iterrows():
+                                                            _fv = str(_r[_fc]).strip().lower() if pd.notna(_r[_fc]) else ""
+                                                            if not _fv:
+                                                                continue
+                                                            for _kk in (_kc1, _kc2):
+                                                                if _kk and pd.notna(_r[_kk]) and str(_r[_kk]).strip():
+                                                                    _pairs.append((str(_r[_kk]).strip(), _fv))
+                                                        _known = set(_ct_known_fams()) | set(_ct_parse_fr(_t.get("fam_rates")))
+                                                        _newf = sorted({p_[1] for p_ in _pairs} - _known)
+                                                        st.write(f"جاهز للاستيراد: **{len(_pairs):,}** مفتاح.")
+                                                        if _newf:
+                                                            st.warning("أقسام مش موجودة في دفترك ولا في البند (راجع الكتابة): " + "، ".join(_newf[:30]))
+                                                        if _pairs and st.button("📥 استورد التصنيفات", key="ct_skufam_btn"):
+                                                            _n = _ct_skufam_import(_pairs)
+                                                            for _fn in (_noon_contract_check, _noon_contract_sku, _noon_contract_unknown_skus):
+                                                                _fn.clear()
+                                                            st.success(f"✅ اتحفظ {_n:,} تصنيف — الصفحة هتتحدّث.")
+                                                            st.rerun()
+                                                except Exception as _ue:
+                                                    st.error(f"تعذّرت قراءة الملف: {_ue}")
+                                            try:
+                                                _nm = _ct_skufam_count()
+                                            except Exception:
+                                                _nm = 0
+                                            if _nm:
+                                                st.caption(f"التصنيفات اليدوية المحفوظة: {_nm:,}")
+                                                if st.button("🗑️ مسح كل التصنيفات اليدوية", key="ct_skufam_clr"):
+                                                    _ct_skufam_clear()
+                                                    for _fn in (_noon_contract_check, _noon_contract_sku, _noon_contract_unknown_skus):
+                                                        _fn.clear()
+                                                    st.rerun()
                                     with st.expander("🗂️ الأقسام (family) الموجودة في دفترك وإزاي اتحسبت"):
                                         st.dataframe(_FAM, use_container_width=True, hide_index=True,
                                                      column_config={"المبيعات (شامل الضريبة)": st.column_config.NumberColumn(format="%.0f")})
