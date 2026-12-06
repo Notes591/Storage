@@ -862,12 +862,21 @@ def _noon_contract_check(stores, m_from, m_to, ver=0):
         cur.execute(sql, (m_from, m_to, list(stores)))
         d = pd.DataFrame(cur.fetchall(), columns=["الشهر", "المتجر", "fam", "mdl", "sales", "ref", "ful", "retro", "subs", "orders"])
         # تخزين وريبيت لكل متجر/شهر
-        ex = pd.DataFrame(columns=["الشهر", "المتجر", "rebate", "stor_ch", "stor_sub"])
+        ex = pd.DataFrame(columns=["الشهر", "المتجر", "rebate", "stor_ch", "stor_sub", "ad_fee"])
         rb, sg = {}, {}
         if "Non-Order Subsidies including VAT" in col and "Transaction Date" in col:
             cur.execute('SELECT left(btrim(f."%s"), 7), %s, sum(coalesce(%s,0)) FROM sheet_copy."%s" f WHERE left(btrim(f."%s"), 7) BETWEEN %%s AND %%s AND %s = ANY(%%s) GROUP BY 1, 2'
                         % (col["Transaction Date"], st_, nx("Non-Order Subsidies including VAT"), table, col["Transaction Date"], st_), (m_from, m_to, list(stores)))
             rb = {(r[0], r[1]): float(r[2]) for r in cur.fetchall()}
+        # صرف الإعلانات من الدفتر (Advertising Fee في الرسوم بدون أوردر) لحد الشهر اللي بعد آخر شهر (عشان نقارن بدعم الإعلانات)
+        af = {}
+        if "Non-Order Fees including VAT" in col and "Transaction Date" in col and "Title" in col:
+            _y, _mo = int(m_to[:4]), int(m_to[5:7])
+            _nx = "%04d-%02d" % (_y + (_mo // 12), (_mo % 12) + 1)
+            cur.execute('SELECT left(btrim(f."%s"), 7), %s, sum(-coalesce(%s,0)) FROM sheet_copy."%s" f WHERE position(\'advertising fee\' in lower(coalesce(f."%s", \'\'))) > 0 '
+                        'AND left(btrim(f."%s"), 7) BETWEEN %%s AND %%s AND %s = ANY(%%s) GROUP BY 1, 2'
+                        % (col["Transaction Date"], st_, nx("Non-Order Fees including VAT"), table, col["Title"], col["Transaction Date"], st_), (m_from, _nx, list(stores)))
+            af = {(r[0], r[1]): float(r[2] or 0) for r in cur.fetchall()}
         t2, c2 = _tab("Noon_Storage_API")
         if t2 and all(k in c2 for k in ("Store", "service_month", "charged_amount")):
             sub = ("(CASE WHEN position('subsidy' in lower(coalesce(\"%s\", ''))) > 0 THEN 1 ELSE 0 END)" % c2["description_en"]) if "description_en" in c2 else "0"
@@ -876,8 +885,9 @@ def _noon_contract_check(stores, m_from, m_to, ver=0):
                         'AND btrim("%s") = ANY(%%s) GROUP BY 1, 2' % (c2["service_month"], c2["Store"], sub, c2["charged_amount"], sub, c2["charged_amount"],
                                                                      t2, c2["service_month"], c2["Store"]), (m_from, m_to, list(stores)))
             sg = {(r[0], r[1]): (float(r[2] or 0) * 1.15, float(r[3] or 0) * 1.15) for r in cur.fetchall()}
-        keys = sorted(set(rb) | set(sg) | set(zip(d["الشهر"], d["المتجر"])))
-        ex = pd.DataFrame([{"الشهر": k[0], "المتجر": k[1], "rebate": rb.get(k, 0.0), "stor_ch": sg.get(k, (0.0, 0.0))[0], "stor_sub": sg.get(k, (0.0, 0.0))[1]} for k in keys])
+        keys = sorted(set(rb) | set(sg) | set(af) | set(zip(d["الشهر"], d["المتجر"])))
+        ex = pd.DataFrame([{"الشهر": k[0], "المتجر": k[1], "rebate": rb.get(k, 0.0), "stor_ch": sg.get(k, (0.0, 0.0))[0], "stor_sub": sg.get(k, (0.0, 0.0))[1],
+                            "ad_fee": af.get(k, 0.0)} for k in keys])
         return d, ex
     finally:
         conn.close()
@@ -1143,6 +1153,27 @@ def _noon_contract_sku_xlsx(t, m, o):
             oo["الزيادة (ريال)"] = oo["إجمالي الخصم"] - oo["نسبة العقد %"] / 100.0 * oo["سعر البيع (شامل الضريبة)"]
         oo.to_excel(w, sheet_name="أوردرات مخالفة", index=False)
     return buf.getvalue()
+
+
+def _noon_contract_ads_table(ex, months):
+    """دعم الإعلانات المستلم (Non-Order Subsidies) مقابل صرف الإعلانات (Advertising Fee) في نفس الشهر والشهر اللي بعده. للعرض والمقارنة بس."""
+    if ex is None or ex.empty or "ad_fee" not in ex.columns:
+        return pd.DataFrame()
+    e = ex.copy()
+    fee = {(r["الشهر"], r["المتجر"]): float(r["ad_fee"]) for _, r in e.iterrows()}
+
+    def _next(m):
+        y, mo = int(m[:4]), int(m[5:7])
+        return "%04d-%02d" % (y + (mo // 12), (mo % 12) + 1)
+    rows = []
+    for _, r in e.iterrows():
+        if r["الشهر"] not in months or float(r["rebate"]) == 0:
+            continue
+        sub_, f0, f1 = float(r["rebate"]), fee.get((r["الشهر"], r["المتجر"]), 0.0), fee.get((_next(r["الشهر"]), r["المتجر"]), 0.0)
+        rows.append({"الشهر": r["الشهر"], "المتجر": r["المتجر"], "دعم إعلانات مستلم": sub_, "صرف إعلانات نفس الشهر": f0,
+                     "صرف إعلانات الشهر اللي بعده": f1,
+                     "ملاحظة": "✅ الصرف أكبر من الدعم" if max(f0, f1) >= sub_ else "🟡 الصرف أقل من الدعم — راجع إنك صرفت الرصيد"})
+    return pd.DataFrame(rows)
 
 
 def _noon_contract_table(d, ex, rate, today=None):
@@ -12171,6 +12202,13 @@ if st.session_state["nav_page"] == "tab_accts":
                                         _cfg[_c0] = st.column_config.NumberColumn(_c0, format="%.0f")
                                     st.dataframe(_T, use_container_width=True, hide_index=True, column_config=_cfg)
                                     _lazy_excel("acct_ct_m_dl", lambda: _T, f"contract_monthly_{file_timestamp()}.xlsx", label="⬇️ تحميل الفروقات الشهرية (Excel)")
+                                    _AD = _noon_contract_ads_table(_cex, set(_T["الشهر"]))
+                                    if not _AD.empty:
+                                        with st.expander(f"📣 دعم الإعلانات المستلم ({float(_AD['دعم إعلانات مستلم'].sum()):,.0f} ريال) مقابل صرف الإعلانات"):
+                                            st.caption("الدعم = «Advertising Fee (Subsidy)» في الدفتر (نون بتدفع الريبيت على شكل رصيد إعلانات). العقد بيطلب صرفه على إعلانات في الشهر اللي بعده. "
+                                                       "ده للعرض والمقارنة، مش مخصوم من الفرق (العقد بيفصل الريبيت عن العمولة)، ومش مؤكد إنه ريبيت العقد بالظبط (ممكن دعم إعلانات عادي).")
+                                            st.dataframe(_AD, use_container_width=True, hide_index=True,
+                                                         column_config={c0: st.column_config.NumberColumn(c0, format="%.0f") for c0 in _AD.columns if c0.startswith(("دعم", "صرف"))})
                                     st.caption(f"مستبعد من الحساب: مبيعات FBB {_TOT['fbb']:,.0f} (العقد FBN بس) · أقسام برا العقد {_TOT['out']:,.0f}. "
                                                f"أوردرات مالهاش قسم معروف: {(_TOT['unk'] / _TOT['sales'] * 100 if _TOT['sales'] else 0):.1f}% من المبيعات (اتحسبت بالنسبة العامة). "
                                                "التخزين متوزّع على المتجر/الشهر بنسبة مبيعات الأقسام الداخلة في العقد من إجمالي مبيعات FBN للمتجر (تقدير). «ريبيت/دعم بدون أوردر» للمقارنة بس.")
