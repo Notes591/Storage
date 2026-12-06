@@ -1498,6 +1498,55 @@ def _noon_contract_storage_xlsx(t, sk, raw):
     return buf.getvalue()
 
 
+def _ct_skufam_upload_ui(key_prefix, fr=None):
+    """رفع ملف تصنيفات SKU→قسم (يدوي) + عدّاد + مسح. بيتطبق على الأوردرات والتخزين."""
+    st.markdown("**📤 ارفع الملف بعد ما تملا عمود «القسم»**")
+    st.caption("الأعمدة المطلوبة: SKU و/أو Partner SKU و/أو pbarcode، وعمود القسم (اسم القسم زي ما في قايمة الأقسام). الصفوف اللي القسم فيها فاضي بتتتجاهل.")
+    _upf = st.file_uploader("ملف التصنيفات (Excel / CSV)", type=["xlsx", "xls", "csv"], key=key_prefix + "_up")
+    if _upf is not None:
+        try:
+            _udf = pd.read_csv(_upf) if _upf.name.lower().endswith(".csv") else pd.read_excel(_upf)
+            _cm = {str(c0).strip().lower(): c0 for c0 in _udf.columns}
+            _fc = _cm.get("القسم") or _cm.get("family")
+            _kc1, _kc2, _kc3 = _cm.get("sku"), _cm.get("partner sku") or _cm.get("partner_sku"), _cm.get("pbarcode")
+            if not _fc or not (_kc1 or _kc2 or _kc3):
+                st.error("لازم عمود «القسم» (أو family) وعمود SKU أو Partner SKU.")
+            else:
+                _pairs = []
+                for _, _r in _udf.iterrows():
+                    _fv = str(_r[_fc]).strip().lower() if pd.notna(_r[_fc]) else ""
+                    if not _fv:
+                        continue
+                    for _kk in (_kc1, _kc2, _kc3):
+                        if _kk and pd.notna(_r[_kk]) and str(_r[_kk]).strip():
+                            _pairs.append((str(_r[_kk]).strip(), _fv))
+                _known = set(_ct_known_fams()) | set(_ct_parse_fr(fr))
+                _newf = sorted({p_[1] for p_ in _pairs} - _known)
+                st.write(f"جاهز للاستيراد: **{len(_pairs):,}** مفتاح.")
+                if _newf:
+                    st.warning("أقسام مش موجودة في دفترك ولا في البند (راجع الكتابة): " + "، ".join(_newf[:30]))
+                if _pairs and st.button("📥 استورد التصنيفات", key=key_prefix + "_btn"):
+                    _n = _ct_skufam_import(_pairs)
+                    for _fn in (_noon_contract_check, _noon_contract_sku, _noon_contract_unknown_skus, _noon_contract_storage):
+                        _fn.clear()
+                    st.success(f"✅ اتحفظ {_n:,} تصنيف — الصفحة هتتحدّث.")
+                    st.rerun()
+        except Exception as _ue:
+            st.error(f"تعذّرت قراءة الملف: {_ue}")
+    try:
+        _nm = _ct_skufam_count()
+    except Exception:
+        _nm = 0
+    if _nm:
+        st.caption(f"التصنيفات اليدوية المحفوظة: {_nm:,}")
+        if st.button("🗑️ مسح كل التصنيفات اليدوية", key=key_prefix + "_clr"):
+            _ct_skufam_clear()
+            for _fn in (_noon_contract_check, _noon_contract_sku, _noon_contract_unknown_skus, _noon_contract_storage):
+                _fn.clear()
+            st.rerun()
+
+
+
 def _noon_contract_table(d, ex, rate, today=None, fr=None):
     """يحوّل أرقام _noon_contract_check لجدول مطابقة. FBB بيتشال، وأي قسم برا العقد بيتشال، والنسبة المتفق عليها بتتحسب حسب قسم كل أوردر (ألعاب 20%).
     بيرجّع (الجدول، جدول الأقسام للمراجعة، dict إجماليات)."""
@@ -12618,6 +12667,19 @@ if st.session_state["nav_page"] == "tab_accts":
                                                        "فالمهم الصافي. «التحليل» بيقارن كل شهر بالشهر اللي قبله لكل متجر. الأسهم ⬆️/⬇️ بتوصف حركة الدعم بس، ومش معناها إن العقد اتطبق — المطابقة الحقيقية في الجدول الشهري فوق (الإجمالي ≤ 25%).")
                                             _cfs = {c0: st.column_config.NumberColumn(c0, format="%.0f") for c0 in _stt.columns if c0 not in ("الشهر", "المتجر", "الحالة", "التحليل")}
                                             st.dataframe(_stt, use_container_width=True, hide_index=True, column_config=_cfs)
+                                            _stu = _sd[_sd["fam"].fillna("?").astype(str).str.lower().isin(["", "?"])] if "fam" in _sd.columns else _sd.iloc[0:0]
+                                            if not _stu.empty:
+                                                _stg = _stu.groupby(["SKU", "pbarcode"]).agg(charged=("charged", "sum"), subsidy=("subsidy", "sum")).reset_index()
+                                                _stg["net"] = _stg["charged"] + _stg["subsidy"]
+                                                _stg = _stg.rename(columns={"charged": "رسوم التخزين", "subsidy": "الدعم", "net": "الصافي"}).sort_values("رسوم التخزين", ascending=False)
+                                                st.markdown(f"**❓ {len(_stg):,} SKU في التخزين قسمه مجهول** — رسوم {float(_stg['رسوم التخزين'].sum()):,.0f} (قبل الضريبة)")
+                                                _stg2 = _stg.copy()
+                                                _stg2["القسم"] = ""
+                                                st.dataframe(_stg.head(300), use_container_width=True, hide_index=True)
+                                                _lazy_excel("ct_stounk_dl", lambda: _stg2, f"storage_skus_no_family_{file_timestamp()}.xlsx", label="⬇️ تحميل نموذج (املا عمود «القسم»)")
+                                                _ct_skufam_upload_ui("ct_skufam_sto", _t.get("fam_rates"))
+                                            else:
+                                                st.caption("✅ كل SKUs التخزين ليها قسم.")
                                             if st.button("📥 جهّز Excel التخزين والدعم", key="acct_ct_sto_prep"):
                                                 with st.spinner("بجهّز الملف..."):
                                                     try:
@@ -12645,50 +12707,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                                 _tpl = _us.copy()
                                                 _tpl["القسم"] = ""
                                                 _lazy_excel("ct_unk_dl", lambda: _tpl, f"skus_no_family_{file_timestamp()}.xlsx", label="⬇️ تحميل نموذج (املا عمود «القسم»)")
-                                            st.markdown("**📤 ارفع الملف بعد ما تملا عمود «القسم»**")
-                                            st.caption("الأعمدة المطلوبة: SKU و/أو Partner SKU، وعمود القسم (اسم القسم زي ما في قايمة الأقسام). الصفوف اللي القسم فيها فاضي بتتتجاهل.")
-                                            _upf = st.file_uploader("ملف التصنيفات (Excel / CSV)", type=["xlsx", "xls", "csv"], key="ct_skufam_up")
-                                            if _upf is not None:
-                                                try:
-                                                    _udf = pd.read_csv(_upf) if _upf.name.lower().endswith(".csv") else pd.read_excel(_upf)
-                                                    _cm = {str(c0).strip().lower(): c0 for c0 in _udf.columns}
-                                                    _fc = _cm.get("القسم") or _cm.get("family")
-                                                    _kc1, _kc2 = _cm.get("sku"), _cm.get("partner sku") or _cm.get("partner_sku")
-                                                    if not _fc or not (_kc1 or _kc2):
-                                                        st.error("لازم عمود «القسم» (أو family) وعمود SKU أو Partner SKU.")
-                                                    else:
-                                                        _pairs = []
-                                                        for _, _r in _udf.iterrows():
-                                                            _fv = str(_r[_fc]).strip().lower() if pd.notna(_r[_fc]) else ""
-                                                            if not _fv:
-                                                                continue
-                                                            for _kk in (_kc1, _kc2):
-                                                                if _kk and pd.notna(_r[_kk]) and str(_r[_kk]).strip():
-                                                                    _pairs.append((str(_r[_kk]).strip(), _fv))
-                                                        _known = set(_ct_known_fams()) | set(_ct_parse_fr(_t.get("fam_rates")))
-                                                        _newf = sorted({p_[1] for p_ in _pairs} - _known)
-                                                        st.write(f"جاهز للاستيراد: **{len(_pairs):,}** مفتاح.")
-                                                        if _newf:
-                                                            st.warning("أقسام مش موجودة في دفترك ولا في البند (راجع الكتابة): " + "، ".join(_newf[:30]))
-                                                        if _pairs and st.button("📥 استورد التصنيفات", key="ct_skufam_btn"):
-                                                            _n = _ct_skufam_import(_pairs)
-                                                            for _fn in (_noon_contract_check, _noon_contract_sku, _noon_contract_unknown_skus):
-                                                                _fn.clear()
-                                                            st.success(f"✅ اتحفظ {_n:,} تصنيف — الصفحة هتتحدّث.")
-                                                            st.rerun()
-                                                except Exception as _ue:
-                                                    st.error(f"تعذّرت قراءة الملف: {_ue}")
-                                            try:
-                                                _nm = _ct_skufam_count()
-                                            except Exception:
-                                                _nm = 0
-                                            if _nm:
-                                                st.caption(f"التصنيفات اليدوية المحفوظة: {_nm:,}")
-                                                if st.button("🗑️ مسح كل التصنيفات اليدوية", key="ct_skufam_clr"):
-                                                    _ct_skufam_clear()
-                                                    for _fn in (_noon_contract_check, _noon_contract_sku, _noon_contract_unknown_skus):
-                                                        _fn.clear()
-                                                    st.rerun()
+                                            _ct_skufam_upload_ui("ct_skufam", _t.get("fam_rates"))
                                     with st.expander("🗂️ الأقسام (family) الموجودة في دفترك وإزاي اتحسبت"):
                                         st.dataframe(_FAM, use_container_width=True, hide_index=True,
                                                      column_config={"المبيعات (شامل الضريبة)": st.column_config.NumberColumn(format="%.0f")})
