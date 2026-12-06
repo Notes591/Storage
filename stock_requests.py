@@ -2128,6 +2128,21 @@ def _lazy_excel(key, make_df, file_name, label="⬇️ تحميل المعامل
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=key)
 
 
+def _xl_multi(sheets):
+    """ملف إكسيل واحد بعدة شيتات: sheets = [(اسم, DataFrame), ...] (الفاضي بيتشال)."""
+    import io as _io
+    buf = _io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        n = 0
+        for nm, df_ in sheets:
+            if df_ is not None and len(df_):
+                df_.to_excel(w, sheet_name=nm[:31], index=False)
+                n += 1
+        if not n:
+            pd.DataFrame({"": ["لا توجد بيانات"]}).to_excel(w, sheet_name="فاضي", index=False)
+    return buf.getvalue()
+
+
 def _iter_sheet_chunks(sheet, chunk=15000):
     """بيقرا الشيت على دفعات (كل دفعة قايمة صفوف مضغوطة). أول دفعة فيها صف العناوين. لو PostgreSQL مفعّل بيقرا منه الأول."""
     if _pg_enabled():
@@ -12630,6 +12645,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                                        "ده للعرض والمقارنة، مش مخصوم من الفرق (العقد بيفصل الريبيت عن العمولة)، ومش مؤكد إنه ريبيت العقد بالظبط (ممكن دعم إعلانات عادي).")
                                             st.dataframe(_AD, use_container_width=True, hide_index=True,
                                                          column_config={c0: st.column_config.NumberColumn(c0, format="%.0f") for c0 in _AD.columns if c0.startswith(("دعم", "صرف"))})
+                                            _lazy_excel("acct_ct_ads_dl", lambda: _AD, f"contract_ads_{file_timestamp()}.xlsx", label="⬇️ تحميل جدول دعم الإعلانات (Excel)")
                                             st.caption("القراءة: لو «الحالة» ✅ يبقى صرفك في الشهر اللي بعد الدعم وصل أو عدّى مبلغ الدعم. لو 🟡 يبقى فيه فرق ممكن نون تطالب بيه. «التحليل» بيشرح كل صف بالأرقام.")
                                     st.caption(f"نطاق البند: {'FBN بس' if (_t.get('scope') or 'FBN') == 'FBN' else 'FBN وFBB'} · التخزين {'داخل العمولة' if _t.get('storage_incl') is not False else 'مش داخل العمولة (للعرض بس)'}. "
                                                f"مستبعد من الحساب: مبيعات FBB {_TOT['fbb']:,.0f} · أقسام برا العقد {_TOT['out']:,.0f}. "
@@ -12691,6 +12707,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                                        "فالمهم الصافي. «التحليل» بيقارن كل شهر بالشهر اللي قبله لكل متجر. الأسهم ⬆️/⬇️ بتوصف حركة الدعم بس، ومش معناها إن العقد اتطبق — المطابقة الحقيقية في الجدول الشهري فوق (الإجمالي ≤ 25%).")
                                             _cfs = {c0: st.column_config.NumberColumn(c0, format="%.0f") for c0 in _stt.columns if c0 not in ("الشهر", "المتجر", "الحالة", "التحليل")}
                                             st.dataframe(_stt, use_container_width=True, hide_index=True, column_config=_cfs)
+                                            _lazy_excel("acct_ct_stm_dl", lambda: _stt, f"contract_storage_monthly_{file_timestamp()}.xlsx", label="⬇️ تحميل جدول التخزين الشهري (Excel)")
                                             _stu = _sd[_sd["fam"].fillna("?").astype(str).str.lower().isin(["", "?"])] if "fam" in _sd.columns else _sd.iloc[0:0]
                                             if not _stu.empty:
                                                 _stg = _stu.groupby(["SKU", "pbarcode"]).agg(charged=("charged", "sum"), subsidy=("subsidy", "sum")).reset_index()
@@ -12736,6 +12753,18 @@ if st.session_state["nav_page"] == "tab_accts":
                                         st.dataframe(_FAM, use_container_width=True, hide_index=True,
                                                      column_config={"المبيعات (شامل الضريبة)": st.column_config.NumberColumn(format="%.0f")})
                                         st.caption("لو قسم داخل العقد ظاهر «برا العقد» (أو العكس)، ابعتلي أسماء الأقسام وأظبط القايمة.")
+                                        _lazy_excel("acct_ct_fam_dl", lambda: _FAM, f"contract_families_{file_timestamp()}.xlsx", label="⬇️ تحميل جدول الأقسام (Excel)")
+                                    with st.expander("📦 كل التفاصيل في ملف Excel واحد"):
+                                        st.caption("شيتات: الفروقات الشهرية · دعم الإعلانات · التخزين الشهري · الأقسام · SKUs بدون قسم. (تفصيل كل SKU والتخزين الخام ليهم زرارهم فوق.)")
+                                        if st.button("📥 جهّز الملف الشامل", key="acct_ct_all_prep"):
+                                            with st.spinner("بجهّز الملف..."):
+                                                st.session_state["acct_ct_all_xl"] = _xl_multi([
+                                                    ("الفروقات الشهرية", _T), ("دعم الإعلانات", _AD), ("التخزين الشهري", _stt),
+                                                    ("الأقسام", _FAM), ("SKUs بدون قسم", _us if _us is not None else None)])
+                                        if st.session_state.get("acct_ct_all_xl") is not None:
+                                            st.download_button("⬇️ تحميل الملف الشامل (Excel)", data=st.session_state["acct_ct_all_xl"],
+                                                               file_name=f"contract_all_{file_timestamp()}.xlsx",
+                                                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_ct_all_dl")
                         elif _sub.startswith("💹"):
                             _use_ads = False   # الإعلانات بتتحسب في «إعلانات ورسوم برا المنتجات» — الخصم التاني كان بيكرّرها
                             _ads_m = {}
