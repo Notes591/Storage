@@ -775,6 +775,38 @@ def _ct_months(a, b):
     return out
 
 
+# مصادر القسم لكل SKU/باركود: (اسم التاب، عمود القسم، {نوع المفتاح: [أعمدة]}). النوع: sku = كود نون، psku = كود الشريك، barcode = باركود
+_CT_FAM_SPECS = [
+    ("DailyOrders_API", "family", {"sku": ["sku"], "psku": ["partner_sku"]}),
+    ("Inventory_API_Raw", "family", {"sku": ["sku"], "psku": ["psku_canonical"], "barcode": ["barcode", "pbarcode_canonical"]}),
+    ("LIVE_API", "family_code", {"sku": ["sku_child"], "psku": ["partner_sku", "psku_code"]}),
+    ("SkuMapping", "Family", {"sku": ["SKU"], "barcode": ["PBarcode"]}),
+    ("Sales", "FAMILY", {"sku": ["sku"], "psku": ["partner_sku"]}),
+]
+
+
+def _ct_lookup_joins(tabfn, keyexprs, prefix="lk"):
+    """joins بتجيب القسم من كل المصادر (_CT_FAM_SPECS) لمفاتيح (keyexprs: نوع → تعبير SQL). بيرجّع (joins, [aliases]) والقسم في alias.fam."""
+    joins, als, n = "", [], 0
+    for title, famh, kinds in _CT_FAM_SPECS:
+        tb, cc = tabfn(title)
+        if not tb or famh not in cc:
+            continue
+        for kind, cols in kinds.items():
+            if kind not in keyexprs:
+                continue
+            for h in cols:
+                if h not in cc:
+                    continue
+                n += 1
+                al = "%s%d" % (prefix, n)
+                joins += (' LEFT JOIN (SELECT btrim("%s") AS k, mode() WITHIN GROUP (ORDER BY lower(btrim("%s"))) AS fam FROM sheet_copy."%s" '
+                          'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = %s '
+                          % (cc[h], cc[famh], tb, cc[famh], cc[h], al, al, keyexprs[kind]))
+                als.append(al)
+    return joins, als
+
+
 _CT_SKUFAM_DDL = "CREATE TABLE IF NOT EXISTS app_sku_family (k TEXT PRIMARY KEY, family TEXT, updated_at TIMESTAMPTZ DEFAULT now())"
 
 
@@ -927,23 +959,15 @@ def _noon_contract_check(stores, m_from, m_to, ver=0):
             j_d = ('LEFT JOIN (SELECT btrim("%s") AS o, min(lower(btrim("%s"))) AS fam FROM sheet_copy."%s" WHERE btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) db ON db.o = btrim(f."%s") '
                    % (c_d["order_nr"], c_d["family"], t_d, c_d["family"], col["Order Nr"]))
             fam = "coalesce(db.fam, '?')"
-            # الأوردرات القديمة (قبل ما DailyOrders_API يبدأ) مالهاش قسم بالأوردر → نجيب القسم من الـ SKU (الأكثر تكرارًا في الدفتر)
-            _sk = []
-            for _fk, _dk, _al in (("Partner SKUs", "partner_sku", "sp"), ("SKUs", "sku", "ss")):
-                if _fk in col and _dk in c_d:
-                    j_d += (' LEFT JOIN (SELECT btrim("%s") AS k, mode() WITHIN GROUP (ORDER BY lower(btrim("%s"))) AS fam FROM sheet_copy."%s" '
-                            'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = btrim(f."%s") '
-                            % (c_d[_dk], c_d["family"], t_d, c_d["family"], c_d[_dk], _al, _al, col[_fk]))
-                    _sk.append("%s.fam" % _al)
-            # تقرير المخزون (Inventory_API_Raw) عنده القسم لكل SKU — احتياطي تالت
-            t_i, c_i = _tab("Inventory_API_Raw")
-            if t_i and "family" in c_i:
-                for _fk, _ik, _al in (("SKUs", "sku", "iss"), ("Partner SKUs", "psku_canonical", "isp")):
-                    if _fk in col and _ik in c_i:
-                        j_d += (' LEFT JOIN (SELECT btrim("%s") AS k, mode() WITHIN GROUP (ORDER BY lower(btrim("%s"))) AS fam FROM sheet_copy."%s" '
-                                'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = btrim(f."%s") '
-                                % (c_i[_ik], c_i["family"], t_i, c_i["family"], c_i[_ik], _al, _al, col[_fk]))
-                        _sk.append("%s.fam" % _al)
+            # الأوردرات القديمة (قبل ما DailyOrders_API يبدأ) مالهاش قسم بالأوردر → نجيب القسم من الـ SKU (كل المصادر: الأوردرات، المخزون، الكتالوج، SkuMapping، Sales)
+            _ke = {}
+            if "SKUs" in col:
+                _ke["sku"] = 'btrim(f."%s")' % col["SKUs"]
+            if "Partner SKUs" in col:
+                _ke["psku"] = 'btrim(f."%s")' % col["Partner SKUs"]
+            _lj, _la = _ct_lookup_joins(_tab, _ke, "lk")
+            j_d += _lj
+            _sk = ["%s.fam" % a_ for a_ in _la]
             _mj, _ms = _ct_manual_joins(col, cur)
             j_d += _mj
             _sk = _ms + _sk
@@ -994,21 +1018,12 @@ def _noon_contract_check(stores, m_from, m_to, ver=0):
                     if _sk_ in c2:
                         sj += ' LEFT JOIN app_sku_family %s ON %s.k = btrim(s."%s") ' % (_al, _al, c2[_sk_])
                         sc.append("lower(btrim(%s.family))" % _al)
-                _srcs = [("Inventory_API_Raw", [("sku", "sku"), ("pbarcode", "barcode"), ("pbarcode", "pbarcode_canonical")]),
-                         ("DailyOrders_API", [("sku", "sku")])]
-                _n = 0
-                for _tt, _pairs in _srcs:
-                    _tb, _cc = _tab(_tt)
-                    if not _tb or "family" not in _cc:
-                        continue
-                    for _a, _b in _pairs:
-                        if _a in c2 and _b in _cc:
-                            _n += 1
-                            _al = "sf%d" % _n
-                            sj += (' LEFT JOIN (SELECT btrim("%s") AS k, mode() WITHIN GROUP (ORDER BY lower(btrim("%s"))) AS fam FROM sheet_copy."%s" '
-                                   'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = btrim(s."%s") '
-                                   % (_cc[_b], _cc["family"], _tb, _cc["family"], _cc[_b], _al, _al, c2[_a]))
-                            sc.append("%s.fam" % _al)
+                _ke = {"sku": 'btrim(s."%s")' % c2["sku"], "psku": 'btrim(s."%s")' % c2["sku"]}
+                if "pbarcode" in c2:
+                    _ke["barcode"] = 'btrim(s."%s")' % c2["pbarcode"]
+                _lj, _la = _ct_lookup_joins(_tab, _ke, "sf")
+                sj += _lj
+                sc += ["%s.fam" % a_ for a_ in _la]
                 fam_s = "coalesce(%s, '?')" % ", ".join(sc) if sc else "'?'"
                 amt = 'sheet_copy.acct_num(s."%s")' % c2["charged_amount"]
                 sub_s = ("(position('subsidy' in lower(coalesce(s.\"%s\", ''))) > 0)" % c2["description_en"]) if "description_en" in c2 else "FALSE"
@@ -1064,20 +1079,14 @@ def _noon_contract_unknown_skus(stores, m_from, m_to, ver=0):
             if _fk in col:
                 j += ' LEFT JOIN app_sku_family %s ON %s.k = btrim(f."%s") AND btrim(coalesce(%s.family, \'\')) <> \'\' ' % (_al, _al, col[_fk], _al)
                 fams.append("%s.k IS NOT NULL" % _al)
-        for _fk, _dk in (("Partner SKUs", "partner_sku"), ("SKUs", "sku")):
-            if _fk in col and _dk in c_d:
-                _a = "k_" + _dk
-                j += (' LEFT JOIN (SELECT btrim("%s") AS k FROM sheet_copy."%s" WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s '
-                      'ON %s.k = btrim(f."%s") ' % (c_d[_dk], t_d, c_d["family"], c_d[_dk], _a, _a, col[_fk]))
-                fams.append("%s.k IS NOT NULL" % _a)
-        t_i, c_i = _tab("Inventory_API_Raw")
-        if t_i and "family" in c_i:
-            for _fk, _ik in (("SKUs", "sku"), ("Partner SKUs", "psku_canonical")):
-                if _fk in col and _ik in c_i:
-                    _a = "k_inv_" + _ik
-                    j += (' LEFT JOIN (SELECT btrim("%s") AS k FROM sheet_copy."%s" WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s '
-                          'ON %s.k = btrim(f."%s") ' % (c_i[_ik], t_i, c_i["family"], c_i[_ik], _a, _a, col[_fk]))
-                    fams.append("%s.k IS NOT NULL" % _a)
+        _ke = {}
+        if "SKUs" in col:
+            _ke["sku"] = 'btrim(f."%s")' % col["SKUs"]
+        if "Partner SKUs" in col:
+            _ke["psku"] = 'btrim(f."%s")' % col["Partner SKUs"]
+        _lj, _la = _ct_lookup_joins(_tab, _ke, "lk")
+        j += _lj
+        fams += ["%s.fam IS NOT NULL" % a_ for a_ in _la]
         if t_o and "order_nr" in c_o and "is_fulfilled_by_noon" in c_o:
             j += ('LEFT JOIN (SELECT btrim("%s") AS o, bool_or(lower(btrim("%s")) = \'true\') AS fbn FROM sheet_copy."%s" GROUP BY 1) ob ON ob.o = btrim(f."%s") '
                   % (c_o["order_nr"], c_o["is_fulfilled_by_noon"], t_o, col["Order Nr"]))
@@ -1131,19 +1140,14 @@ def _ct_ctx(cur):
         j += ('LEFT JOIN (SELECT btrim("%s") AS o, min(lower(btrim("%s"))) AS fam FROM sheet_copy."%s" WHERE btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) db ON db.o = btrim(f."%s") '
               % (c_d["order_nr"], c_d["family"], t_d, c_d["family"], col["Order Nr"]))
         srcs.append("db.fam")
-        for _fk, _dk, _al in (("Partner SKUs", "partner_sku", "sp"), ("SKUs", "sku", "ss")):
-            if _fk in col and _dk in c_d:
-                j += (' LEFT JOIN (SELECT btrim("%s") AS k, mode() WITHIN GROUP (ORDER BY lower(btrim("%s"))) AS fam FROM sheet_copy."%s" '
-                      'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = btrim(f."%s") '
-                      % (c_d[_dk], c_d["family"], t_d, c_d["family"], c_d[_dk], _al, _al, col[_fk]))
-                srcs.append("%s.fam" % _al)
-    if t_i and "family" in c_i:
-        for _fk, _ik, _al in (("SKUs", "sku", "iss"), ("Partner SKUs", "psku_canonical", "isp")):
-            if _fk in col and _ik in c_i:
-                j += (' LEFT JOIN (SELECT btrim("%s") AS k, mode() WITHIN GROUP (ORDER BY lower(btrim("%s"))) AS fam FROM sheet_copy."%s" '
-                      'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = btrim(f."%s") '
-                      % (c_i[_ik], c_i["family"], t_i, c_i["family"], c_i[_ik], _al, _al, col[_fk]))
-                srcs.append("%s.fam" % _al)
+    _ke = {}
+    if "SKUs" in col:
+        _ke["sku"] = 'btrim(f."%s")' % col["SKUs"]
+    if "Partner SKUs" in col:
+        _ke["psku"] = 'btrim(f."%s")' % col["Partner SKUs"]
+    _lj, _la = _ct_lookup_joins(_tab, _ke, "lk")
+    j += _lj
+    srcs += ["%s.fam" % a_ for a_ in _la]
     _mj, _ms = _ct_manual_joins(col, cur)
     j += _mj
     if _ms:
@@ -1396,22 +1400,22 @@ def _noon_contract_storage(stores, m_from, m_to, ver=0):
             if _sk_ in c:
                 sj += ' LEFT JOIN app_sku_family %s ON %s.k = btrim(s."%s") ' % (_al, _al, c[_sk_])
                 sc.append("lower(btrim(%s.family))" % _al)
-        for _tt, _pairs in (("Inventory_API_Raw", [("sku", "sku"), ("pbarcode", "barcode"), ("pbarcode", "pbarcode_canonical")]), ("DailyOrders_API", [("sku", "sku")])):
-            cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", (_tt,))
-            _m = cur.fetchone()
-            if not _m:
-                continue
-            _cc = {str(h).strip(): cn for h, cn in zip(_m[1], _m[2])}
-            if "family" not in _cc:
-                continue
-            for _a, _b in _pairs:
-                if _a in c and _b in _cc:
-                    _n += 1
-                    _al = "sf%d" % _n
-                    sj += (' LEFT JOIN (SELECT btrim("%s") AS k, mode() WITHIN GROUP (ORDER BY lower(btrim("%s"))) AS fam FROM sheet_copy."%s" '
-                           'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = btrim(s."%s") '
-                           % (_cc[_b], _cc["family"], _m[0], _cc["family"], _cc[_b], _al, _al, c[_a]))
-                    sc.append("%s.fam" % _al)
+
+        def _tf(title):
+            cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", (title,))
+            m_ = cur.fetchone()
+            if not m_:
+                return None, {}
+            return m_[0], {str(h).strip(): cn for h, cn in zip(m_[1], m_[2])}
+        _ke = {}
+        if "sku" in c:
+            _ke["sku"] = 'btrim(s."%s")' % c["sku"]
+            _ke["psku"] = 'btrim(s."%s")' % c["sku"]
+        if "pbarcode" in c:
+            _ke["barcode"] = 'btrim(s."%s")' % c["pbarcode"]
+        _lj, _la = _ct_lookup_joins(_tf, _ke, "sf")
+        sj += _lj
+        sc += ["%s.fam" % a_ for a_ in _la]
         fam_s = "coalesce(%s, '?')" % ", ".join(sc) if sc else "'?'"
         sub = ("(position('subsidy' in lower(coalesce(s.\"%s\", ''))) > 0)" % c["description_en"]) if "description_en" in c else "FALSE"
         sk = ('btrim(coalesce(s."%s", \'\'))' % c["sku"]) if "sku" in c else "''"
