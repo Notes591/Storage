@@ -1389,14 +1389,39 @@ def _noon_contract_storage(stores, m_from, m_to, ver=0):
         if not t or not all(k in c for k in ("Store", "service_month", "charged_amount")):
             return pd.DataFrame()
         sub = ("(position('subsidy' in lower(coalesce(\"%s\", ''))) > 0)" % c["description_en"]) if "description_en" in c else "FALSE"
-        sk = ('btrim(coalesce("%s", \'\'))' % c["sku"]) if "sku" in c else "''"
-        pb = ('btrim(coalesce("%s", \'\'))' % c["pbarcode"]) if "pbarcode" in c else "''"
-        amt = 'sheet_copy.acct_num("%s")' % c["charged_amount"]
-        cur.execute('SELECT left(btrim("%s"), 7) AS m, btrim("%s") AS store, %s AS sku, %s AS pb, '
+        # القسم لكل SKU: تصنيف يدوي ← تقرير المخزون ← الأوردرات
+        cur.execute(_CT_SKUFAM_DDL)
+        sj, sc, _n = "", [], 0
+        for _sk_, _al in (("sku", "ms1"), ("pbarcode", "ms2")):
+            if _sk_ in c:
+                sj += ' LEFT JOIN app_sku_family %s ON %s.k = btrim(s."%s") ' % (_al, _al, c[_sk_])
+                sc.append("lower(btrim(%s.family))" % _al)
+        for _tt, _pairs in (("Inventory_API_Raw", [("sku", "sku"), ("pbarcode", "barcode"), ("pbarcode", "pbarcode_canonical")]), ("DailyOrders_API", [("sku", "sku")])):
+            cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", (_tt,))
+            _m = cur.fetchone()
+            if not _m:
+                continue
+            _cc = {str(h).strip(): cn for h, cn in zip(_m[1], _m[2])}
+            if "family" not in _cc:
+                continue
+            for _a, _b in _pairs:
+                if _a in c and _b in _cc:
+                    _n += 1
+                    _al = "sf%d" % _n
+                    sj += (' LEFT JOIN (SELECT btrim("%s") AS k, mode() WITHIN GROUP (ORDER BY lower(btrim("%s"))) AS fam FROM sheet_copy."%s" '
+                           'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = btrim(s."%s") '
+                           % (_cc[_b], _cc["family"], _m[0], _cc["family"], _cc[_b], _al, _al, c[_a]))
+                    sc.append("%s.fam" % _al)
+        fam_s = "coalesce(%s, '?')" % ", ".join(sc) if sc else "'?'"
+        sub = ("(position('subsidy' in lower(coalesce(s.\"%s\", ''))) > 0)" % c["description_en"]) if "description_en" in c else "FALSE"
+        sk = ('btrim(coalesce(s."%s", \'\'))' % c["sku"]) if "sku" in c else "''"
+        pb = ('btrim(coalesce(s."%s", \'\'))' % c["pbarcode"]) if "pbarcode" in c else "''"
+        amt = 'sheet_copy.acct_num(s."%s")' % c["charged_amount"]
+        cur.execute('SELECT left(btrim(s."%s"), 7) AS m, btrim(s."%s") AS store, %s AS sku, %s AS pb, %s AS fam, '
                     'sum(CASE WHEN %s THEN 0 ELSE coalesce(%s,0) END) AS charged, sum(CASE WHEN %s THEN coalesce(%s,0) ELSE 0 END) AS subsidy '
-                    'FROM sheet_copy."%s" WHERE left(btrim("%s"), 7) BETWEEN %%s AND %%s AND btrim("%s") = ANY(%%s) GROUP BY 1, 2, 3, 4'
-                    % (c["service_month"], c["Store"], sk, pb, sub, amt, sub, amt, t, c["service_month"], c["Store"]), (m_from, m_to, list(stores)))
-        d = pd.DataFrame(cur.fetchall(), columns=["الشهر", "المتجر", "SKU", "pbarcode", "charged", "subsidy"])
+                    'FROM sheet_copy."%s" s %s WHERE left(btrim(s."%s"), 7) BETWEEN %%s AND %%s AND btrim(s."%s") = ANY(%%s) GROUP BY 1, 2, 3, 4, 5'
+                    % (c["service_month"], c["Store"], sk, pb, fam_s, sub, amt, sub, amt, t, sj, c["service_month"], c["Store"]), (m_from, m_to, list(stores)))
+        d = pd.DataFrame(cur.fetchall(), columns=["الشهر", "المتجر", "SKU", "pbarcode", "fam", "charged", "subsidy"])
         for k in ("charged", "subsidy"):
             d[k] = d[k].astype(float)
         return d
@@ -1420,35 +1445,46 @@ def _noon_contract_storage_raw(stores, m_from, m_to, limit=100000):
         conn.close()
 
 
-def _noon_contract_storage_table(d):
-    """بيحوّل أرقام SKU لجدول شهري لكل متجر: رسوم، دعم، صافي (قبل وبعد الضريبة)، نسبة الدعم، وتحليل بالعربي مقارنة بالشهر اللي قبله. + جدول SKU."""
+def _noon_contract_storage_table(d, rate=25.0, fr=None):
+    """جدول شهري لكل متجر: التخزين مقسّم حسب قسم الـ SKU (داخل العقد / برا العقد / مجهول) + الدعم + الصافي، وتحليل بالعربي. + جدول SKU فيه القسم وحالته."""
     if d is None or d.empty:
         return pd.DataFrame(), pd.DataFrame()
-    g = d.groupby(["الشهر", "المتجر"]).agg(charged=("charged", "sum"), subsidy=("subsidy", "sum")).reset_index().sort_values(["المتجر", "الشهر"])
-    g["net"] = g["charged"] + g["subsidy"]
-    g["cover"] = g.apply(lambda r: max(0.0, -r["subsidy"] / r["charged"] * 100.0) if r["charged"] > 0 else 0.0, axis=1)
+    d = d.copy()
+    d["fam"] = d["fam"].fillna("?").astype(str).str.lower()
+    d["in"] = d["fam"].map(lambda f: "unk" if f in ("", "?") else ("out" if _ct_family_rate(f, rate, fr) is None else "in"))
+    g = d.groupby(["الشهر", "المتجر"])
     prev, rows = {}, []
-    for _, r in g.iterrows():
-        pv = prev.get(r["المتجر"])
-        note, flag = "", "—"
-        if r["charged"] <= 0:
-            note = "مفيش رسوم تخزين في الشهر ده."
-        else:
-            note = f"اتخصم تخزين {r['charged']:,.0f}، والدعم رجّع {r['cover']:.0f}% منه، فالصافي {r['net']:,.0f} (قبل الضريبة)."
-            if pv is not None:
-                if r["cover"] < pv - 30:
-                    flag = "⬇️ الدعم نزل"
-                    note += f" ⬇️ الدعم كان بيغطي {pv:.0f}% في الشهر اللي قبله ونزل لـ {r['cover']:.0f}% — الصافي زاد."
-                elif r["cover"] > pv + 30:
-                    flag = "⬆️ الدعم زاد"
-                    note += f" ⬆️ الدعم كان {pv:.0f}% وزاد لـ {r['cover']:.0f}% — الصافي نزل."
-        prev[r["المتجر"]] = r["cover"] if r["charged"] > 0 else pv
-        rows.append({"الشهر": r["الشهر"], "المتجر": r["المتجر"], "رسوم التخزين": r["charged"], "الدعم (Subsidy)": r["subsidy"], "الصافي": r["net"],
-                     "الصافي شامل الضريبة": r["net"] * 1.15, "الدعم غطّى %": r["cover"], "الحالة": flag, "التحليل": note})
+    for (m, stn), x in sorted(g, key=lambda kv: (kv[0][1], kv[0][0])):
+        agg = x.groupby("fam")[["charged", "subsidy"]].sum()
+        sfam = {f: (float(r["charged"]), float(r["subsidy"])) for f, r in agg.iterrows()}
+        tot_ch, tot_sub = float(x["charged"].sum()), float(x["subsidy"].sum())
+        ic, isub, oc, osub, how = _ct_split_storage(sfam, rate, fr, tot_ch, tot_sub, 1.0)
+        unk_ch = float(x.loc[x["in"] == "unk", "charged"].sum())
+        net_in, net_out = ic + isub, oc + osub
+        cover = max(0.0, -isub / ic * 100.0) if ic > 0 else 0.0
+        pv = prev.get(stn)
+        flag = "—"
+        note = f"داخل العقد: رسوم {ic:,.0f}، الدعم رجّع {cover:.0f}%، الصافي {net_in:,.0f}. برا العقد (مستبعد): صافي {net_out:,.0f}."
+        if unk_ch > 0:
+            note += f" (قسم مجهول {unk_ch:,.0f} اتوزع بنفس النسبة)"
+        if ic > 0 and pv is not None:
+            if cover < pv - 30:
+                flag = "⬇️ الدعم نزل"
+                note += f" ⬇️ الدعم كان {pv:.0f}% في الشهر اللي قبله ونزل لـ {cover:.0f}% — الصافي زاد."
+            elif cover > pv + 30:
+                flag = "⬆️ الدعم زاد"
+                note += f" ⬆️ الدعم كان {pv:.0f}% وزاد لـ {cover:.0f}% — الصافي نزل."
+        if ic > 0:
+            prev[stn] = cover
+        rows.append({"الشهر": m, "المتجر": stn, "رسوم داخل العقد": ic, "الدعم داخل العقد": isub, "الصافي داخل العقد": net_in,
+                     "الصافي داخل العقد شامل الضريبة": net_in * 1.15, "الصافي برا العقد (مستبعد)": net_out, "الدعم غطّى % (داخل العقد)": cover,
+                     "الحالة": flag, "التحليل": note})
     t = pd.DataFrame(rows).sort_values(["الشهر", "المتجر"])
-    sk = d.groupby(["المتجر", "الشهر", "SKU", "pbarcode"]).agg(charged=("charged", "sum"), subsidy=("subsidy", "sum")).reset_index()
+    sk = d.groupby(["المتجر", "الشهر", "SKU", "pbarcode", "fam", "in"]).agg(charged=("charged", "sum"), subsidy=("subsidy", "sum")).reset_index()
     sk["net"] = sk["charged"] + sk["subsidy"]
-    sk = sk.rename(columns={"charged": "رسوم التخزين", "subsidy": "الدعم (Subsidy)", "net": "الصافي"}).sort_values(["الشهر", "المتجر", "الصافي"], ascending=[True, True, False])
+    sk["in"] = sk["in"].map({"in": "داخل العقد", "out": "برا العقد", "unk": "قسم مجهول"})
+    sk = sk.rename(columns={"charged": "رسوم التخزين", "subsidy": "الدعم (Subsidy)", "net": "الصافي", "fam": "القسم", "in": "الحالة"}).sort_values(
+        ["الشهر", "المتجر", "الصافي"], ascending=[True, True, False])
     return t, sk
 
 
@@ -12572,16 +12608,15 @@ if st.session_state["nav_page"] == "tab_accts":
                                                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_ct_sku_dl")
                                     try:
                                         _sd = _noon_contract_storage(_tstores, _mf, _mt_, _nver)
-                                        _stt, _stk = _noon_contract_storage_table(_sd)
+                                        _stt, _stk = _noon_contract_storage_table(_sd, _rate, _t.get("fam_rates"))
                                     except Exception as _e:
                                         _stt, _stk = pd.DataFrame(), pd.DataFrame()
                                         st.caption(f"تعذّر جلب التخزين: {_e}")
                                     if not _stt.empty:
-                                        with st.expander(f"🏬 تفاصيل التخزين والدعم (صافي {float(_stt['الصافي'].sum()):,.0f} ريال قبل الضريبة)"):
+                                        with st.expander(f"🏬 تفاصيل التخزين والدعم (صافي داخل العقد {float(_stt['الصافي داخل العقد'].sum()):,.0f} · برا العقد {float(_stt['الصافي برا العقد (مستبعد)'].sum()):,.0f} ريال قبل الضريبة)"):
                                             st.caption("رسوم التخزين من Noon_Storage_API، و«الدعم» هو صفوف الـ Subsidy اللي نون بترجّع بيها جزء من الرسوم. العقد بيحط التخزين جوه الـ25%، "
                                                        "فالمهم الصافي. «التحليل» بيقارن كل شهر بالشهر اللي قبله لكل متجر. الأسهم ⬆️/⬇️ بتوصف حركة الدعم بس، ومش معناها إن العقد اتطبق — المطابقة الحقيقية في الجدول الشهري فوق (الإجمالي ≤ 25%).")
-                                            _cfs = {c0: st.column_config.NumberColumn(c0, format="%.0f") for c0 in _stt.columns if c0 in ("رسوم التخزين", "الدعم (Subsidy)", "الصافي", "الصافي شامل الضريبة")}
-                                            _cfs["الدعم غطّى %"] = st.column_config.NumberColumn("الدعم غطّى %", format="%.0f")
+                                            _cfs = {c0: st.column_config.NumberColumn(c0, format="%.0f") for c0 in _stt.columns if c0 not in ("الشهر", "المتجر", "الحالة", "التحليل")}
                                             st.dataframe(_stt, use_container_width=True, hide_index=True, column_config=_cfs)
                                             if st.button("📥 جهّز Excel التخزين والدعم", key="acct_ct_sto_prep"):
                                                 with st.spinner("بجهّز الملف..."):
