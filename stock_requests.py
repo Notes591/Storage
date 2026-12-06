@@ -1749,6 +1749,9 @@ def _noon_contract_table(d, ex, rate, today=None, fr=None, storage_incl=True, fb
 _AR_MONTHS = ["", "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
 
 
+_NOON_RETRO_CUTOFF = "2026-07-01"   # بداية العقد: التعديل على أوردرات قبله مش بتاع العقد
+
+
 @st.cache_data(ttl=10800, show_spinner=False)
 def _noon_changes_alert(ver=0, min_orders=20, months=12):
     """تنبيه تلقائي: تعديلات نون الرجعية (order_update) الكبيرة لكل شهر ومتجر ومنتج — محسوبة جوه PostgreSQL من غير تحميل الدفتر.
@@ -1778,14 +1781,19 @@ def _noon_changes_alert(ver=0, min_orders=20, months=12):
         if "Net Proceeds" in col:                          # تعديل رسوم بس: نستبعد المرتجعات/الإلغاء (اللي بيتغيّر فيها سعر المنتج نفسه)
             n_ = '(CASE WHEN %s ~ \'^-?[0-9]+(\\.[0-9]+)?$\' THEN %s::double precision ELSE sheet_copy.acct_num(%s) END)' % (q("Net Proceeds"), q("Net Proceeds"), q("Net Proceeds"))
             net = " AND abs(coalesce(%s, 0)) <= 0.01" % n_
-        _od = ("min(left(btrim(%s), 10)), max(left(btrim(%s), 10))" % (q("Order Date"), q("Order Date"))) if "Order Date" in col else "NULL, NULL"
+        if "Order Date" in col:
+            _o10 = "left(btrim(%s), 10)" % q("Order Date")
+            _od = ("sum(CASE WHEN %s < '%s' THEN %s ELSE 0 END), sum(CASE WHEN %s >= '%s' THEN %s ELSE 0 END)"
+                   % (_o10, _NOON_RETRO_CUTOFF, tot, _o10, _NOON_RETRO_CUTOFF, tot))
+        else:
+            _od = "0, sum(%s)" % tot
         sql = ('SELECT left(%s, 7) AS m, %s AS store, %s AS sku, count(DISTINCT %s) AS n, sum(%s) AS tot, ' + _od + ' FROM sheet_copy."%s" '
                "WHERE %s = 'order_update'" + net + " AND left(%s, 7) >= to_char(now() - interval '%d months', 'YYYY-MM') "
                "GROUP BY 1, 2, 3 HAVING count(DISTINCT %s) >= %d AND sum(%s) < 0 ORDER BY 1 DESC, 5 ASC"
                ) % (q("Transaction Date"), q("Store"), q("Partner SKUs"), q("Order Nr"), tot, table,
                     q("Transaction Type"), q("Transaction Date"), int(months), q("Order Nr"), int(min_orders), tot)
         cur.execute(sql)
-        return [(r[0], r[1], r[2], int(r[3]), float(r[4]), r[5], r[6]) for r in cur.fetchall()]
+        return [(r[0], r[1], r[2], int(r[3]), float(r[4]), float(r[5] or 0), float(r[6] or 0)) for r in cur.fetchall()]
     finally:
         conn.close()
 
@@ -1804,7 +1812,8 @@ def _noon_changes_banner(ver=0, fin=None):
             ch = _noon_changes(fin)
             ch = ch[ch["الحالة"].str.startswith("🔴")] if not ch.empty else ch
             rows = [(str(r["التاريخ"])[:7], "", r["المنتج (Partner SKU)"], int(r["أوردرات"]), float(r["الإجمالي"]),
-                     str(r.get("أقدم_أوردر", ""))[:10] or None, str(r.get("أحدث_أوردر", ""))[:10] or None) for _, r in ch.iterrows()]
+                     float(r["الإجمالي"]) if str(r.get("أقدم_أوردر", ""))[:10] < _NOON_RETRO_CUTOFF else 0.0,
+                     0.0 if str(r.get("أقدم_أوردر", ""))[:10] < _NOON_RETRO_CUTOFF else float(r["الإجمالي"])) for _, r in ch.iterrows()]
         else:
             rows = []
     except Exception as _e:
@@ -1815,15 +1824,13 @@ def _noon_changes_banner(ver=0, fin=None):
     g = {}                                                    # (شهر، متجر) → [إجمالي، أوردرات، {منتج: مبلغ}، أقدم أوردر، أحدث أوردر]
     for _r in rows:
         mth, stc, sku, n, tot = _r[:5]
-        _o1, _o2 = (_r[5], _r[6]) if len(_r) >= 7 else (None, None)
-        e = g.setdefault((mth, stc or ""), [0.0, 0, {}, None, None])
+        _o1, _o2 = (_r[5], _r[6]) if len(_r) >= 7 else (0.0, tot)
+        e = g.setdefault((mth, stc or ""), [0.0, 0, {}, 0.0, 0.0])
         e[0] += tot
         e[1] += n
         e[2][sku or "—"] = e[2].get(sku or "—", 0.0) + tot
-        if _o1 and (e[3] is None or _o1 < e[3]):
-            e[3] = _o1
-        if _o2 and (e[4] is None or _o2 > e[4]):
-            e[4] = _o2
+        e[3] += _o1
+        e[4] += _o2
     top = sorted(g.items(), key=lambda kv: kv[1][0])[:8]       # الأكبر خصماً الأول
     recs = []
     for (mth, stc), (tot, n, skus, _d1, _d2) in top:
@@ -1834,7 +1841,7 @@ def _noon_changes_banner(ver=0, fin=None):
             ml = mth
         best = sorted(skus.items(), key=lambda kv: kv[1])[0]
         recs.append({"الشهر": ml, "المتجر": stc or "كل المتاجر", "الخصم الرجعي (ريال)": round(tot), "أوردرات": n,
-                     "الرجعي من أوردر": _d1 or "—", "إلى أوردر": _d2 or "—",
+                     f"على أوردرات قبل {_NOON_RETRO_CUTOFF}": round(_d1), f"على أوردرات من {_NOON_RETRO_CUTOFF}": round(_d2),
                      "أكبر منتج": best[0], "خصم المنتج": round(best[1])})
     if st.session_state.get("_noon_chg_secs", 0) > 1:
         st.caption(f"⏱ حساب التنبيه أخد {st.session_state['_noon_chg_secs']:.1f} ث (مرة واحدة في الجلسة)")
@@ -1842,7 +1849,9 @@ def _noon_changes_banner(ver=0, fin=None):
     st.dataframe(pd.DataFrame(recs), use_container_width=True, hide_index=True,
                  column_config={"الخصم الرجعي (ريال)": st.column_config.NumberColumn(format="%d"),
                                 "أوردرات": st.column_config.NumberColumn(format="%d"),
-                                "خصم المنتج": st.column_config.NumberColumn(format="%d")})
+                                "خصم المنتج": st.column_config.NumberColumn(format="%d"),
+                                f"على أوردرات قبل {_NOON_RETRO_CUTOFF}": st.column_config.NumberColumn(format="%d"),
+                                f"على أوردرات من {_NOON_RETRO_CUTOFF}": st.column_config.NumberColumn(format="%d")})
 
 
 @st.cache_data(ttl=900, show_spinner=False)
