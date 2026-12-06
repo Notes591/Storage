@@ -1845,6 +1845,9 @@ def _noon_changes_banner(ver=0, fin=None):
             ml = mth
         best = sorted(skus.items(), key=lambda kv: kv[1])[0]
         _oms = " · ".join(f"{k}: {v:,.0f}" for k, v in sorted(oms.items()) if abs(v) >= 1)
+        _rest = tot - sum(oms.values()) if oms else 0.0
+        if abs(_rest) >= 1:                                    # فرق مش متوزع على شهور (بدون تاريخ أوردر) — نظهره عشان المجموع يطابق
+            _oms += f" · غير محدد: {_rest:,.0f}"
         recs.append({"الشهر": ml, "المتجر": stc or "كل المتاجر", "الخصم الرجعي (ريال)": round(tot), "أوردرات": n,
                      "الخصم كان من أوردرات شهر": _oms or "—",
                      "أكبر منتج": best[0], "خصم المنتج": round(best[1])})
