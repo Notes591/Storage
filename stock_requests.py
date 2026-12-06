@@ -1382,11 +1382,11 @@ def _noon_contract_storage_table(d):
             note = f"اتخصم تخزين {r['charged']:,.0f}، والدعم رجّع {r['cover']:.0f}% منه، فالصافي {r['net']:,.0f} (قبل الضريبة)."
             if pv is not None:
                 if r["cover"] < pv - 30:
-                    flag = "⚠️ الدعم نزل"
-                    note += f" ⚠️ الدعم كان بيغطي {pv:.0f}% في الشهر اللي قبله ونزل لـ {r['cover']:.0f}% — الصافي زاد."
+                    flag = "⬇️ الدعم نزل"
+                    note += f" ⬇️ الدعم كان بيغطي {pv:.0f}% في الشهر اللي قبله ونزل لـ {r['cover']:.0f}% — الصافي زاد."
                 elif r["cover"] > pv + 30:
-                    flag = "✅ الدعم رجع"
-                    note += f" ✅ الدعم كان {pv:.0f}% ورجع لـ {r['cover']:.0f}%."
+                    flag = "⬆️ الدعم زاد"
+                    note += f" ⬆️ الدعم كان {pv:.0f}% وزاد لـ {r['cover']:.0f}% — الصافي نزل."
         prev[r["المتجر"]] = r["cover"] if r["charged"] > 0 else pv
         rows.append({"الشهر": r["الشهر"], "المتجر": r["المتجر"], "رسوم التخزين": r["charged"], "الدعم (Subsidy)": r["subsidy"], "الصافي": r["net"],
                      "الصافي شامل الضريبة": r["net"] * 1.15, "الدعم غطّى %": r["cover"], "الحالة": flag, "التحليل": note})
@@ -12517,7 +12517,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                     if not _stt.empty:
                                         with st.expander(f"🏬 تفاصيل التخزين والدعم (صافي {float(_stt['الصافي'].sum()):,.0f} ريال قبل الضريبة)"):
                                             st.caption("رسوم التخزين من Noon_Storage_API، و«الدعم» هو صفوف الـ Subsidy اللي نون بترجّع بيها جزء من الرسوم. العقد بيحط التخزين جوه الـ25%، "
-                                                       "فالمهم الصافي. «التحليل» بيقارن كل شهر بالشهر اللي قبله لكل متجر.")
+                                                       "فالمهم الصافي. «التحليل» بيقارن كل شهر بالشهر اللي قبله لكل متجر. الأسهم ⬆️/⬇️ بتوصف حركة الدعم بس، ومش معناها إن العقد اتطبق — المطابقة الحقيقية في الجدول الشهري فوق (الإجمالي ≤ 25%).")
                                             _cfs = {c0: st.column_config.NumberColumn(c0, format="%.0f") for c0 in _stt.columns if c0 in ("رسوم التخزين", "الدعم (Subsidy)", "الصافي", "الصافي شامل الضريبة")}
                                             _cfs["الدعم غطّى %"] = st.column_config.NumberColumn("الدعم غطّى %", format="%.0f")
                                             st.dataframe(_stt, use_container_width=True, hide_index=True, column_config=_cfs)
