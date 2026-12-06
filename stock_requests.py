@@ -1835,7 +1835,9 @@ def _noon_changes_banner(ver=0, fin=None):
         e[2][sku or "—"] = e[2].get(sku or "—", 0.0) + tot
         if len(_r) >= 6 and isinstance(_r[5], dict) and not e[3]:
             e[3] = _r[5]
-    top = sorted(g.items(), key=lambda kv: kv[1][0])[:8]       # الأكبر خصماً الأول
+    _srt = sorted(g.items(), key=lambda kv: kv[1][0])           # الأكبر خصماً الأول
+    _show_all = st.checkbox(f"عرض كل التعديلات ({len(_srt)} صف) بدل أكبر 8 بس", value=False, key="chg_alert_show_all") if len(_srt) > 8 else False
+    top = _srt if _show_all else _srt[:8]
     recs = []
     mat = []
     for (mth, stc), (tot, n, skus, oms) in top:
