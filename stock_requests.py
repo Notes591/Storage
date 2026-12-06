@@ -1837,6 +1837,7 @@ def _noon_changes_banner(ver=0, fin=None):
             e[3] = _r[5]
     top = sorted(g.items(), key=lambda kv: kv[1][0])[:8]       # الأكبر خصماً الأول
     recs = []
+    mat = []
     for (mth, stc), (tot, n, skus, oms) in top:
         try:
             y, mo = mth.split("-")
@@ -1844,12 +1845,18 @@ def _noon_changes_banner(ver=0, fin=None):
         except Exception:
             ml = mth
         best = sorted(skus.items(), key=lambda kv: kv[1])[0]
-        _oms = " · ".join(f"{k}: {v:,.0f}" for k, v in sorted(oms.items()) if abs(v) >= 1)
+        _row = {"الشهر": ml, "المتجر": stc or "كل المتاجر"}
+        _pre = sum(v for k, v in oms.items() if k < _NOON_RETRO_CUTOFF[:7])
+        _row[f"قبل {_NOON_RETRO_CUTOFF[:7]}"] = round(_pre)
+        for k, v in oms.items():
+            if k >= _NOON_RETRO_CUTOFF[:7]:
+                _row[k] = round(v)
         _rest = tot - sum(oms.values()) if oms else 0.0
         if abs(_rest) >= 1:                                    # فرق مش متوزع على شهور (بدون تاريخ أوردر) — نظهره عشان المجموع يطابق
-            _oms += f" · غير محدد: {_rest:,.0f}"
+            _row["غير محدد"] = round(_rest)
+        _row["الإجمالي"] = round(tot)
+        mat.append(_row)
         recs.append({"الشهر": ml, "المتجر": stc or "كل المتاجر", "الخصم الرجعي (ريال)": round(tot), "أوردرات": n,
-                     "الخصم كان من أوردرات شهر": _oms or "—",
                      "أكبر منتج": best[0], "خصم المنتج": round(best[1])})
     if st.session_state.get("_noon_chg_secs", 0) > 1:
         st.caption(f"⏱ حساب التنبيه أخد {st.session_state['_noon_chg_secs']:.1f} ث (مرة واحدة في الجلسة)")
@@ -1858,6 +1865,16 @@ def _noon_changes_banner(ver=0, fin=None):
                  column_config={"الخصم الرجعي (ريال)": st.column_config.NumberColumn(format="%d"),
                                 "أوردرات": st.column_config.NumberColumn(format="%d"),
                                 "خصم المنتج": st.column_config.NumberColumn(format="%d")})
+    if any(len(r) > 3 for r in mat):
+        with st.expander("📅 الخصم ده كان من أوردرات أنهي شهور؟ (جدول لكل شهر نزول)", expanded=True):
+            _mdf = pd.DataFrame(mat).fillna(0)
+            _fixed = ["الشهر", "المتجر"]
+            _mcols = sorted(c for c in _mdf.columns if c not in _fixed + ["الإجمالي", "غير محدد"] and not c.startswith("قبل"))
+            _pre_c = [c for c in _mdf.columns if c.startswith("قبل")]
+            _mdf = _mdf[_fixed + _pre_c + _mcols + [c for c in ("غير محدد",) if c in _mdf.columns] + ["الإجمالي"]]
+            st.dataframe(_mdf, use_container_width=True, hide_index=True,
+                         column_config={c: st.column_config.NumberColumn(format="%d") for c in _mdf.columns if c not in _fixed})
+            st.caption("كل صف هو شهر نزل فيه التعديل لمتجر، والأعمدة هي شهور الأوردرات اللي اتخصم عليها. «قبل 2026-07» أوردرات قبل بداية العقد. المجموع = «الإجمالي».")
 
 
 @st.cache_data(ttl=900, show_spinner=False)
