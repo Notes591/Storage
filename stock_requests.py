@@ -831,6 +831,25 @@ def _noon_contract_check(stores, m_from, m_to, ver=0):
             j_d = ('LEFT JOIN (SELECT btrim("%s") AS o, min(lower(btrim("%s"))) AS fam FROM sheet_copy."%s" WHERE btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) db ON db.o = btrim(f."%s") '
                    % (c_d["order_nr"], c_d["family"], t_d, c_d["family"], col["Order Nr"]))
             fam = "coalesce(db.fam, '?')"
+            # الأوردرات القديمة (قبل ما DailyOrders_API يبدأ) مالهاش قسم بالأوردر → نجيب القسم من الـ SKU (الأكثر تكرارًا في الدفتر)
+            _sk = []
+            for _fk, _dk, _al in (("Partner SKUs", "partner_sku", "sp"), ("SKUs", "sku", "ss")):
+                if _fk in col and _dk in c_d:
+                    j_d += (' LEFT JOIN (SELECT btrim("%s") AS k, mode() WITHIN GROUP (ORDER BY lower(btrim("%s"))) AS fam FROM sheet_copy."%s" '
+                            'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = btrim(f."%s") '
+                            % (c_d[_dk], c_d["family"], t_d, c_d["family"], c_d[_dk], _al, _al, col[_fk]))
+                    _sk.append("%s.fam" % _al)
+            # تقرير المخزون (Inventory_API_Raw) عنده القسم لكل SKU — احتياطي تالت
+            t_i, c_i = _tab("Inventory_API_Raw")
+            if t_i and "family" in c_i:
+                for _fk, _ik, _al in (("SKUs", "sku", "iss"), ("Partner SKUs", "psku_canonical", "isp")):
+                    if _fk in col and _ik in c_i:
+                        j_d += (' LEFT JOIN (SELECT btrim("%s") AS k, mode() WITHIN GROUP (ORDER BY lower(btrim("%s"))) AS fam FROM sheet_copy."%s" '
+                                'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = btrim(f."%s") '
+                                % (c_i[_ik], c_i["family"], t_i, c_i["family"], c_i[_ik], _al, _al, col[_fk]))
+                        _sk.append("%s.fam" % _al)
+            if _sk:
+                fam = "coalesce(db.fam, %s, '?')" % ", ".join(_sk)
         ty, od, st_ = 'f."%s"' % col["Transaction Type"], 'f."%s"' % col["Order Date"], 'f."%s"' % col["Store"]
         net = nx("Net Proceeds")
         subs = nx("Order Subsidies including VAT")
@@ -860,6 +879,71 @@ def _noon_contract_check(stores, m_from, m_to, ver=0):
         keys = sorted(set(rb) | set(sg) | set(zip(d["الشهر"], d["المتجر"])))
         ex = pd.DataFrame([{"الشهر": k[0], "المتجر": k[1], "rebate": rb.get(k, 0.0), "stor_ch": sg.get(k, (0.0, 0.0))[0], "stor_sub": sg.get(k, (0.0, 0.0))[1]} for k in keys])
         return d, ex
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _noon_contract_unknown_skus(stores, m_from, m_to, ver=0):
+    """الـ SKUs اللي مبيعاتها اتحسبت في المطابقة لكن قسمها مش معروف (مش في DailyOrders_API ولا بالـ SKU). FBB مستبعد. بيرجّع DataFrame."""
+    import psycopg2
+    conn = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                            user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                            dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15, sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+    try:
+        cur = conn.cursor()
+
+        def _tab(title):
+            cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", (title,))
+            m = cur.fetchone()
+            if not m:
+                return None, {}
+            return m[0], {str(h).strip(): c for h, c in zip(m[1], m[2])}
+        table, col = _tab("Noon_Finance_API")
+        if not table:
+            return pd.DataFrame()
+        for k in ("Store", "Transaction Type", "Order Date", "Order Nr", "Net Proceeds"):
+            if k not in col:
+                return pd.DataFrame()
+        t_o, c_o = _tab("Noon_Orders_API")
+        t_d, c_d = _tab("DailyOrders_API")
+        if not (t_d and "order_nr" in c_d and "family" in c_d):
+            return pd.DataFrame()
+        nets = 'f."%s"' % col["Net Proceeds"]
+        net = "(CASE WHEN %s ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN %s::double precision ELSE sheet_copy.acct_num(%s) END)" % (nets, nets, nets)
+        j = ('LEFT JOIN (SELECT btrim("%s") AS o FROM sheet_copy."%s" WHERE btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) db ON db.o = btrim(f."%s") '
+             % (c_d["order_nr"], t_d, c_d["family"], col["Order Nr"]))
+        fams = ["db.o IS NOT NULL"]
+        for _fk, _dk in (("Partner SKUs", "partner_sku"), ("SKUs", "sku")):
+            if _fk in col and _dk in c_d:
+                _a = "k_" + _dk
+                j += (' LEFT JOIN (SELECT btrim("%s") AS k FROM sheet_copy."%s" WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s '
+                      'ON %s.k = btrim(f."%s") ' % (c_d[_dk], t_d, c_d["family"], c_d[_dk], _a, _a, col[_fk]))
+                fams.append("%s.k IS NOT NULL" % _a)
+        t_i, c_i = _tab("Inventory_API_Raw")
+        if t_i and "family" in c_i:
+            for _fk, _ik in (("SKUs", "sku"), ("Partner SKUs", "psku_canonical")):
+                if _fk in col and _ik in c_i:
+                    _a = "k_inv_" + _ik
+                    j += (' LEFT JOIN (SELECT btrim("%s") AS k FROM sheet_copy."%s" WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s '
+                          'ON %s.k = btrim(f."%s") ' % (c_i[_ik], t_i, c_i["family"], c_i[_ik], _a, _a, col[_fk]))
+                    fams.append("%s.k IS NOT NULL" % _a)
+        if t_o and "order_nr" in c_o and "is_fulfilled_by_noon" in c_o:
+            j += ('LEFT JOIN (SELECT btrim("%s") AS o, bool_or(lower(btrim("%s")) = \'true\') AS fbn FROM sheet_copy."%s" GROUP BY 1) ob ON ob.o = btrim(f."%s") '
+                  % (c_o["order_nr"], c_o["is_fulfilled_by_noon"], t_o, col["Order Nr"]))
+            not_fbb = "(ob.fbn IS NULL OR ob.fbn)"
+        else:
+            not_fbb = "TRUE"
+        sk = 'btrim(coalesce(f."%s", \'\'))' % col["SKUs"] if "SKUs" in col else "''"
+        ps = 'btrim(coalesce(f."%s", \'\'))' % col["Partner SKUs"] if "Partner SKUs" in col else "''"
+        ti = 'max(btrim(coalesce(f."%s", \'\')))' % col["Title"] if "Title" in col else "''"
+        sql = ('SELECT %s AS sku, %s AS partner_sku, %s AS title, btrim(f."%s") AS store, sum(%s) AS sales, count(DISTINCT f."%s") AS orders '
+               'FROM sheet_copy."%s" f %s WHERE btrim(f."%s") = \'order\' AND left(btrim(f."%s"), 7) BETWEEN %%s AND %%s AND btrim(f."%s") = ANY(%%s) '
+               'AND %s AND NOT (%s) GROUP BY 1, 2, 4 HAVING sum(%s) > 0 ORDER BY sales DESC'
+               % (sk, ps, ti, col["Store"], net, col["Order Nr"], table, j, col["Transaction Type"], col["Order Date"], col["Store"],
+                  not_fbb, " OR ".join(fams), net))
+        cur.execute(sql, (m_from, m_to, list(stores)))
+        return pd.DataFrame(cur.fetchall(), columns=["SKU", "Partner SKU", "العنوان", "المتجر", "المبيعات (شامل الضريبة)", "أوردرات"])
     finally:
         conn.close()
 
@@ -9693,6 +9777,14 @@ def render_contracts_tab():
                 table.append({"العقد | Contract": c["name"], "البداية | Start": str(c["start"] or c["start_raw"]), "النهاية | End": str(c["end"] or c["end_raw"]),
                               "الحالة | Status": status, "الإشعار القادم | Next notice": nxt, "ملاحظات | Notes": c["notes"]})
             st.dataframe(pd.DataFrame(table), use_container_width=True, hide_index=True)
+            for _c in rows:
+                try:
+                    _s0 = _ct_summary_get(_c["name"]) if _c["name"] else ""
+                except Exception:
+                    _s0 = ""
+                if _s0:
+                    with st.expander(f"📝 ملخص: {_c['name']}", expanded=True):
+                        st.markdown(_s0.replace("\n", "  \n"))
         else:
             st.info("لا يوجد عقود مسجلة بعد | No contracts yet")
         with st.form("ct_add_form", clear_on_submit=True):
@@ -11861,6 +11953,19 @@ if st.session_state["nav_page"] == "tab_accts":
                                     st.caption(f"مستبعد من الحساب: مبيعات FBB {_TOT['fbb']:,.0f} (العقد FBN بس) · أقسام برا العقد {_TOT['out']:,.0f}. "
                                                f"أوردرات مالهاش قسم معروف: {(_TOT['unk'] / _TOT['sales'] * 100 if _TOT['sales'] else 0):.1f}% من المبيعات (اتحسبت بالنسبة العامة). "
                                                "التخزين متوزّع على المتجر/الشهر كله (مش بالقسم). «ريبيت/دعم بدون أوردر» للمقارنة بس.")
+                                    try:
+                                        _us = _noon_contract_unknown_skus(_tstores, _mf, _mt_, _nver)
+                                    except Exception as _e:
+                                        _us = None
+                                        st.caption(f"تعذّر جلب الـ SKUs بدون قسم: {_e}")
+                                    if _us is not None:
+                                        with st.expander(f"❓ SKUs مالهاش قسم ({len(_us):,}) — اتحسبت بالنسبة العامة"):
+                                            if _us.empty:
+                                                st.success("كل الـ SKUs ليها قسم ✅")
+                                            else:
+                                                st.dataframe(_us, use_container_width=True, hide_index=True,
+                                                             column_config={"المبيعات (شامل الضريبة)": st.column_config.NumberColumn(format="%.0f")})
+                                                _lazy_excel("ct_unk_dl", lambda: _us, f"skus_no_family_{file_timestamp()}.xlsx")
                                     with st.expander("🗂️ الأقسام (family) الموجودة في دفترك وإزاي اتحسبت"):
                                         st.dataframe(_FAM, use_container_width=True, hide_index=True,
                                                      column_config={"المبيعات (شامل الضريبة)": st.column_config.NumberColumn(format="%.0f")})
