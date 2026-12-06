@@ -12354,7 +12354,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                     st.caption(f"مستبعد من الحساب: مبيعات FBB {_TOT['fbb']:,.0f} (العقد FBN بس) · أقسام برا العقد {_TOT['out']:,.0f}. "
                                                f"أوردرات مالهاش قسم معروف: {(_TOT['unk'] / _TOT['sales'] * 100 if _TOT['sales'] else 0):.1f}% من المبيعات (اتحسبت بالنسبة العامة). "
                                                "التخزين متوزّع على المتجر/الشهر بنسبة مبيعات الأقسام الداخلة في العقد من إجمالي مبيعات FBN للمتجر (تقدير). «ريبيت/دعم بدون أوردر» للمقارنة بس.")
-                                    if st.button("🔎 تفصيل كل SKU (+ Excel بالتواريخ)", key="acct_ct_sku_btn"):
+                                    if st.button("🔎 تفصيل كل SKU (+ Excel بالتواريخ)", key="acct_ct_sku_go"):
                                         with st.spinner("بحسب لكل SKU... (ممكن ياخد دقيقة)"):
                                             try:
                                                 _skd, _sko = _noon_contract_sku(_tstores, _mf, _mt_, _rate, _t.get("fam_rates"), _nver)
