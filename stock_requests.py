@@ -1794,7 +1794,7 @@ def _noon_changes_alert(ver=0, min_orders=20, months=12, fmt=4):
             sql2 = ('WITH g AS (SELECT left(%s, 7) AS m, %s AS store, %s AS sku, left(btrim(%s), 7) AS om, count(DISTINCT %s) AS n, sum(%s) AS t FROM sheet_copy."%s" '
                     "WHERE %s = 'order_update'" + net + " AND left(%s, 7) >= to_char(now() - interval '%d months', 'YYYY-MM') GROUP BY 1, 2, 3, 4), "
                     "qq AS (SELECT m, store, sku FROM g GROUP BY 1, 2, 3 HAVING sum(n) >= %d AND sum(t) < 0) "
-                    "SELECT g.m, g.store, g.om, sum(g.t) FROM g JOIN qq ON qq.m = g.m AND qq.store = g.store AND qq.sku = g.sku GROUP BY 1, 2, 3"
+                    "SELECT g.m, g.store, g.om, sum(g.t) FROM g JOIN qq ON qq.m = g.m AND qq.store IS NOT DISTINCT FROM g.store AND qq.sku IS NOT DISTINCT FROM g.sku GROUP BY 1, 2, 3"
                     ) % (q("Transaction Date"), q("Store"), q("Partner SKUs"), q("Order Date"), q("Order Nr"), tot, table,
                          q("Transaction Type"), q("Transaction Date"), int(months), int(min_orders))
             cur.execute(sql2)
