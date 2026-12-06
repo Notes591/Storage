@@ -1824,7 +1824,10 @@ def _noon_changes_banner(ver=0, fin=None):
     g = {}                                                    # (شهر، متجر) → [إجمالي، أوردرات، {منتج: مبلغ}، أقدم أوردر، أحدث أوردر]
     for _r in rows:
         mth, stc, sku, n, tot = _r[:5]
-        _o1, _o2 = (_r[5], _r[6]) if len(_r) >= 7 else (0.0, tot)
+        try:
+            _o1, _o2 = (float(_r[5]), float(_r[6])) if len(_r) >= 7 else (0.0, tot)
+        except (TypeError, ValueError):          # نتيجة قديمة متخزنة (تواريخ بدل مبالغ)
+            _o1, _o2 = 0.0, tot
         e = g.setdefault((mth, stc or ""), [0.0, 0, {}, 0.0, 0.0])
         e[0] += tot
         e[1] += n
