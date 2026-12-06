@@ -1783,17 +1783,22 @@ def _noon_changes_alert(ver=0, min_orders=20, months=12, fmt=3):
             net = " AND abs(coalesce(%s, 0)) <= 0.01" % n_
         if "Order Date" in col:
             _o10 = "left(btrim(%s), 10)" % q("Order Date")
-            _od = ("sum(CASE WHEN %s < '%s' THEN %s ELSE 0 END), sum(CASE WHEN %s >= '%s' THEN %s ELSE 0 END)"
-                   % (_o10, _NOON_RETRO_CUTOFF, tot, _o10, _NOON_RETRO_CUTOFF, tot))
+            _o7 = "left(btrim(%s), 7)" % q("Order Date")
+            _od = ("sum(CASE WHEN %s < '%s' THEN %s ELSE 0 END), sum(CASE WHEN %s >= '%s' THEN %s ELSE 0 END), "
+                   "min(%s) FILTER (WHERE %s < '%s'), max(%s) FILTER (WHERE %s < '%s'), "
+                   "min(%s) FILTER (WHERE %s >= '%s'), max(%s) FILTER (WHERE %s >= '%s')"
+                   % (_o10, _NOON_RETRO_CUTOFF, tot, _o10, _NOON_RETRO_CUTOFF, tot,
+                      _o7, _o10, _NOON_RETRO_CUTOFF, _o7, _o10, _NOON_RETRO_CUTOFF,
+                      _o7, _o10, _NOON_RETRO_CUTOFF, _o7, _o10, _NOON_RETRO_CUTOFF))
         else:
-            _od = "0, sum(%s)" % tot
+            _od = "0, sum(%s), NULL, NULL, NULL, NULL" % tot
         sql = ('SELECT left(%s, 7) AS m, %s AS store, %s AS sku, count(DISTINCT %s) AS n, sum(%s) AS tot, ' + _od + ' FROM sheet_copy."%s" '
                "WHERE %s = 'order_update'" + net + " AND left(%s, 7) >= to_char(now() - interval '%d months', 'YYYY-MM') "
                "GROUP BY 1, 2, 3 HAVING count(DISTINCT %s) >= %d AND sum(%s) < 0 ORDER BY 1 DESC, 5 ASC"
                ) % (q("Transaction Date"), q("Store"), q("Partner SKUs"), q("Order Nr"), tot, table,
                     q("Transaction Type"), q("Transaction Date"), int(months), q("Order Nr"), int(min_orders), tot)
         cur.execute(sql)
-        return [(r[0], r[1], r[2], int(r[3]), float(r[4]), float(r[5] or 0), float(r[6] or 0)) for r in cur.fetchall()]
+        return [(r[0], r[1], r[2], int(r[3]), float(r[4]), float(r[5] or 0), float(r[6] or 0), r[7], r[8], r[9], r[10]) for r in cur.fetchall()]
     finally:
         conn.close()
 
@@ -1828,7 +1833,11 @@ def _noon_changes_banner(ver=0, fin=None):
             _o1, _o2 = (float(_r[5]), float(_r[6])) if len(_r) >= 7 else (0.0, tot)
         except (TypeError, ValueError):          # نتيجة قديمة متخزنة (تواريخ بدل مبالغ)
             _o1, _o2 = 0.0, tot
-        e = g.setdefault((mth, stc or ""), [0.0, 0, {}, 0.0, 0.0])
+        e = g.setdefault((mth, stc or ""), [0.0, 0, {}, 0.0, 0.0, None, None, None, None])
+        if len(_r) >= 11:
+            for _i, _j, _f in ((5, 7, min), (6, 8, max), (7, 9, min), (8, 10, max)):
+                if _r[_j] is not None:
+                    e[_i] = _r[_j] if e[_i] is None else _f(e[_i], _r[_j])
         e[0] += tot
         e[1] += n
         e[2][sku or "—"] = e[2].get(sku or "—", 0.0) + tot
@@ -1836,7 +1845,7 @@ def _noon_changes_banner(ver=0, fin=None):
         e[4] += _o2
     top = sorted(g.items(), key=lambda kv: kv[1][0])[:8]       # الأكبر خصماً الأول
     recs = []
-    for (mth, stc), (tot, n, skus, _d1, _d2) in top:
+    for (mth, stc), (tot, n, skus, _d1, _d2, _a1, _a2, _b1, _b2) in top:
         try:
             y, mo = mth.split("-")
             ml = f"{_AR_MONTHS[int(mo)]} {y}"
@@ -1844,7 +1853,8 @@ def _noon_changes_banner(ver=0, fin=None):
             ml = mth
         best = sorted(skus.items(), key=lambda kv: kv[1])[0]
         recs.append({"الشهر": ml, "المتجر": stc or "كل المتاجر", "الخصم الرجعي (ريال)": round(tot), "أوردرات": n,
-                     f"على أوردرات قبل {_NOON_RETRO_CUTOFF}": round(_d1), f"على أوردرات من {_NOON_RETRO_CUTOFF}": round(_d2),
+                     f"على أوردرات قبل {_NOON_RETRO_CUTOFF}": round(_d1), "شهور أوردرات قبل العقد": (f"{_a1} ← {_a2}" if _a1 else "—"),
+                     f"على أوردرات من {_NOON_RETRO_CUTOFF}": round(_d2), "شهور أوردرات العقد": (f"{_b1} ← {_b2}" if _b1 else "—"),
                      "أكبر منتج": best[0], "خصم المنتج": round(best[1])})
     if st.session_state.get("_noon_chg_secs", 0) > 1:
         st.caption(f"⏱ حساب التنبيه أخد {st.session_state['_noon_chg_secs']:.1f} ث (مرة واحدة في الجلسة)")
