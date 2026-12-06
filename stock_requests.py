@@ -1837,6 +1837,7 @@ def _noon_changes_banner(ver=0, fin=None):
             e[3] = _r[5]
     top = sorted(g.items(), key=lambda kv: kv[1][0])[:8]       # الأكبر خصماً الأول
     recs = []
+    mat = []
     for (mth, stc), (tot, n, skus, oms) in top:
         try:
             y, mo = mth.split("-")
@@ -1844,10 +1845,16 @@ def _noon_changes_banner(ver=0, fin=None):
         except Exception:
             ml = mth
         best = sorted(skus.items(), key=lambda kv: kv[1])[0]
-        _oms = "<br>".join(f"{k}: {v:,.0f}" for k, v in sorted(oms.items()) if abs(v) >= 1)
+        _oms = "\n".join(f"{k}: {v:,.0f}" for k, v in sorted(oms.items()) if abs(v) >= 1)
         _rest = tot - sum(oms.values()) if oms else 0.0
         if abs(_rest) >= 1:                                    # فرق مش متوزع على شهور (بدون تاريخ أوردر) — نظهره عشان المجموع يطابق
-            _oms += f"<br>غير محدد: {_rest:,.0f}"
+            _oms += f"\nغير محدد: {_rest:,.0f}"
+        _mr = {"الشهر": ml, "المتجر": stc or "كل المتاجر", "الخصم الرجعي (ريال)": round(tot)}
+        for _k, _v in sorted(oms.items()):
+            _mr[_k] = round(_v)
+        if abs(_rest) >= 1:
+            _mr["غير محدد"] = round(_rest)
+        mat.append(_mr)
         recs.append({"الشهر": ml, "المتجر": stc or "كل المتاجر", "الخصم الرجعي (ريال)": round(tot), "أوردرات": n,
                      "الخصم كان من أوردرات شهر": _oms or "—",
                      "أكبر منتج": best[0], "خصم المنتج": round(best[1])})
@@ -1855,14 +1862,15 @@ def _noon_changes_banner(ver=0, fin=None):
         st.caption(f"⏱ حساب التنبيه أخد {st.session_state['_noon_chg_secs']:.1f} ث (مرة واحدة في الجلسة)")
     st.error("🔔 **نون عدّلت رسوم أوردرات قديمة بأثر رجعي** — الأكبر الأول (المبالغ شاملة الضريبة). افتح عرض «🔔 تعديلات رجعية» للتفاصيل واطلب من الدعم سبب التغيير.")
     _df = pd.DataFrame(recs)
-    for _c in ("الخصم الرجعي (ريال)", "أوردرات", "خصم المنتج"):
-        _df[_c] = _df[_c].map(lambda v: f"{v:,.0f}")
-    _html = _df.to_html(index=False, escape=False, border=0)
-    st.markdown(
-        "<style>.chgtb table{width:100%;border-collapse:collapse;direction:rtl;font-size:14px}"
-        ".chgtb th{background:#f3f4f6;padding:6px 10px;text-align:right;border-bottom:1px solid #e5e7eb}"
-        ".chgtb td{padding:6px 10px;border-bottom:1px solid #eef0f2;vertical-align:top;text-align:right;line-height:1.7}</style>"
-        '<div class="chgtb">' + _html + "</div>", unsafe_allow_html=True)
+    st.dataframe(_df, use_container_width=True, hide_index=True,
+                 column_config={"الخصم الرجعي (ريال)": st.column_config.NumberColumn(format="%d"),
+                                "أوردرات": st.column_config.NumberColumn(format="%d"),
+                                "خصم المنتج": st.column_config.NumberColumn(format="%d"),
+                                "الخصم كان من أوردرات شهر": st.column_config.TextColumn(width="large")})
+    st.caption("كبّس مرتين على خلية «الخصم كان من أوردرات شهر» عشان تقرأ كل الشهور.")
+    _lazy_excel("acct_chg_alert_dl", lambda: None, f"retro_alert_{file_timestamp()}.xlsx", label="⬇️ تحميل جدول التنبيه (Excel)",
+                custom=lambda: _xl_multi([("التنبيه", _df.assign(**{"الخصم كان من أوردرات شهر": _df["الخصم كان من أوردرات شهر"].str.replace("\n", " | ", regex=False)})),
+                                          ("شهور الأوردرات", pd.DataFrame(mat).fillna(0))]))
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -2249,11 +2257,11 @@ def _tab_len(sheet):
     return len(get_cached(sheet))
 
 
-def _lazy_excel(key, make_df, file_name, label="⬇️ تحميل المعاملات (Excel)"):
+def _lazy_excel(key, make_df, file_name, label="⬇️ تحميل المعاملات (Excel)", custom=None):
     """ملف الإكسيل بيتبني لما تدوس «جهّز» بس — قبل كده كان بيتبني مع كل ضغطة في الصفحة (وده تقيل على الجداول الكبيرة)."""
     if st.button("📥 جهّز ملف Excel", key=key + "_prep"):
         with st.spinner("بجهّز الملف..."):
-            st.session_state[key + "_xl"] = to_excel(make_df())
+            st.session_state[key + "_xl"] = custom() if custom else to_excel(make_df())
     if st.session_state.get(key + "_xl") is not None:
         st.download_button(label, data=st.session_state[key + "_xl"], file_name=file_name,
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=key)
