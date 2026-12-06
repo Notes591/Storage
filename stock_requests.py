@@ -1312,10 +1312,10 @@ def _noon_contract_sku_xlsx(t, m, o):
 
 
 def _ct_split_storage(sfam, rate, fr, tot_ch, tot_sub, share):
-    """بيقسم التخزين (رسوم ودعم) لـ (داخل العقد، برا العقد). الأقسام المعروفة بتتقسم فعلاً بنسبة قسمها؛ التخزين اللي قسمه مجهول بيتوزع بنفس نسبة المعروف؛
-    ولو مفيش أي قسم معروف بنستخدم حصة مبيعات الأقسام الداخلة في العقد (تقدير)."""
+    """بيقسم التخزين (رسوم ودعم) لـ (داخل العقد، برا العقد، مجهول). المجهول مابيتوزعش ومابيدخلش في الحساب لحد ما يتصنف.
+    ولو مفيش بيانات أقسام خالص للتخزين بنستخدم حصة مبيعات الأقسام الداخلة في العقد (تقدير)."""
     if not sfam:
-        return tot_ch * share, tot_sub * share, tot_ch * (1 - share), tot_sub * (1 - share), "تقدير (حصة المبيعات)"
+        return tot_ch * share, tot_sub * share, tot_ch * (1 - share), tot_sub * (1 - share), "تقدير (حصة المبيعات)", 0.0, 0.0
     ic = isub = oc = osub = uc = usub = 0.0
     for f, (ch, sb) in sfam.items():
         if str(f or "").strip().lower() in ("", "?"):
@@ -1324,10 +1324,7 @@ def _ct_split_storage(sfam, rate, fr, tot_ch, tot_sub, share):
             oc, osub = oc + ch, osub + sb
         else:
             ic, isub = ic + ch, isub + sb
-    kc, ks = ic + oc, isub + osub
-    rc = (ic / kc) if kc else share
-    rs = (isub / ks) if ks else rc
-    return ic + uc * rc, isub + usub * rs, oc + uc * (1 - rc), osub + usub * (1 - rs), ("حسب قسم الـ SKU" if kc else "تقدير (حصة المبيعات)")
+    return ic, isub, oc, osub, "حسب قسم الـ SKU", uc, usub
 
 
 def _noon_contract_ads_table(ex, months):
@@ -1462,15 +1459,15 @@ def _noon_contract_storage_table(d, rate=25.0, fr=None):
         agg = x.groupby("fam")[["charged", "subsidy"]].sum()
         sfam = {f: (float(r["charged"]), float(r["subsidy"])) for f, r in agg.iterrows()}
         tot_ch, tot_sub = float(x["charged"].sum()), float(x["subsidy"].sum())
-        ic, isub, oc, osub, how = _ct_split_storage(sfam, rate, fr, tot_ch, tot_sub, 1.0)
-        unk_ch = float(x.loc[x["in"] == "unk", "charged"].sum())
+        ic, isub, oc, osub, how, uc, usub = _ct_split_storage(sfam, rate, fr, tot_ch, tot_sub, 1.0)
+        unk_ch = uc
         net_in, net_out = ic + isub, oc + osub
         cover = max(0.0, -isub / ic * 100.0) if ic > 0 else 0.0
         pv = prev.get(stn)
         flag = "—"
-        note = f"داخل العقد: رسوم {ic:,.0f}، الدعم رجّع {cover:.0f}%، الصافي {net_in:,.0f}. برا العقد (مستبعد): صافي {net_out:,.0f}."
+        note = f"داخل العقد: رسوم {ic:,.0f} ريال، الدعم رجّع {cover:.0f}%، الصافي {net_in:,.0f} ريال. برا العقد (مستبعد): صافي {net_out:,.0f} ريال."
         if unk_ch > 0:
-            note += f" (قسم مجهول {unk_ch:,.0f} اتوزع بنفس النسبة)"
+            note += f" ❓ فيه {unk_ch:,.0f} ريال تخزين قسمه مجهول — خارج الحساب لحد ما يتصنف."
         if ic > 0 and pv is not None:
             if cover < pv - 30:
                 flag = "⬇️ الدعم نزل"
@@ -1481,7 +1478,8 @@ def _noon_contract_storage_table(d, rate=25.0, fr=None):
         if ic > 0:
             prev[stn] = cover
         rows.append({"الشهر": m, "المتجر": stn, "رسوم داخل العقد": ic, "الدعم داخل العقد": isub, "الصافي داخل العقد": net_in,
-                     "الصافي داخل العقد شامل الضريبة": net_in * 1.15, "الصافي برا العقد (مستبعد)": net_out, "الدعم غطّى % (داخل العقد)": cover,
+                     "الصافي داخل العقد شامل الضريبة": net_in * 1.15, "الصافي برا العقد (مستبعد)": net_out, "قسمه مجهول (خارج الحساب)": uc + usub,
+                     "الدعم غطّى % (داخل العقد)": cover,
                      "الحالة": flag, "التحليل": note})
     t = pd.DataFrame(rows).sort_values(["الشهر", "المتجر"])
     sk = d.groupby(["المتجر", "الشهر", "SKU", "pbarcode", "fam", "in"]).agg(charged=("charged", "sum"), subsidy=("subsidy", "sum")).reset_index()
@@ -1577,6 +1575,7 @@ def _noon_contract_table(d, ex, rate, today=None, fr=None):
         x["sfam"] = [{} for _ in range(len(x))]
     _sp = x.apply(lambda r: _ct_split_storage(r["sfam"] if isinstance(r["sfam"], dict) else {}, rate, fr, r["stor_ch"], r["stor_sub"], r["share"]), axis=1)
     x["stor_out"] = [a[2] + a[3] for a in _sp]
+    x["stor_unk"] = [a[5] + a[6] for a in _sp]
     x["stor_how"] = [a[4] for a in _sp]
     x["stor_ch"] = [a[0] for a in _sp]
     x["stor_sub"] = [a[1] for a in _sp]
@@ -1589,6 +1588,7 @@ def _noon_contract_table(d, ex, rate, today=None, fr=None):
     x["تخزين (صافي) %"] = pct(x["stor_ch"] + x["stor_sub"])
     x["رسوم أخرى % (للعرض)"] = pct(-x["oth"])
     x["تخزين برا العقد (مستبعد)"] = x["stor_out"]
+    x["تخزين قسمه مجهول (خارج الحساب)"] = x["stor_unk"]
     x["الإجمالي %"] = x["إحالة %"] + x["شحن FBN %"] + x["تعديل رجعي %"] + x["إعانات %"] + x["تخزين (صافي) %"]
     x["المتفق %"] = x["exp"] / x["pos"].where(x["pos"] > 0) * 100.0
     x["الفرق (نقطة)"] = x["الإجمالي %"] - x["المتفق %"]
@@ -1635,7 +1635,7 @@ def _noon_contract_table(d, ex, rate, today=None, fr=None):
            "fbb": float(fbb.sum()), "out": float(out_c.sum()), "unk": float(unk.sum())}
     x = x.rename(columns={"sales": "المبيعات (شامل الضريبة)", "orders": "أوردرات"})
     cols = ["الشهر", "المتجر", "المبيعات (شامل الضريبة)", "أوردرات", "إحالة %", "شحن FBN %", "تعديل رجعي %", "إعانات %", "تخزين (صافي) %",
-            "الإجمالي %", "المتفق %", "الفرق (نقطة)", "الفرق (ريال)", "الحالة", "رسوم أخرى % (للعرض)", "ريبيت/دعم بدون أوردر %", "FBB مستبعد (مبيعات)", "قسم برا العقد مستبعد", "تخزين برا العقد (مستبعد)", "قسم غير معروف %", "السبب"]
+            "الإجمالي %", "المتفق %", "الفرق (نقطة)", "الفرق (ريال)", "الحالة", "رسوم أخرى % (للعرض)", "ريبيت/دعم بدون أوردر %", "FBB مستبعد (مبيعات)", "قسم برا العقد مستبعد", "تخزين برا العقد (مستبعد)", "تخزين قسمه مجهول (خارج الحساب)", "قسم غير معروف %", "السبب"]
     return x[cols], fams, tot
 
 
