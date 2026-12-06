@@ -1837,7 +1837,6 @@ def _noon_changes_banner(ver=0, fin=None):
             e[3] = _r[5]
     top = sorted(g.items(), key=lambda kv: kv[1][0])[:8]       # الأكبر خصماً الأول
     recs = []
-    mat = []
     for (mth, stc), (tot, n, skus, oms) in top:
         try:
             y, mo = mth.split("-")
@@ -1845,36 +1844,25 @@ def _noon_changes_banner(ver=0, fin=None):
         except Exception:
             ml = mth
         best = sorted(skus.items(), key=lambda kv: kv[1])[0]
-        _row = {"الشهر": ml, "المتجر": stc or "كل المتاجر"}
-        _pre = sum(v for k, v in oms.items() if k < _NOON_RETRO_CUTOFF[:7])
-        _row[f"قبل {_NOON_RETRO_CUTOFF[:7]}"] = round(_pre)
-        for k, v in oms.items():
-            if k >= _NOON_RETRO_CUTOFF[:7]:
-                _row[k] = round(v)
+        _oms = "<br>".join(f"{k}: {v:,.0f}" for k, v in sorted(oms.items()) if abs(v) >= 1)
         _rest = tot - sum(oms.values()) if oms else 0.0
         if abs(_rest) >= 1:                                    # فرق مش متوزع على شهور (بدون تاريخ أوردر) — نظهره عشان المجموع يطابق
-            _row["غير محدد"] = round(_rest)
-        _row["الإجمالي"] = round(tot)
-        mat.append(_row)
+            _oms += f"<br>غير محدد: {_rest:,.0f}"
         recs.append({"الشهر": ml, "المتجر": stc or "كل المتاجر", "الخصم الرجعي (ريال)": round(tot), "أوردرات": n,
+                     "الخصم كان من أوردرات شهر": _oms or "—",
                      "أكبر منتج": best[0], "خصم المنتج": round(best[1])})
     if st.session_state.get("_noon_chg_secs", 0) > 1:
         st.caption(f"⏱ حساب التنبيه أخد {st.session_state['_noon_chg_secs']:.1f} ث (مرة واحدة في الجلسة)")
     st.error("🔔 **نون عدّلت رسوم أوردرات قديمة بأثر رجعي** — الأكبر الأول (المبالغ شاملة الضريبة). افتح عرض «🔔 تعديلات رجعية» للتفاصيل واطلب من الدعم سبب التغيير.")
-    st.dataframe(pd.DataFrame(recs), use_container_width=True, hide_index=True,
-                 column_config={"الخصم الرجعي (ريال)": st.column_config.NumberColumn(format="%d"),
-                                "أوردرات": st.column_config.NumberColumn(format="%d"),
-                                "خصم المنتج": st.column_config.NumberColumn(format="%d")})
-    if any(len(r) > 3 for r in mat):
-        with st.expander("📅 الخصم ده كان من أوردرات أنهي شهور؟ (جدول لكل شهر نزول)", expanded=True):
-            _mdf = pd.DataFrame(mat).fillna(0)
-            _fixed = ["الشهر", "المتجر"]
-            _mcols = sorted(c for c in _mdf.columns if c not in _fixed + ["الإجمالي", "غير محدد"] and not c.startswith("قبل"))
-            _pre_c = [c for c in _mdf.columns if c.startswith("قبل")]
-            _mdf = _mdf[_fixed + _pre_c + _mcols + [c for c in ("غير محدد",) if c in _mdf.columns] + ["الإجمالي"]]
-            st.dataframe(_mdf, use_container_width=True, hide_index=True,
-                         column_config={c: st.column_config.NumberColumn(format="%d") for c in _mdf.columns if c not in _fixed})
-            st.caption("كل صف هو شهر نزل فيه التعديل لمتجر، والأعمدة هي شهور الأوردرات اللي اتخصم عليها. «قبل 2026-07» أوردرات قبل بداية العقد. المجموع = «الإجمالي».")
+    _df = pd.DataFrame(recs)
+    for _c in ("الخصم الرجعي (ريال)", "أوردرات", "خصم المنتج"):
+        _df[_c] = _df[_c].map(lambda v: f"{v:,.0f}")
+    _html = _df.to_html(index=False, escape=False, border=0)
+    st.markdown(
+        "<style>.chgtb table{width:100%;border-collapse:collapse;direction:rtl;font-size:14px}"
+        ".chgtb th{background:#f3f4f6;padding:6px 10px;text-align:right;border-bottom:1px solid #e5e7eb}"
+        ".chgtb td{padding:6px 10px;border-bottom:1px solid #eef0f2;vertical-align:top;text-align:right;line-height:1.7}</style>"
+        '<div class="chgtb">' + _html + "</div>", unsafe_allow_html=True)
 
 
 @st.cache_data(ttl=900, show_spinner=False)
