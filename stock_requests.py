@@ -954,12 +954,12 @@ def _noon_contract_check(stores, m_from, m_to, ver=0):
         subs = nx("Order Subsidies including VAT")
         fee_only = "(%s = 'order_update' AND abs(coalesce(%s, 0)) <= 0.01)" % (ty, net)
         sql = ("SELECT left(btrim(%s), 7) AS m, %s AS store, %s AS fam, %s AS mdl, sum(coalesce(%s,0)), sum(coalesce(%s,0)), sum(coalesce(%s,0)), "
-               "sum(CASE WHEN %s THEN coalesce(%s,0) ELSE 0 END), sum(CASE WHEN %s THEN 0 ELSE coalesce(%s,0) END), count(DISTINCT f.\"%s\") "
+               "sum(CASE WHEN %s THEN coalesce(%s,0) ELSE 0 END), sum(CASE WHEN %s THEN 0 ELSE coalesce(%s,0) END), count(DISTINCT f.\"%s\"), sum(coalesce(%s,0)) "
                "FROM sheet_copy.\"%s\" f %s%s WHERE %s IN ('order','order_update') AND left(btrim(%s), 7) BETWEEN %%s AND %%s AND %s = ANY(%%s) GROUP BY 1, 2, 3, 4"
                ) % (od, st_, fam, mdl, net, nx("Referral Fee including VAT"), nx("Fullfilment & Logistics Fees including VAT"),
-                    fee_only, subs, fee_only, subs, col["Order Nr"], table, j_o, j_d, ty, od, st_)
+                    fee_only, subs, fee_only, subs, col["Order Nr"], nx("Other Order Fees including VAT"), table, j_o, j_d, ty, od, st_)
         cur.execute(sql, (m_from, m_to, list(stores)))
-        d = pd.DataFrame(cur.fetchall(), columns=["الشهر", "المتجر", "fam", "mdl", "sales", "ref", "ful", "retro", "subs", "orders"])
+        d = pd.DataFrame(cur.fetchall(), columns=["الشهر", "المتجر", "fam", "mdl", "sales", "ref", "ful", "retro", "subs", "orders", "oth"])
         # تخزين وريبيت لكل متجر/شهر
         ex = pd.DataFrame(columns=["الشهر", "المتجر", "rebate", "stor_ch", "stor_sub", "ad_fee"])
         rb, sg = {}, {}
@@ -984,9 +984,45 @@ def _noon_contract_check(stores, m_from, m_to, ver=0):
                         'AND btrim("%s") = ANY(%%s) GROUP BY 1, 2' % (c2["service_month"], c2["Store"], sub, c2["charged_amount"], sub, c2["charged_amount"],
                                                                      t2, c2["service_month"], c2["Store"]), (m_from, m_to, list(stores)))
             sg = {(r[0], r[1]): (float(r[2] or 0) * 1.15, float(r[3] or 0) * 1.15) for r in cur.fetchall()}
+        # التخزين لكل قسم (القسم من الـ SKU: يدوي ← المخزون ← الأوردرات) — عشان نفرّق اللي داخل العقد من اللي برا
+        sf = {}
+        try:
+            if t2 and all(k in c2 for k in ("Store", "service_month", "charged_amount", "sku")):
+                sj, sc = "", []
+                cur.execute(_CT_SKUFAM_DDL)
+                for _sk_, _al in (("sku", "ms1"), ("pbarcode", "ms2")):
+                    if _sk_ in c2:
+                        sj += ' LEFT JOIN app_sku_family %s ON %s.k = btrim(s."%s") ' % (_al, _al, c2[_sk_])
+                        sc.append("lower(btrim(%s.family))" % _al)
+                _srcs = [("Inventory_API_Raw", [("sku", "sku"), ("pbarcode", "barcode"), ("pbarcode", "pbarcode_canonical")]),
+                         ("DailyOrders_API", [("sku", "sku")])]
+                _n = 0
+                for _tt, _pairs in _srcs:
+                    _tb, _cc = _tab(_tt)
+                    if not _tb or "family" not in _cc:
+                        continue
+                    for _a, _b in _pairs:
+                        if _a in c2 and _b in _cc:
+                            _n += 1
+                            _al = "sf%d" % _n
+                            sj += (' LEFT JOIN (SELECT btrim("%s") AS k, mode() WITHIN GROUP (ORDER BY lower(btrim("%s"))) AS fam FROM sheet_copy."%s" '
+                                   'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = btrim(s."%s") '
+                                   % (_cc[_b], _cc["family"], _tb, _cc["family"], _cc[_b], _al, _al, c2[_a]))
+                            sc.append("%s.fam" % _al)
+                fam_s = "coalesce(%s, '?')" % ", ".join(sc) if sc else "'?'"
+                amt = 'sheet_copy.acct_num(s."%s")' % c2["charged_amount"]
+                sub_s = ("(position('subsidy' in lower(coalesce(s.\"%s\", ''))) > 0)" % c2["description_en"]) if "description_en" in c2 else "FALSE"
+                cur.execute('SELECT left(btrim(s."%s"), 7), btrim(s."%s"), %s, sum(CASE WHEN %s THEN 0 ELSE coalesce(%s,0) END), sum(CASE WHEN %s THEN coalesce(%s,0) ELSE 0 END) '
+                            'FROM sheet_copy."%s" s %s WHERE left(btrim(s."%s"), 7) BETWEEN %%s AND %%s AND btrim(s."%s") = ANY(%%s) GROUP BY 1, 2, 3'
+                            % (c2["service_month"], c2["Store"], fam_s, sub_s, amt, sub_s, amt, t2, sj, c2["service_month"], c2["Store"]), (m_from, m_to, list(stores)))
+                for r in cur.fetchall():
+                    sf.setdefault((r[0], r[1]), {})[r[2]] = (float(r[3] or 0) * 1.15, float(r[4] or 0) * 1.15)
+        except Exception:
+            conn.rollback()
+            sf = {}
         keys = sorted(set(rb) | set(sg) | set(af) | set(zip(d["الشهر"], d["المتجر"])))
         ex = pd.DataFrame([{"الشهر": k[0], "المتجر": k[1], "rebate": rb.get(k, 0.0), "stor_ch": sg.get(k, (0.0, 0.0))[0], "stor_sub": sg.get(k, (0.0, 0.0))[1],
-                            "ad_fee": af.get(k, 0.0)} for k in keys])
+                            "ad_fee": af.get(k, 0.0), "sfam": sf.get(k, {})} for k in keys])
         return d, ex
     finally:
         conn.close()
@@ -1271,6 +1307,25 @@ def _noon_contract_sku_xlsx(t, m, o):
     return buf.getvalue()
 
 
+def _ct_split_storage(sfam, rate, fr, tot_ch, tot_sub, share):
+    """بيقسم التخزين (رسوم ودعم) لـ (داخل العقد، برا العقد). الأقسام المعروفة بتتقسم فعلاً بنسبة قسمها؛ التخزين اللي قسمه مجهول بيتوزع بنفس نسبة المعروف؛
+    ولو مفيش أي قسم معروف بنستخدم حصة مبيعات الأقسام الداخلة في العقد (تقدير)."""
+    if not sfam:
+        return tot_ch * share, tot_sub * share, tot_ch * (1 - share), tot_sub * (1 - share), "تقدير (حصة المبيعات)"
+    ic = isub = oc = osub = uc = usub = 0.0
+    for f, (ch, sb) in sfam.items():
+        if str(f or "").strip().lower() in ("", "?"):
+            uc, usub = uc + ch, usub + sb
+        elif _ct_family_rate(f, rate, fr) is None:
+            oc, osub = oc + ch, osub + sb
+        else:
+            ic, isub = ic + ch, isub + sb
+    kc, ks = ic + oc, isub + osub
+    rc = (ic / kc) if kc else share
+    rs = (isub / ks) if ks else rc
+    return ic + uc * rc, isub + usub * rs, oc + uc * (1 - rc), osub + usub * (1 - rs), ("حسب قسم الـ SKU" if kc else "تقدير (حصة المبيعات)")
+
+
 def _noon_contract_ads_table(ex, months):
     """دعم الإعلانات المستلم (Non-Order Subsidies) مقابل صرف الإعلانات (Advertising Fee) في نفس الشهر والشهر اللي بعده. للعرض والمقارنة بس."""
     if ex is None or ex.empty or "ad_fee" not in ex.columns:
@@ -1423,14 +1478,19 @@ def _noon_contract_table(d, ex, rate, today=None, fr=None):
     k = d[(d["mdl"] != "B") & d["rate_i"].notna()].copy()
     k["exp"] = k["sales"].clip(lower=0) * k["rate_i"] / 100.0
     g = k.groupby(["الشهر", "المتجر"]).agg(sales=("sales", "sum"), ref=("ref", "sum"), ful=("ful", "sum"), retro=("retro", "sum"), subs=("subs", "sum"),
-                                         orders=("orders", "sum"), exp=("exp", "sum"), pos=("sales", lambda v: v.clip(lower=0).sum())).reset_index()
+                                         orders=("orders", "sum"), exp=("exp", "sum"), oth=("oth", "sum"), pos=("sales", lambda v: v.clip(lower=0).sum())).reset_index()
     x = g.merge(ex, on=["الشهر", "المتجر"], how="left").fillna({"rebate": 0.0, "stor_ch": 0.0, "stor_sub": 0.0})
     # التخزين على مستوى المتجر/الشهر كله (كل أقسام FBN) → ننسب للعقد بس حصة مبيعات الأقسام الداخلة في العقد من إجمالي مبيعات FBN
     _allf = d[d["mdl"] != "B"].groupby(["الشهر", "المتجر"])["sales"].apply(lambda v: v.clip(lower=0).sum()).rename("allf").reset_index()
     x = x.merge(_allf, on=["الشهر", "المتجر"], how="left")
     x["share"] = (x["pos"] / x["allf"].where(x["allf"] > 0)).clip(upper=1.0).fillna(1.0)
-    x["stor_ch"] = x["stor_ch"] * x["share"]
-    x["stor_sub"] = x["stor_sub"] * x["share"]
+    if "sfam" not in x.columns:
+        x["sfam"] = [{} for _ in range(len(x))]
+    _sp = x.apply(lambda r: _ct_split_storage(r["sfam"] if isinstance(r["sfam"], dict) else {}, rate, fr, r["stor_ch"], r["stor_sub"], r["share"]), axis=1)
+    x["stor_out"] = [a[2] + a[3] for a in _sp]
+    x["stor_how"] = [a[4] for a in _sp]
+    x["stor_ch"] = [a[0] for a in _sp]
+    x["stor_sub"] = [a[1] for a in _sp]
     sales = x["sales"].where(x["sales"] > 0)
     pct = lambda v: (v / sales * 100.0)
     x["إحالة %"] = pct(-x["ref"])
@@ -1438,6 +1498,8 @@ def _noon_contract_table(d, ex, rate, today=None, fr=None):
     x["تعديل رجعي %"] = pct(-x["retro"])
     x["إعانات %"] = pct(-x["subs"])
     x["تخزين (صافي) %"] = pct(x["stor_ch"] + x["stor_sub"])
+    x["رسوم أخرى % (للعرض)"] = pct(-x["oth"])
+    x["تخزين برا العقد (مستبعد)"] = x["stor_out"]
     x["الإجمالي %"] = x["إحالة %"] + x["شحن FBN %"] + x["تعديل رجعي %"] + x["إعانات %"] + x["تخزين (صافي) %"]
     x["المتفق %"] = x["exp"] / x["pos"].where(x["pos"] > 0) * 100.0
     x["الفرق (نقطة)"] = x["الإجمالي %"] - x["المتفق %"]
@@ -1484,7 +1546,7 @@ def _noon_contract_table(d, ex, rate, today=None, fr=None):
            "fbb": float(fbb.sum()), "out": float(out_c.sum()), "unk": float(unk.sum())}
     x = x.rename(columns={"sales": "المبيعات (شامل الضريبة)", "orders": "أوردرات"})
     cols = ["الشهر", "المتجر", "المبيعات (شامل الضريبة)", "أوردرات", "إحالة %", "شحن FBN %", "تعديل رجعي %", "إعانات %", "تخزين (صافي) %",
-            "الإجمالي %", "المتفق %", "الفرق (نقطة)", "الفرق (ريال)", "الحالة", "ريبيت/دعم بدون أوردر %", "FBB مستبعد (مبيعات)", "قسم برا العقد مستبعد", "قسم غير معروف %", "السبب"]
+            "الإجمالي %", "المتفق %", "الفرق (نقطة)", "الفرق (ريال)", "الحالة", "رسوم أخرى % (للعرض)", "ريبيت/دعم بدون أوردر %", "FBB مستبعد (مبيعات)", "قسم برا العقد مستبعد", "تخزين برا العقد (مستبعد)", "قسم غير معروف %", "السبب"]
     return x[cols], fams, tot
 
 
@@ -12463,7 +12525,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                             st.caption("القراءة: لو «الحالة» ✅ يبقى صرفك في الشهر اللي بعد الدعم وصل أو عدّى مبلغ الدعم. لو 🟡 يبقى فيه فرق ممكن نون تطالب بيه. «التحليل» بيشرح كل صف بالأرقام.")
                                     st.caption(f"مستبعد من الحساب: مبيعات FBB {_TOT['fbb']:,.0f} (العقد FBN بس) · أقسام برا العقد {_TOT['out']:,.0f}. "
                                                f"أوردرات مالهاش قسم معروف: {(_TOT['unk'] / _TOT['sales'] * 100 if _TOT['sales'] else 0):.1f}% من المبيعات (اتحسبت بالنسبة العامة). "
-                                               "التخزين متوزّع على المتجر/الشهر بنسبة مبيعات الأقسام الداخلة في العقد من إجمالي مبيعات FBN للمتجر (تقدير). «ريبيت/دعم بدون أوردر» للمقارنة بس.")
+                                               "التخزين بيتقسم حسب قسم كل SKU (داخل العقد بيتحسب، وبرا العقد بيتستبعد في عمود «تخزين برا العقد»)؛ والتخزين اللي قسمه مجهول بيتوزع بنفس النسبة. «رسوم أخرى %» و«ريبيت/دعم بدون أوردر» للعرض بس ومش داخلين في الإجمالي.")
                                     if st.button("🔎 تفصيل كل SKU (+ Excel بالتواريخ)", key="acct_ct_sku_go"):
                                         with st.spinner("بحسب لكل SKU... (ممكن ياخد دقيقة)"):
                                             try:
