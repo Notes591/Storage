@@ -966,6 +966,12 @@ def _noon_contract_table(d, ex, rate, today=None):
     g = k.groupby(["الشهر", "المتجر"]).agg(sales=("sales", "sum"), ref=("ref", "sum"), ful=("ful", "sum"), retro=("retro", "sum"), subs=("subs", "sum"),
                                          orders=("orders", "sum"), exp=("exp", "sum"), pos=("sales", lambda v: v.clip(lower=0).sum())).reset_index()
     x = g.merge(ex, on=["الشهر", "المتجر"], how="left").fillna({"rebate": 0.0, "stor_ch": 0.0, "stor_sub": 0.0})
+    # التخزين على مستوى المتجر/الشهر كله (كل أقسام FBN) → ننسب للعقد بس حصة مبيعات الأقسام الداخلة في العقد من إجمالي مبيعات FBN
+    _allf = d[d["mdl"] != "B"].groupby(["الشهر", "المتجر"])["sales"].apply(lambda v: v.clip(lower=0).sum()).rename("allf").reset_index()
+    x = x.merge(_allf, on=["الشهر", "المتجر"], how="left")
+    x["share"] = (x["pos"] / x["allf"].where(x["allf"] > 0)).clip(upper=1.0).fillna(1.0)
+    x["stor_ch"] = x["stor_ch"] * x["share"]
+    x["stor_sub"] = x["stor_sub"] * x["share"]
     sales = x["sales"].where(x["sales"] > 0)
     pct = lambda v: (v / sales * 100.0)
     x["إحالة %"] = pct(-x["ref"])
@@ -11952,7 +11958,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                     st.dataframe(_T, use_container_width=True, hide_index=True, column_config=_cfg)
                                     st.caption(f"مستبعد من الحساب: مبيعات FBB {_TOT['fbb']:,.0f} (العقد FBN بس) · أقسام برا العقد {_TOT['out']:,.0f}. "
                                                f"أوردرات مالهاش قسم معروف: {(_TOT['unk'] / _TOT['sales'] * 100 if _TOT['sales'] else 0):.1f}% من المبيعات (اتحسبت بالنسبة العامة). "
-                                               "التخزين متوزّع على المتجر/الشهر كله (مش بالقسم). «ريبيت/دعم بدون أوردر» للمقارنة بس.")
+                                               "التخزين متوزّع على المتجر/الشهر بنسبة مبيعات الأقسام الداخلة في العقد من إجمالي مبيعات FBN للمتجر (تقدير). «ريبيت/دعم بدون أوردر» للمقارنة بس.")
                                     try:
                                         _us = _noon_contract_unknown_skus(_tstores, _mf, _mt_, _nver)
                                     except Exception as _e:
