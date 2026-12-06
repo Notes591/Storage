@@ -1253,6 +1253,14 @@ def _noon_contract_sku_xlsx(t, m, o):
     import io
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        if t is not None and not t.empty:
+            _bad = t[t["الحالة"].str.startswith("🔴")].sort_values("الفرق (ريال)", ascending=False)
+            _bc = ["المتجر", "SKU", "Partner SKU", "العنوان", "القسم", "المبيعات (شامل الضريبة)", "أوردرات", "المتفق %", "الإجمالي %", "الفرق (نقطة)", "الفرق (ريال)", "السبب"]
+            _bad[_bc].to_excel(w, sheet_name="SKUs مخالفة (لنون)", index=False)
+            _fm = t.assign(_bad=t["الحالة"].str.startswith("🔴").astype(int), _ex=t["الفرق (ريال)"].where(t["الفرق (ريال)"] > 0, 0.0)).groupby(["المتجر", "القسم"]).agg(
+                **{"عدد SKUs": ("SKU", "nunique"), "المبيعات (شامل الضريبة)": ("المبيعات (شامل الضريبة)", "sum"), "المتفق %": ("المتفق %", "first"),
+                   "عدد SKUs مخالفة": ("_bad", "sum"), "الزيادة (ريال)": ("_ex", "sum")}).reset_index().sort_values(["المتجر", "الزيادة (ريال)"], ascending=[True, False])
+            _fm.to_excel(w, sheet_name="ملخص الأقسام", index=False)
         t.to_excel(w, sheet_name="SKU ملخص", index=False)
         m.to_excel(w, sheet_name="SKU × شهر", index=False)
         oo = o.copy()
@@ -1295,6 +1303,108 @@ def _noon_contract_ads_table(ex, months):
         rows.append({"الشهر": r["الشهر"], "المتجر": r["المتجر"], "دعم إعلانات مستلم": sub_, "صرف إعلانات نفس الشهر": f0,
                      "صرف إعلانات الشهر اللي بعده": f1, "الحالة": note, "التحليل": why})
     return pd.DataFrame(rows)
+
+
+def _ct_storage_cols(cur):
+    cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", ("Noon_Storage_API",))
+    m = cur.fetchone()
+    if not m:
+        return None, {}
+    return m[0], {str(h).strip(): c for h, c in zip(m[1], m[2])}
+
+
+def _ct_storage_conn():
+    import psycopg2
+    return psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                            user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                            dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15, sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _noon_contract_storage(stores, m_from, m_to, ver=0):
+    """رسوم التخزين والدعم (subsidy) لكل متجر/شهر/SKU من Noon_Storage_API (التجميع في PostgreSQL). الأرقام قبل الضريبة. بيرجّع df: الشهر، المتجر، SKU، pbarcode، charged، subsidy."""
+    conn = _ct_storage_conn()
+    try:
+        cur = conn.cursor()
+        if not _SH.get("noon_fn"):
+            cur.execute(NOON_ACCT_NUM_SQL)
+            conn.commit()
+            _SH["noon_fn"] = True
+        t, c = _ct_storage_cols(cur)
+        if not t or not all(k in c for k in ("Store", "service_month", "charged_amount")):
+            return pd.DataFrame()
+        sub = ("(position('subsidy' in lower(coalesce(\"%s\", ''))) > 0)" % c["description_en"]) if "description_en" in c else "FALSE"
+        sk = ('btrim(coalesce("%s", \'\'))' % c["sku"]) if "sku" in c else "''"
+        pb = ('btrim(coalesce("%s", \'\'))' % c["pbarcode"]) if "pbarcode" in c else "''"
+        amt = 'sheet_copy.acct_num("%s")' % c["charged_amount"]
+        cur.execute('SELECT left(btrim("%s"), 7) AS m, btrim("%s") AS store, %s AS sku, %s AS pb, '
+                    'sum(CASE WHEN %s THEN 0 ELSE coalesce(%s,0) END) AS charged, sum(CASE WHEN %s THEN coalesce(%s,0) ELSE 0 END) AS subsidy '
+                    'FROM sheet_copy."%s" WHERE left(btrim("%s"), 7) BETWEEN %%s AND %%s AND btrim("%s") = ANY(%%s) GROUP BY 1, 2, 3, 4'
+                    % (c["service_month"], c["Store"], sk, pb, sub, amt, sub, amt, t, c["service_month"], c["Store"]), (m_from, m_to, list(stores)))
+        d = pd.DataFrame(cur.fetchall(), columns=["الشهر", "المتجر", "SKU", "pbarcode", "charged", "subsidy"])
+        for k in ("charged", "subsidy"):
+            d[k] = d[k].astype(float)
+        return d
+    finally:
+        conn.close()
+
+
+def _noon_contract_storage_raw(stores, m_from, m_to, limit=100000):
+    """الصفوف الخام لرسوم التخزين (للإكسيل بس)."""
+    conn = _ct_storage_conn()
+    try:
+        cur = conn.cursor()
+        t, c = _ct_storage_cols(cur)
+        if not t or not all(k in c for k in ("Store", "service_month", "charged_amount")):
+            return pd.DataFrame()
+        want = [k for k in ("Store", "service_month", "description_en", "soa_reference_nr", "sku", "pbarcode", "warehouse_code", "average_stock_on_hand", "charged_amount") if k in c]
+        cur.execute('SELECT %s FROM sheet_copy."%s" WHERE left(btrim("%s"), 7) BETWEEN %%s AND %%s AND btrim("%s") = ANY(%%s) ORDER BY "%s", "%s" LIMIT %d'
+                    % (", ".join('"%s"' % c[k] for k in want), t, c["service_month"], c["Store"], c["service_month"], c["Store"], int(limit)), (m_from, m_to, list(stores)))
+        return pd.DataFrame(cur.fetchall(), columns=want)
+    finally:
+        conn.close()
+
+
+def _noon_contract_storage_table(d):
+    """بيحوّل أرقام SKU لجدول شهري لكل متجر: رسوم، دعم، صافي (قبل وبعد الضريبة)، نسبة الدعم، وتحليل بالعربي مقارنة بالشهر اللي قبله. + جدول SKU."""
+    if d is None or d.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    g = d.groupby(["الشهر", "المتجر"]).agg(charged=("charged", "sum"), subsidy=("subsidy", "sum")).reset_index().sort_values(["المتجر", "الشهر"])
+    g["net"] = g["charged"] + g["subsidy"]
+    g["cover"] = g.apply(lambda r: max(0.0, -r["subsidy"] / r["charged"] * 100.0) if r["charged"] > 0 else 0.0, axis=1)
+    prev, rows = {}, []
+    for _, r in g.iterrows():
+        pv = prev.get(r["المتجر"])
+        note, flag = "", "—"
+        if r["charged"] <= 0:
+            note = "مفيش رسوم تخزين في الشهر ده."
+        else:
+            note = f"اتخصم تخزين {r['charged']:,.0f}، والدعم رجّع {r['cover']:.0f}% منه، فالصافي {r['net']:,.0f} (قبل الضريبة)."
+            if pv is not None:
+                if r["cover"] < pv - 30:
+                    flag = "⚠️ الدعم نزل"
+                    note += f" ⚠️ الدعم كان بيغطي {pv:.0f}% في الشهر اللي قبله ونزل لـ {r['cover']:.0f}% — الصافي زاد."
+                elif r["cover"] > pv + 30:
+                    flag = "✅ الدعم رجع"
+                    note += f" ✅ الدعم كان {pv:.0f}% ورجع لـ {r['cover']:.0f}%."
+        prev[r["المتجر"]] = r["cover"] if r["charged"] > 0 else pv
+        rows.append({"الشهر": r["الشهر"], "المتجر": r["المتجر"], "رسوم التخزين": r["charged"], "الدعم (Subsidy)": r["subsidy"], "الصافي": r["net"],
+                     "الصافي شامل الضريبة": r["net"] * 1.15, "الدعم غطّى %": r["cover"], "الحالة": flag, "التحليل": note})
+    t = pd.DataFrame(rows).sort_values(["الشهر", "المتجر"])
+    sk = d.groupby(["المتجر", "الشهر", "SKU", "pbarcode"]).agg(charged=("charged", "sum"), subsidy=("subsidy", "sum")).reset_index()
+    sk["net"] = sk["charged"] + sk["subsidy"]
+    sk = sk.rename(columns={"charged": "رسوم التخزين", "subsidy": "الدعم (Subsidy)", "net": "الصافي"}).sort_values(["الشهر", "المتجر", "الصافي"], ascending=[True, True, False])
+    return t, sk
+
+
+def _noon_contract_storage_xlsx(t, sk, raw):
+    import io
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        t.to_excel(w, sheet_name="ملخص شهري", index=False)
+        sk.to_excel(w, sheet_name="حسب SKU", index=False)
+        (raw if raw is not None else pd.DataFrame()).to_excel(w, sheet_name="التفاصيل الخام", index=False)
+    return buf.getvalue()
 
 
 def _noon_contract_table(d, ex, rate, today=None, fr=None):
@@ -12390,7 +12500,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                             st.dataframe(_v.head(3000), use_container_width=True, hide_index=True, column_config=_cf2)
                                             if len(_v) > 3000:
                                                 st.caption(f"معروض أول 3000 من {len(_v):,} — الباقي في ملف الـ Excel.")
-                                            st.caption(f"ملف الـ Excel فيه 3 شيتات: ملخص SKU · SKU × شهر · أوردرات مخالفة بالتفصيل بتواريخها (أكبر {len(_sko):,} زيادة، حد أقصى 50 ألف).")
+                                            st.caption(f"ملف الـ Excel فيه 5 شيتات: SKUs مخالفة (للإرسال لنون) · ملخص الأقسام · ملخص SKU · SKU × شهر · أوردرات مخالفة بالتفصيل بتواريخها (أكبر {len(_sko):,} زيادة، حد أقصى 50 ألف).")
                                             if st.button("📥 جهّز Excel لكل SKU", key="acct_ct_sku_xl_prep"):
                                                 with st.spinner("بجهّز الملف..."):
                                                     st.session_state["acct_ct_sku_xl"] = _noon_contract_sku_xlsx(_skt, _skm, _sko)
@@ -12398,6 +12508,31 @@ if st.session_state["nav_page"] == "tab_accts":
                                                 st.download_button("⬇️ تحميل Excel (SKU)", data=st.session_state["acct_ct_sku_xl"],
                                                                    file_name=f"contract_sku_{file_timestamp()}.xlsx",
                                                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_ct_sku_dl")
+                                    try:
+                                        _sd = _noon_contract_storage(_tstores, _mf, _mt_, _nver)
+                                        _stt, _stk = _noon_contract_storage_table(_sd)
+                                    except Exception as _e:
+                                        _stt, _stk = pd.DataFrame(), pd.DataFrame()
+                                        st.caption(f"تعذّر جلب التخزين: {_e}")
+                                    if not _stt.empty:
+                                        with st.expander(f"🏬 تفاصيل التخزين والدعم (صافي {float(_stt['الصافي'].sum()):,.0f} ريال قبل الضريبة)"):
+                                            st.caption("رسوم التخزين من Noon_Storage_API، و«الدعم» هو صفوف الـ Subsidy اللي نون بترجّع بيها جزء من الرسوم. العقد بيحط التخزين جوه الـ25%، "
+                                                       "فالمهم الصافي. «التحليل» بيقارن كل شهر بالشهر اللي قبله لكل متجر.")
+                                            _cfs = {c0: st.column_config.NumberColumn(c0, format="%.0f") for c0 in _stt.columns if c0 in ("رسوم التخزين", "الدعم (Subsidy)", "الصافي", "الصافي شامل الضريبة")}
+                                            _cfs["الدعم غطّى %"] = st.column_config.NumberColumn("الدعم غطّى %", format="%.0f")
+                                            st.dataframe(_stt, use_container_width=True, hide_index=True, column_config=_cfs)
+                                            if st.button("📥 جهّز Excel التخزين والدعم", key="acct_ct_sto_prep"):
+                                                with st.spinner("بجهّز الملف..."):
+                                                    try:
+                                                        _raw = _noon_contract_storage_raw(_tstores, _mf, _mt_)
+                                                    except Exception:
+                                                        _raw = None
+                                                    st.session_state["acct_ct_sto_xl"] = _noon_contract_storage_xlsx(_stt, _stk, _raw)
+                                            if st.session_state.get("acct_ct_sto_xl") is not None:
+                                                st.download_button("⬇️ تحميل Excel (تخزين ودعم)", data=st.session_state["acct_ct_sto_xl"],
+                                                                   file_name=f"storage_subsidy_{file_timestamp()}.xlsx",
+                                                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_ct_sto_dl")
+                                                st.caption("الملف فيه 3 شيتات: ملخص شهري · حسب SKU · التفاصيل الخام (حد أقصى 100 ألف صف).")
                                     try:
                                         _us = _noon_contract_unknown_skus(_tstores, _mf, _mt_, _nver)
                                     except Exception as _e:
