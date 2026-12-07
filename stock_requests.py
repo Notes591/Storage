@@ -1457,20 +1457,32 @@ def _noon_stmt_analysis(stores, stmts, fbn_only=True, ver=0):
         sk = ('btrim(coalesce(f."%s", \'\'))' % col["SKUs"]) if "SKUs" in col else "''"
         ps = ('btrim(coalesce(f."%s", \'\'))' % col["Partner SKUs"]) if "Partner SKUs" in col else "''"
         rf = 'btrim(coalesce(f."%s", \'\'))' % col["Reference Nr"]
-        nofbb = ("AND (%s) <> 'B'" % c["mdl"]) if fbn_only else ""
+        nofbb = ""
+        if fbn_only:      # استبعاد أوردرات FBB (بدون join تقيل): أوردر موجود في جدول الأوردرات وكله مش FBN
+            cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", ("Noon_Orders_API",))
+            _m = cur.fetchone()
+            _cm = {str(h).strip(): cc for h, cc in zip(_m[1], _m[2])} if _m else {}
+            if _m and "order_nr" in _cm and "is_fulfilled_by_noon" in _cm:
+                nofbb = ("AND NOT (EXISTS (SELECT 1 FROM sheet_copy.\"%s\" o WHERE btrim(o.\"%s\") = btrim(f.\"%s\")) "
+                         "AND NOT EXISTS (SELECT 1 FROM sheet_copy.\"%s\" o WHERE btrim(o.\"%s\") = btrim(f.\"%s\") AND lower(btrim(o.\"%s\")) = 'true'))"
+                         % (_m[0], _cm["order_nr"], col["Order Nr"], _m[0], _cm["order_nr"], col["Order Nr"], _cm["is_fulfilled_by_noon"]))
         cst = "-(coalesce(%s,0) + coalesce(%s,0) + coalesce(%s,0))" % (c["ref"], c["ful"], c["subs"])
+        cur.execute("SET statement_timeout = 240000")
         sql = ("WITH led0 AS MATERIALIZED (SELECT f.* FROM sheet_copy.\"%(tab)s\" f WHERE %(ty)s = 'order_update' AND %(st)s = ANY(%%s) AND %(rf)s = ANY(%%s)), "
                "sel AS (SELECT %(st)s AS store, %(sk)s AS sku, %(ps)s AS psku, left(btrim(%(od)s), 7) AS om, %(rf)s AS stm, "
                "max(btrim(f.\"%(tdc)s\")) AS tdate, count(DISTINCT f.\"%(onr)s\") AS orders, sum(%(cst)s) AS adj_cost "
-               "FROM led0 f %(j)s WHERE %(fo)s %(nf)s GROUP BY 1, 2, 3, 4, 5), "
+               "FROM led0 f WHERE %(fo)s %(nf)s GROUP BY 1, 2, 3, 4, 5), "
                "keys AS (SELECT DISTINCT store, sku, psku, om FROM sel), "
                "led1 AS MATERIALIZED (SELECT f.* FROM sheet_copy.\"%(tab)s\" f JOIN keys k ON k.store = %(st)s AND k.sku = %(sk)s AND k.psku = %(ps)s AND k.om = left(btrim(%(od)s), 7) "
-               "WHERE %(ty)s IN ('order','order_update')), "
-               "base AS (SELECT %(st)s AS store, %(sk)s AS sku, %(ps)s AS psku, left(btrim(%(od)s), 7) AS om, %(fam)s AS fam, "
+               "WHERE %(ty)s IN ('order','order_update') %(nf)s), "
+               "base AS (SELECT %(st)s AS store, %(sk)s AS sku, %(ps)s AS psku, left(btrim(%(od)s), 7) AS om, "
                "sum(coalesce(%(net)s,0)) AS sales, sum(%(cst)s) AS cost_all, sum(CASE WHEN %(fo)s THEN %(cst)s ELSE 0 END) AS retro_all "
-               "FROM led1 f %(j)s WHERE TRUE %(nf)s GROUP BY 1, 2, 3, 4, 5) "
-               "SELECT sel.stm, sel.tdate, sel.store, sel.sku, sel.psku, base.fam, sel.om, sel.orders, base.sales, base.cost_all, base.retro_all, sel.adj_cost "
-               "FROM sel JOIN base ON base.store = sel.store AND base.sku = sel.sku AND base.psku = sel.psku AND base.om = sel.om ORDER BY sel.stm, sel.om, sel.adj_cost DESC LIMIT 100000"
+               "FROM led1 f GROUP BY 1, 2, 3, 4), "
+               "rep AS (SELECT DISTINCT ON (%(sk)s, %(ps)s) f.* FROM led1 f ORDER BY %(sk)s, %(ps)s), "
+               "fams AS (SELECT %(sk)s AS sku, %(ps)s AS psku, %(fam)s AS fam FROM rep f %(j)s) "
+               "SELECT sel.stm, sel.tdate, sel.store, sel.sku, sel.psku, fams.fam, sel.om, sel.orders, base.sales, base.cost_all, base.retro_all, sel.adj_cost "
+               "FROM sel JOIN base ON base.store = sel.store AND base.sku = sel.sku AND base.psku = sel.psku AND base.om = sel.om "
+               "LEFT JOIN fams ON fams.sku = sel.sku AND fams.psku = sel.psku ORDER BY sel.stm, sel.om, sel.adj_cost DESC LIMIT 100000"
                % dict(st=c["st"], sk=sk, ps=ps, od=c["od"], rf=rf, tdc=col.get("Transaction Date", col["Order Nr"]), onr=col["Order Nr"], cst=cst, tab=c["table"], j=c["j"],
                       ty=c["ty"], fo=c["fee_only"], nf=nofbb, fam=c["fam"], net=c["net"]))
         cur.execute(sql, (list(stores), list(stmts)))
