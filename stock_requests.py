@@ -1459,14 +1459,16 @@ def _noon_stmt_analysis(stores, stmts, fbn_only=True, ver=0):
         rf = 'btrim(coalesce(f."%s", \'\'))' % col["Reference Nr"]
         nofbb = ("AND (%s) <> 'B'" % c["mdl"]) if fbn_only else ""
         cst = "-(coalesce(%s,0) + coalesce(%s,0) + coalesce(%s,0))" % (c["ref"], c["ful"], c["subs"])
-        sql = ("WITH sel AS (SELECT %(st)s AS store, %(sk)s AS sku, %(ps)s AS psku, left(btrim(%(od)s), 7) AS om, %(rf)s AS stm, "
+        sql = ("WITH led0 AS MATERIALIZED (SELECT f.* FROM sheet_copy.\"%(tab)s\" f WHERE %(ty)s = 'order_update' AND %(st)s = ANY(%%s) AND %(rf)s = ANY(%%s)), "
+               "sel AS (SELECT %(st)s AS store, %(sk)s AS sku, %(ps)s AS psku, left(btrim(%(od)s), 7) AS om, %(rf)s AS stm, "
                "max(btrim(f.\"%(tdc)s\")) AS tdate, count(DISTINCT f.\"%(onr)s\") AS orders, sum(%(cst)s) AS adj_cost "
-               "FROM sheet_copy.\"%(tab)s\" f %(j)s WHERE %(ty)s = 'order_update' AND %(fo)s AND %(st)s = ANY(%%s) AND %(rf)s = ANY(%%s) %(nf)s GROUP BY 1, 2, 3, 4, 5), "
+               "FROM led0 f %(j)s WHERE %(fo)s %(nf)s GROUP BY 1, 2, 3, 4, 5), "
                "keys AS (SELECT DISTINCT store, sku, psku, om FROM sel), "
+               "led1 AS MATERIALIZED (SELECT f.* FROM sheet_copy.\"%(tab)s\" f JOIN keys k ON k.store = %(st)s AND k.sku = %(sk)s AND k.psku = %(ps)s AND k.om = left(btrim(%(od)s), 7) "
+               "WHERE %(ty)s IN ('order','order_update')), "
                "base AS (SELECT %(st)s AS store, %(sk)s AS sku, %(ps)s AS psku, left(btrim(%(od)s), 7) AS om, %(fam)s AS fam, "
                "sum(coalesce(%(net)s,0)) AS sales, sum(%(cst)s) AS cost_all, sum(CASE WHEN %(fo)s THEN %(cst)s ELSE 0 END) AS retro_all "
-               "FROM sheet_copy.\"%(tab)s\" f %(j)s JOIN keys k ON k.store = %(st)s AND k.sku = %(sk)s AND k.psku = %(ps)s AND k.om = left(btrim(%(od)s), 7) "
-               "WHERE %(ty)s IN ('order','order_update') %(nf)s GROUP BY 1, 2, 3, 4, 5) "
+               "FROM led1 f %(j)s WHERE TRUE %(nf)s GROUP BY 1, 2, 3, 4, 5) "
                "SELECT sel.stm, sel.tdate, sel.store, sel.sku, sel.psku, base.fam, sel.om, sel.orders, base.sales, base.cost_all, base.retro_all, sel.adj_cost "
                "FROM sel JOIN base ON base.store = sel.store AND base.sku = sel.sku AND base.psku = sel.psku AND base.om = sel.om ORDER BY sel.stm, sel.om, sel.adj_cost DESC LIMIT 100000"
                % dict(st=c["st"], sk=sk, ps=ps, od=c["od"], rf=rf, tdc=col.get("Transaction Date", col["Order Nr"]), onr=col["Order Nr"], cst=cst, tab=c["table"], j=c["j"],
