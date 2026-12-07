@@ -1406,7 +1406,7 @@ def _noon_stmt_list(store, month, ver=0):
         conn.close()
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False, max_entries=2)
 def _noon_stmt_analysis(store, stmts, fbn_only=True, ver=0):
     """تحليل دفعات: لكل (كشف، SKU، شهر أوردر) اتعدّل فيه رجعياً — مبيعات الأوردرات، التكلفة قبل الأثر الرجعي، تعديل الكشف ده، والتكلفة بعد كل الأثر الرجعي.
     + ملخص الكشف بالقسم ونوع الحركة. بيرجّع (df التعديلات، df ملخص الكشف)."""
@@ -1430,7 +1430,7 @@ def _noon_stmt_analysis(store, stmts, fbn_only=True, ver=0):
                "FROM sheet_copy.\"%(tab)s\" f %(j)s JOIN keys k ON k.store = %(st)s AND k.sku = %(sk)s AND k.psku = %(ps)s AND k.om = left(btrim(%(od)s), 7) "
                "WHERE %(ty)s IN ('order','order_update') %(nf)s GROUP BY 1, 2, 3, 4, 5) "
                "SELECT sel.stm, sel.tdate, sel.store, sel.sku, sel.psku, base.fam, sel.om, sel.orders, base.sales, base.cost_all, base.retro_all, sel.adj_cost "
-               "FROM sel JOIN base ON base.store = sel.store AND base.sku = sel.sku AND base.psku = sel.psku AND base.om = sel.om ORDER BY sel.stm, sel.om, sel.adj_cost DESC"
+               "FROM sel JOIN base ON base.store = sel.store AND base.sku = sel.sku AND base.psku = sel.psku AND base.om = sel.om ORDER BY sel.stm, sel.om, sel.adj_cost DESC LIMIT 100000"
                % dict(st=c["st"], sk=sk, ps=ps, od=c["od"], rf=rf, tdc=col.get("Transaction Date", col["Order Nr"]), onr=col["Order Nr"], cst=cst, tab=c["table"], j=c["j"],
                       ty=c["ty"], fo=c["fee_only"], nf=nofbb, fam=c["fam"], net=c["net"]))
         cur.execute(sql, (store, list(stmts)))
@@ -1451,9 +1451,9 @@ def _noon_stmt_analysis(store, stmts, fbn_only=True, ver=0):
         conn.close()
 
 
-@st.cache_data(ttl=900, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False, max_entries=2)
 def _noon_stmt_rows(store, stmts, ver=0):
-    """كل صفوف الدفتر لكشوف معينة + ملخص بكل أعمدة الرسوم (شامل الضريبة) لكل (كشف، نوع حركة) — عشان نطابق أي بند في كشف نون."""
+    """ملخص بكل أعمدة الرسوم (شامل الضريبة) لكل (كشف، نوع حركة) — محسوب في PostgreSQL — + الصفوف غير العادية بس (أي نوع غير order، أو أوردر فيه إعانة) عشان الذاكرة."""
     conn, cur = _ct_pgconn()
     try:
         c = _ct_ctx(cur)
@@ -1466,18 +1466,21 @@ def _noon_stmt_rows(store, stmts, ver=0):
         nums = [("الصافي", c["net"]), ("الإحالة", c["ref"]), ("شحن FBN", c["ful"]), ("إعانات الأوردر", c["subs"]),
                 ("رسوم أوردر أخرى", c["nx"]("Other Order Fees including VAT")), ("اعتمادات الشحن", c["nx"]("Shipping Credits including VAT")),
                 ("رسوم بدون أوردر", c["nx"]("Non-Order Fees including VAT")), ("دعم بدون أوردر", c["nx"]("Non-Order Subsidies including VAT"))]
-        sel = ", ".join("coalesce(%s,0) AS n%d" % (e, i) for i, (_, e) in enumerate(nums))
-        sql = ("SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s FROM sheet_copy.\"%s\" f %s WHERE %s = %%s AND %s = ANY(%%s) ORDER BY 1, 3, 5 LIMIT 300000"
-               % (rf, tx("Transaction Type"), tx("Transaction Date"), tx("Order Date"), tx("Order Nr"), tx("SKUs"), tx("Partner SKUs"), c["fam"], tx("Title"),
-                  sel, "'x'", c["table"], c["j"], c["st"], rf))
-        cur.execute(sql, (store, list(stmts)))
+        ssum = ", ".join("round(sum(coalesce(%s,0))::numeric, 2)" % e for _, e in nums)
+        cur.execute("SELECT %s, %s, count(*), %s FROM sheet_copy.\"%s\" f %s WHERE %s = %%s AND %s = ANY(%%s) GROUP BY 1, 2 ORDER BY 1, 2"
+                    % (rf, tx("Transaction Type"), ssum, c["table"], c["j"], c["st"], rf), (store, list(stmts)))
+        g = pd.DataFrame(cur.fetchall(), columns=["كشف", "نوع الحركة", "صفوف"] + [n for n, _ in nums])
+        for n, _ in nums:
+            g[n] = g[n].astype(float)
+        sel = ", ".join("coalesce(%s,0)" % e for _, e in nums)
+        cur.execute("SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s FROM sheet_copy.\"%s\" f %s WHERE %s = %%s AND %s = ANY(%%s) "
+                    "AND (%s <> 'order' OR abs(coalesce(%s,0)) > 0.005) ORDER BY 1, 3 LIMIT 50000"
+                    % (rf, tx("Transaction Type"), tx("Transaction Date"), tx("Order Date"), tx("Order Nr"), tx("SKUs"), tx("Partner SKUs"), c["fam"], tx("Title"),
+                       sel, c["table"], c["j"], c["st"], rf, tx("Transaction Type"), c["subs"]), (store, list(stmts)))
         cols = ["كشف", "نوع الحركة", "تاريخ الحركة", "تاريخ الأوردر", "رقم الأوردر", "SKU", "Partner SKU", "القسم", "العنوان"] + [n for n, _ in nums]
         d = pd.DataFrame([r[:len(cols)] for r in cur.fetchall()], columns=cols)
         for n, _ in nums:
             d[n] = d[n].astype(float)
-        g = d.groupby(["كشف", "نوع الحركة"]).agg(**{"صفوف": ("رقم الأوردر", "size")}, **{n: (n, "sum") for n, _ in nums}).reset_index()
-        for n, _ in nums:
-            g[n] = g[n].round(2)
         return d, g
     finally:
         conn.close()
@@ -13169,7 +13172,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                         _bufr = _io3.BytesIO()
                                         with pd.ExcelWriter(_bufr, engine="openpyxl") as _wr:
                                             _sum_df.to_excel(_wr, sheet_name="ملخص أعمدة الكشف", index=False)
-                                            _rows_df.to_excel(_wr, sheet_name="كل الصفوف", index=False)
+                                            _rows_df.to_excel(_wr, sheet_name="صفوف غير عادية", index=False)
                                             if "إعانات الأوردر" in _rows_df.columns:
                                                 _rows_df[_rows_df["إعانات الأوردر"].abs() > 0.005].to_excel(_wr, sheet_name="صفوف إعانات الأوردر", index=False)
                                         st.download_button("⬇️ تحميل صفوف الكشف (Excel)", data=_bufr.getvalue(), file_name=f"statement_rows_{_rr[1]}_{_rr[2]}_{file_timestamp()}.xlsx",
