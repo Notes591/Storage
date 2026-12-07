@@ -1383,8 +1383,46 @@ def _ct_pgconn():
     return conn, cur
 
 
+def _ct_make_indexes():
+    """فهارس على جداول الدفتر/الأوردرات في PostgreSQL (IF NOT EXISTS، آمنة). بتسرّع تحليل الدفعات ومطابقة العقود. لو الجدول اتعمل من جديد بعد سحب الشيت اعملها تاني."""
+    conn, cur = _ct_pgconn()
+    done = []
+    try:
+        def tab(title):
+            cur.execute("SELECT table_name, col_names, headers FROM sheet_copy._meta WHERE tab_title = %s", (title,))
+            m = cur.fetchone()
+            return (m[0], {str(h).strip(): c for h, c in zip(m[2], m[1])}) if m else (None, {})
+        plan = [("Noon_Finance_API", ["Store", "Transaction Type"], ['btrim(f."{Order Nr}")', "btrim(coalesce(f.\"{Reference Nr}\", ''))", 'left(btrim(f."{Order Date}"), 7)', 'left(btrim(f."{Transaction Date}"), 7)']),
+                ("Noon_Orders_API", [], ['btrim(f."{order_nr}")']), ("DailyOrders_API", [], ['btrim(f."{order_nr}")'])]
+        for title, plain, exprs in plan:
+            t, cm = tab(title)
+            if not t:
+                continue
+            for h in plain:
+                if h in cm:
+                    cur.execute('CREATE INDEX IF NOT EXISTS "ix_%s_%s" ON sheet_copy."%s" ("%s")' % (t[:30], cm[h][:20], t, cm[h]))
+                    done.append(f"{title}.{h}")
+            for i, e in enumerate(exprs):
+                need = __import__("re").findall(r"\{([^}]+)\}", e)
+                if all(n in cm for n in need):
+                    ee = e.replace("f.", "")
+                    for n in need:
+                        ee = ee.replace("{%s}" % n, cm[n])
+                    cur.execute('CREATE INDEX IF NOT EXISTS "ix_%s_e%d" ON sheet_copy."%s" (%s)' % (t[:40], i, t, ee))
+                    done.append(f"{title}.{need[0]}")
+            conn.commit()
+        for t_ in ("Noon_Finance_API", "Noon_Orders_API", "DailyOrders_API"):
+            t, _ = tab(t_)
+            if t:
+                cur.execute('ANALYZE sheet_copy."%s"' % t)
+        conn.commit()
+        return done
+    finally:
+        conn.close()
+
+
 @st.cache_data(ttl=900, show_spinner=False)
-def _noon_stmt_list(store, month, ver=0):
+def _noon_stmt_list(stores, m_from, m_to, ver=0):
     """دفعات (كشوف) متجر في شهر معين (حسب تاريخ الحركة): رقم الكشف، تاريخه، عدد الصفوف والأوردرات، وصافي التعديلات الرجعية فيه."""
     conn, cur = _ct_pgconn()
     try:
@@ -1396,9 +1434,9 @@ def _noon_stmt_list(store, month, ver=0):
         td = 'btrim(f."%s")' % col["Transaction Date"]
         sql = ("SELECT %s AS ref_nr, max(%s) AS d, count(*) AS n, count(DISTINCT f.\"%s\") AS orders, "
                "sum(CASE WHEN %s = 'order_update' AND %s THEN -(coalesce(%s,0) + coalesce(%s,0) + coalesce(%s,0)) ELSE 0 END) AS retro_cost "
-               "FROM sheet_copy.\"%s\" f WHERE %s = %%s AND left(%s, 7) = %%s AND %s <> '' GROUP BY 1 ORDER BY 2, 1"
+               "FROM sheet_copy.\"%s\" f WHERE %s = ANY(%%s) AND left(%s, 7) BETWEEN %%s AND %%s AND %s <> '' GROUP BY 1 ORDER BY 2, 1"
                % (rf, td, col["Order Nr"], c["ty"], c["fee_only"], c["ref"], c["ful"], c["subs"], c["table"], c["st"], td, rf))
-        cur.execute(sql, (store, month))
+        cur.execute(sql, (list(stores), m_from, m_to))
         d = pd.DataFrame(cur.fetchall(), columns=["كشف", "تاريخ", "صفوف", "أوردرات", "تعديل رجعي (خصم موجب)"])
         d["تعديل رجعي (خصم موجب)"] = d["تعديل رجعي (خصم موجب)"].astype(float)
         return d[d["كشف"].str.upper().str.startswith("PS-")].reset_index(drop=True)      # كشوف بس (من غير «Bank Transfer»)
@@ -1407,7 +1445,7 @@ def _noon_stmt_list(store, month, ver=0):
 
 
 @st.cache_data(ttl=900, show_spinner=False, max_entries=2)
-def _noon_stmt_analysis(store, stmts, fbn_only=True, ver=0):
+def _noon_stmt_analysis(stores, stmts, fbn_only=True, ver=0):
     """تحليل دفعات: لكل (كشف، SKU، شهر أوردر) اتعدّل فيه رجعياً — مبيعات الأوردرات، التكلفة قبل الأثر الرجعي، تعديل الكشف ده، والتكلفة بعد كل الأثر الرجعي.
     + ملخص الكشف بالقسم ونوع الحركة. بيرجّع (df التعديلات، df ملخص الكشف)."""
     conn, cur = _ct_pgconn()
@@ -1423,7 +1461,7 @@ def _noon_stmt_analysis(store, stmts, fbn_only=True, ver=0):
         cst = "-(coalesce(%s,0) + coalesce(%s,0) + coalesce(%s,0))" % (c["ref"], c["ful"], c["subs"])
         sql = ("WITH sel AS (SELECT %(st)s AS store, %(sk)s AS sku, %(ps)s AS psku, left(btrim(%(od)s), 7) AS om, %(rf)s AS stm, "
                "max(btrim(f.\"%(tdc)s\")) AS tdate, count(DISTINCT f.\"%(onr)s\") AS orders, sum(%(cst)s) AS adj_cost "
-               "FROM sheet_copy.\"%(tab)s\" f %(j)s WHERE %(ty)s = 'order_update' AND %(fo)s AND %(st)s = %%s AND %(rf)s = ANY(%%s) %(nf)s GROUP BY 1, 2, 3, 4, 5), "
+               "FROM sheet_copy.\"%(tab)s\" f %(j)s WHERE %(ty)s = 'order_update' AND %(fo)s AND %(st)s = ANY(%%s) AND %(rf)s = ANY(%%s) %(nf)s GROUP BY 1, 2, 3, 4, 5), "
                "keys AS (SELECT DISTINCT store, sku, psku, om FROM sel), "
                "base AS (SELECT %(st)s AS store, %(sk)s AS sku, %(ps)s AS psku, left(btrim(%(od)s), 7) AS om, %(fam)s AS fam, "
                "sum(coalesce(%(net)s,0)) AS sales, sum(%(cst)s) AS cost_all, sum(CASE WHEN %(fo)s THEN %(cst)s ELSE 0 END) AS retro_all "
@@ -1433,16 +1471,16 @@ def _noon_stmt_analysis(store, stmts, fbn_only=True, ver=0):
                "FROM sel JOIN base ON base.store = sel.store AND base.sku = sel.sku AND base.psku = sel.psku AND base.om = sel.om ORDER BY sel.stm, sel.om, sel.adj_cost DESC LIMIT 100000"
                % dict(st=c["st"], sk=sk, ps=ps, od=c["od"], rf=rf, tdc=col.get("Transaction Date", col["Order Nr"]), onr=col["Order Nr"], cst=cst, tab=c["table"], j=c["j"],
                       ty=c["ty"], fo=c["fee_only"], nf=nofbb, fam=c["fam"], net=c["net"]))
-        cur.execute(sql, (store, list(stmts)))
+        cur.execute(sql, (list(stores), list(stmts)))
         a = pd.DataFrame(cur.fetchall(), columns=["كشف", "تاريخ الكشف", "المتجر", "SKU", "Partner SKU", "القسم", "شهر الأوردر", "أوردرات", "sales", "cost_all", "retro_all", "adj_cost"])
         for k in ("sales", "cost_all", "retro_all", "adj_cost"):
             a[k] = a[k].astype(float)
         # ملخص الكشف نفسه بالقسم ونوع الحركة
         sql2 = ("SELECT %(rf)s AS stm, %(ty)s AS ty, %(fam)s AS fam, count(DISTINCT f.\"%(onr)s\") AS orders, sum(coalesce(%(net)s,0)) AS net, "
                 "sum(coalesce(%(ref)s,0)) AS ref, sum(coalesce(%(ful)s,0)) AS ful, sum(coalesce(%(subs)s,0)) AS subs "
-                "FROM sheet_copy.\"%(tab)s\" f %(j)s WHERE %(st)s = %%s AND %(rf)s = ANY(%%s) GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
+                "FROM sheet_copy.\"%(tab)s\" f %(j)s WHERE %(st)s = ANY(%%s) AND %(rf)s = ANY(%%s) GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
                 % dict(rf=rf, ty=c["ty"], fam=c["fam"], onr=col["Order Nr"], net=c["net"], ref=c["ref"], ful=c["ful"], subs=c["subs"], tab=c["table"], j=c["j"], st=c["st"]))
-        cur.execute(sql2, (store, list(stmts)))
+        cur.execute(sql2, (list(stores), list(stmts)))
         b = pd.DataFrame(cur.fetchall(), columns=["كشف", "نوع الحركة", "القسم", "أوردرات", "الصافي", "الإحالة", "شحن FBN", "إعانات"])
         for k in ("الصافي", "الإحالة", "شحن FBN", "إعانات"):
             b[k] = b[k].astype(float)
@@ -1452,7 +1490,7 @@ def _noon_stmt_analysis(store, stmts, fbn_only=True, ver=0):
 
 
 @st.cache_data(ttl=900, show_spinner=False, max_entries=2)
-def _noon_stmt_rows(store, stmts, ver=0):
+def _noon_stmt_rows(stores, stmts, ver=0):
     """ملخص بكل أعمدة الرسوم (شامل الضريبة) لكل (كشف، نوع حركة) — محسوب في PostgreSQL — + الصفوف غير العادية بس (أي نوع غير order، أو أوردر فيه إعانة) عشان الذاكرة."""
     conn, cur = _ct_pgconn()
     try:
@@ -1467,16 +1505,16 @@ def _noon_stmt_rows(store, stmts, ver=0):
                 ("رسوم أوردر أخرى", c["nx"]("Other Order Fees including VAT")), ("اعتمادات الشحن", c["nx"]("Shipping Credits including VAT")),
                 ("رسوم بدون أوردر", c["nx"]("Non-Order Fees including VAT")), ("دعم بدون أوردر", c["nx"]("Non-Order Subsidies including VAT"))]
         ssum = ", ".join("round(sum(coalesce(%s,0))::numeric, 2)" % e for _, e in nums)
-        cur.execute("SELECT %s, %s, count(*), %s FROM sheet_copy.\"%s\" f WHERE %s = %%s AND %s = ANY(%%s) GROUP BY 1, 2 ORDER BY 1, 2"
-                    % (rf, tx("Transaction Type"), ssum, c["table"], c["st"], rf), (store, list(stmts)))
+        cur.execute("SELECT %s, %s, count(*), %s FROM sheet_copy.\"%s\" f WHERE %s = ANY(%%s) AND %s = ANY(%%s) GROUP BY 1, 2 ORDER BY 1, 2"
+                    % (rf, tx("Transaction Type"), ssum, c["table"], c["st"], rf), (list(stores), list(stmts)))
         g = pd.DataFrame(cur.fetchall(), columns=["كشف", "نوع الحركة", "صفوف"] + [n for n, _ in nums])
         for n, _ in nums:
             g[n] = g[n].astype(float)
         sel = ", ".join("coalesce(%s,0)" % e for _, e in nums)
-        cur.execute("SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s FROM sheet_copy.\"%s\" f %s WHERE %s = %%s AND %s = ANY(%%s) "
+        cur.execute("SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s FROM sheet_copy.\"%s\" f %s WHERE %s = ANY(%%s) AND %s = ANY(%%s) "
                     "AND (%s <> 'order' OR abs(coalesce(%s,0)) > 0.005) ORDER BY 1, 3 LIMIT 50000"
                     % (rf, tx("Transaction Type"), tx("Transaction Date"), tx("Order Date"), tx("Order Nr"), tx("SKUs"), tx("Partner SKUs"), c["fam"], tx("Title"),
-                       sel, c["table"], c["j"], c["st"], rf, tx("Transaction Type"), c["subs"]), (store, list(stmts)))
+                       sel, c["table"], c["j"], c["st"], rf, tx("Transaction Type"), c["subs"]), (list(stores), list(stmts)))
         cols = ["كشف", "نوع الحركة", "تاريخ الحركة", "تاريخ الأوردر", "رقم الأوردر", "SKU", "Partner SKU", "القسم", "العنوان"] + [n for n, _ in nums]
         d = pd.DataFrame([r[:len(cols)] for r in cur.fetchall()], columns=cols)
         for n, _ in nums:
@@ -13108,16 +13146,27 @@ if st.session_state["nav_page"] == "tab_accts":
                                 _tstores_all = [x.strip() for x in (_t["stores"] or "").split(",") if x.strip()]
 
                                 with st.container():
+                                    if st.button("⚡ سرّع الاستعلامات (فهارس PostgreSQL — مرة واحدة)", key="acct_stm_idx_go"):
+                                        with st.spinner("بعمل الفهارس..."):
+                                            try:
+                                                _dn = _ct_make_indexes()
+                                                st.success(f"تمام — فهارس جاهزة على {len(_dn)} عمود.")
+                                            except Exception as _e:
+                                                st.error(f"تعذّر عمل الفهارس: {_e}")
+                                    _s_stores = st.multiselect("المتاجر", list(_tstores_all), default=list(_tstores_all)[:1], key="ct_stm_stores")
+                                    _mlist = _ct_months(_t["check_from"] or "2026-04", _now_m) or [_now_m]
                                     _sc1, _sc2 = st.columns(2)
-                                    _s_store = _sc1.selectbox("المتجر", list(_tstores_all), key="ct_stm_store")
-                                    _s_mon = _sc2.selectbox("شهر الدفعات (تاريخ الكشف)", list(reversed(_ct_months(_t["check_from"] or "2026-04", _now_m) or [_now_m])), key="ct_stm_mon")
+                                    _s_m1 = _sc1.selectbox("من شهر (تاريخ الكشف)", _mlist, index=max(0, len(_mlist) - 1), key="ct_stm_m1")
+                                    _s_m2 = _sc2.selectbox("لحد شهر", _mlist, index=max(0, len(_mlist) - 1), key="ct_stm_m2")
+                                    _s_mon = _s_m1 if _s_m1 == _s_m2 else f"{_s_m1}_{_s_m2}"
+                                    _s_store = "+".join(_s_stores)
                                     try:
-                                        _sl = _noon_stmt_list(_s_store, _s_mon, _nver)
+                                        _sl = _noon_stmt_list(tuple(_s_stores), min(_s_m1, _s_m2), max(_s_m1, _s_m2), _nver) if _s_stores else pd.DataFrame()
                                     except Exception as _e:
                                         _sl = pd.DataFrame()
                                         st.error(f"تعذّر جلب الدفعات: {_e}")
                                     if _sl.empty:
-                                        st.info("مفيش دفعات للمتجر ده في الشهر ده.")
+                                        st.info("مفيش دفعات للمتاجر دي في الفترة دي.")
                                     else:
                                         _lab = {r["كشف"]: f"{r['كشف']} · {str(r['تاريخ'])[:10]} · {int(r['أوردرات'])} أوردر · تعديل رجعي {r['تعديل رجعي (خصم موجب)']:,.0f}" for _, r in _sl.iterrows()}
                                         _s_sel = st.multiselect("الدفعات (كشوف)", list(_lab.keys()), default=list(_lab.keys()), format_func=lambda k: _lab.get(k, k), key="ct_stm_sel")
@@ -13125,7 +13174,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                         if st.button("📥 جهّز تحليل الدفعات", key="acct_ct_stmx_prep") and _s_sel:
                                             with st.spinner("بحسب الدفعات..."):
                                                 try:
-                                                    _a, _b = _noon_stmt_analysis(_s_store, tuple(_s_sel), (_t.get("scope") or "FBN") == "FBN", _nver)
+                                                    _a, _b = _noon_stmt_analysis(tuple(_s_stores), tuple(_s_sel), (_t.get("scope") or "FBN") == "FBN", _nver)
                                                     _tt, _gg = _noon_stmt_table(_a, _b, tuple(_s_fam), float(_t["rate"] or 25), _t.get("fam_rates"))
                                                     st.session_state["acct_ct_stmx_res"] = (_tt, _gg, _b, _s_store, _s_mon)
                                                 except Exception as _e:
@@ -13150,16 +13199,13 @@ if st.session_state["nav_page"] == "tab_accts":
                                 if st.session_state.get("acct_ct_stmx_res") is not None or True:
                                     st.markdown("---")
                                     st.markdown("**📥 صفوف الكشف كاملة (عشان تلاقي بند معين زي «الدعم الترويجي»)**")
-                                    try:
-                                        _sl2 = _noon_stmt_list(st.session_state.get("ct_stm_store") or _tstores_all[0], st.session_state.get("ct_stm_mon") or _now_m, _nver)
-                                    except Exception:
-                                        _sl2 = pd.DataFrame()
+                                    _sl2 = _sl if (_s_stores and not _sl.empty) else pd.DataFrame()
                                     _pick2 = [x for x in (st.session_state.get("ct_stm_sel") or []) if x in set(_sl2["كشف"])] if not _sl2.empty else []
                                     st.caption(f"على الدفعات المختارة فوق ({len(_pick2)} كشف). بيطلع ملخص بكل أعمدة الرسوم حسب نوع الحركة، وتقدر تقارن أي رقم بكشف نون (الرقم عندنا شامل الضريبة: اضرب رقم نون × 1.15).")
                                     if st.button("📥 جهّز صفوف الكشف", key="acct_ct_stmrows_prep") and _pick2:
                                         with st.spinner("بجيب الصفوف..."):
                                             try:
-                                                st.session_state["acct_ct_stmrows"] = (_noon_stmt_rows(st.session_state.get("ct_stm_store"), tuple(_pick2), _nver), st.session_state.get("ct_stm_store"), st.session_state.get("ct_stm_mon"))
+                                                st.session_state["acct_ct_stmrows"] = (_noon_stmt_rows(tuple(_s_stores), tuple(_pick2), _nver), _s_store, _s_mon)
                                             except Exception as _e:
                                                 st.session_state["acct_ct_stmrows"] = None
                                                 st.error(f"تعذّر جلب الصفوف: {_e}")
