@@ -1370,6 +1370,127 @@ def _noon_contract_retro_stm(stores, m_from, m_to, fbn_only=True, ver=0):
         conn.close()
 
 
+def _ct_pgconn():
+    import psycopg2
+    conn = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                            user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                            dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15, sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+    cur = conn.cursor()
+    if not _SH.get("noon_fn"):
+        cur.execute(NOON_ACCT_NUM_SQL)
+        conn.commit()
+        _SH["noon_fn"] = True
+    return conn, cur
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _noon_stmt_list(store, month, ver=0):
+    """دفعات (كشوف) متجر في شهر معين (حسب تاريخ الحركة): رقم الكشف، تاريخه، عدد الصفوف والأوردرات، وصافي التعديلات الرجعية فيه."""
+    conn, cur = _ct_pgconn()
+    try:
+        c = _ct_ctx(cur)
+        if not c or "Reference Nr" not in c["col"] or "Transaction Date" not in c["col"]:
+            return pd.DataFrame()
+        col = c["col"]
+        rf = 'btrim(coalesce(f."%s", \'\'))' % col["Reference Nr"]
+        td = 'btrim(f."%s")' % col["Transaction Date"]
+        sql = ("SELECT %s AS ref_nr, max(%s) AS d, count(*) AS n, count(DISTINCT f.\"%s\") AS orders, "
+               "sum(CASE WHEN %s = 'order_update' AND %s THEN -(coalesce(%s,0) + coalesce(%s,0) + coalesce(%s,0)) ELSE 0 END) AS retro_cost "
+               "FROM sheet_copy.\"%s\" f %s WHERE %s = %%s AND left(%s, 7) = %%s AND %s <> '' GROUP BY 1 ORDER BY 2, 1"
+               % (rf, td, col["Order Nr"], c["ty"], c["fee_only"], c["ref"], c["ful"], c["subs"], c["table"], c["j"], c["st"], td, rf))
+        cur.execute(sql, (store, month))
+        d = pd.DataFrame(cur.fetchall(), columns=["كشف", "تاريخ", "صفوف", "أوردرات", "تعديل رجعي (خصم موجب)"])
+        d["تعديل رجعي (خصم موجب)"] = d["تعديل رجعي (خصم موجب)"].astype(float)
+        return d[d["كشف"].str.upper().str.startswith("PS-")].reset_index(drop=True)      # كشوف بس (من غير «Bank Transfer»)
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _noon_stmt_analysis(store, stmts, fbn_only=True, ver=0):
+    """تحليل دفعات: لكل (كشف، SKU، شهر أوردر) اتعدّل فيه رجعياً — مبيعات الأوردرات، التكلفة قبل الأثر الرجعي، تعديل الكشف ده، والتكلفة بعد كل الأثر الرجعي.
+    + ملخص الكشف بالقسم ونوع الحركة. بيرجّع (df التعديلات، df ملخص الكشف)."""
+    conn, cur = _ct_pgconn()
+    try:
+        c = _ct_ctx(cur)
+        if not c or "Reference Nr" not in c["col"]:
+            return pd.DataFrame(), pd.DataFrame()
+        col = c["col"]
+        sk = ('btrim(coalesce(f."%s", \'\'))' % col["SKUs"]) if "SKUs" in col else "''"
+        ps = ('btrim(coalesce(f."%s", \'\'))' % col["Partner SKUs"]) if "Partner SKUs" in col else "''"
+        rf = 'btrim(coalesce(f."%s", \'\'))' % col["Reference Nr"]
+        nofbb = ("AND (%s) <> 'B'" % c["mdl"]) if fbn_only else ""
+        cst = "-(coalesce(%s,0) + coalesce(%s,0) + coalesce(%s,0))" % (c["ref"], c["ful"], c["subs"])
+        sql = ("WITH sel AS (SELECT %(st)s AS store, %(sk)s AS sku, %(ps)s AS psku, left(btrim(%(od)s), 7) AS om, %(rf)s AS stm, "
+               "max(btrim(f.\"%(tdc)s\")) AS tdate, count(DISTINCT f.\"%(onr)s\") AS orders, sum(%(cst)s) AS adj_cost "
+               "FROM sheet_copy.\"%(tab)s\" f %(j)s WHERE %(ty)s = 'order_update' AND %(fo)s AND %(st)s = %%s AND %(rf)s = ANY(%%s) %(nf)s GROUP BY 1, 2, 3, 4, 5), "
+               "keys AS (SELECT DISTINCT store, sku, psku, om FROM sel), "
+               "base AS (SELECT %(st)s AS store, %(sk)s AS sku, %(ps)s AS psku, left(btrim(%(od)s), 7) AS om, %(fam)s AS fam, "
+               "sum(coalesce(%(net)s,0)) AS sales, sum(%(cst)s) AS cost_all, sum(CASE WHEN %(fo)s THEN %(cst)s ELSE 0 END) AS retro_all "
+               "FROM sheet_copy.\"%(tab)s\" f %(j)s JOIN keys k ON k.store = %(st)s AND k.sku = %(sk)s AND k.psku = %(ps)s AND k.om = left(btrim(%(od)s), 7) "
+               "WHERE %(ty)s IN ('order','order_update') %(nf)s GROUP BY 1, 2, 3, 4, 5) "
+               "SELECT sel.stm, sel.tdate, sel.store, sel.sku, sel.psku, base.fam, sel.om, sel.orders, base.sales, base.cost_all, base.retro_all, sel.adj_cost "
+               "FROM sel JOIN base ON base.store = sel.store AND base.sku = sel.sku AND base.psku = sel.psku AND base.om = sel.om ORDER BY sel.stm, sel.om, sel.adj_cost DESC"
+               % dict(st=c["st"], sk=sk, ps=ps, od=c["od"], rf=rf, tdc=col.get("Transaction Date", col["Order Nr"]), onr=col["Order Nr"], cst=cst, tab=c["table"], j=c["j"],
+                      ty=c["ty"], fo=c["fee_only"], nf=nofbb, fam=c["fam"], net=c["net"]))
+        cur.execute(sql, (store, list(stmts)))
+        a = pd.DataFrame(cur.fetchall(), columns=["كشف", "تاريخ الكشف", "المتجر", "SKU", "Partner SKU", "القسم", "شهر الأوردر", "أوردرات", "sales", "cost_all", "retro_all", "adj_cost"])
+        for k in ("sales", "cost_all", "retro_all", "adj_cost"):
+            a[k] = a[k].astype(float)
+        # ملخص الكشف نفسه بالقسم ونوع الحركة
+        sql2 = ("SELECT %(rf)s AS stm, %(ty)s AS ty, %(fam)s AS fam, count(DISTINCT f.\"%(onr)s\") AS orders, sum(coalesce(%(net)s,0)) AS net, "
+                "sum(coalesce(%(ref)s,0)) AS ref, sum(coalesce(%(ful)s,0)) AS ful, sum(coalesce(%(subs)s,0)) AS subs "
+                "FROM sheet_copy.\"%(tab)s\" f %(j)s WHERE %(st)s = %%s AND %(rf)s = ANY(%%s) GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
+                % dict(rf=rf, ty=c["ty"], fam=c["fam"], onr=col["Order Nr"], net=c["net"], ref=c["ref"], ful=c["ful"], subs=c["subs"], tab=c["table"], j=c["j"], st=c["st"]))
+        cur.execute(sql2, (store, list(stmts)))
+        b = pd.DataFrame(cur.fetchall(), columns=["كشف", "نوع الحركة", "القسم", "أوردرات", "الصافي", "الإحالة", "شحن FBN", "إعانات"])
+        for k in ("الصافي", "الإحالة", "شحن FBN", "إعانات"):
+            b[k] = b[k].astype(float)
+        return a, b
+    finally:
+        conn.close()
+
+
+def _noon_stmt_table(a, b, fams, rate, fr=None):
+    """بيحوّل التحليل لجدول: القسم، نسبة العقد، النسبة قبل الأثر الرجعي، تعديل الكشف (ريال ونقاط)، النسبة بعد كل الأثر الرجعي، الفرق عن العقد.
+    fams = أقسام محددة (فاضي = كل الأقسام)."""
+    if a is None or a.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    a = a.copy()
+    a["القسم"] = a["القسم"].fillna("").astype(str).str.lower().replace("", "؟ بدون قسم")
+    if fams:
+        a = a[a["القسم"].isin(fams)]
+    if a.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    a["نسبة العقد %"] = a["القسم"].map(lambda f: _ct_family_rate(f if f != "؟ بدون قسم" else "?", rate, fr))
+    sal = a["sales"].where(a["sales"] > 0)
+    a["العمولة قبل الأثر الرجعي %"] = (a["cost_all"] - a["retro_all"]) * 100 / sal
+    a["تعديل الكشف ده (ريال، سالب=خصم)"] = -a["adj_cost"]
+    a["تعديل الكشف ده (نقاط %)"] = a["adj_cost"] * 100 / sal
+    a["العمولة بعد كل الأثر الرجعي %"] = a["cost_all"] * 100 / sal
+    a["الفرق عن العقد (نقطة)"] = a["العمولة بعد كل الأثر الرجعي %"] - a["نسبة العقد %"]
+    a["الحالة"] = a["الفرق عن العقد (نقطة)"].map(lambda v: "—" if pd.isna(v) else ("🔴 أعلى من العقد" if v > 0.5 else ("✅ مطابق" if v >= -0.5 else "🟡 أقل من العقد")))
+    a = a.rename(columns={"sales": "مبيعات الأوردرات (شامل الضريبة)"})
+    cols = ["كشف", "تاريخ الكشف", "المتجر", "القسم", "SKU", "Partner SKU", "شهر الأوردر", "أوردرات", "مبيعات الأوردرات (شامل الضريبة)", "نسبة العقد %",
+            "العمولة قبل الأثر الرجعي %", "تعديل الكشف ده (ريال، سالب=خصم)", "تعديل الكشف ده (نقاط %)", "العمولة بعد كل الأثر الرجعي %",
+            "الفرق عن العقد (نقطة)", "الحالة"]
+    t = a[cols].copy()
+    for k in ("نسبة العقد %", "العمولة قبل الأثر الرجعي %", "تعديل الكشف ده (نقاط %)", "العمولة بعد كل الأثر الرجعي %", "الفرق عن العقد (نقطة)"):
+        t[k] = t[k].astype(float).round(2)
+    t["تعديل الكشف ده (ريال، سالب=خصم)"] = t["تعديل الكشف ده (ريال، سالب=خصم)"].round(2)
+    # ملخص بالقسم (مجمّع على كل الأوردرات المتعدّلة)
+    g = a.groupby("القسم", dropna=False).agg(sales=("مبيعات الأوردرات (شامل الضريبة)", "sum"), cost=("cost_all", "sum"), retro=("retro_all", "sum"),
+                                              adj=("adj_cost", "sum"), skus=("SKU", "nunique")).reset_index()
+    g["نسبة العقد %"] = g["القسم"].map(lambda f: _ct_family_rate(f if f != "؟ بدون قسم" else "?", rate, fr))
+    gs = g["sales"].where(g["sales"] > 0)
+    out = pd.DataFrame({"القسم": g["القسم"], "SKUs": g["skus"], "مبيعات الأوردرات": g["sales"].round(0), "نسبة العقد %": g["نسبة العقد %"],
+                        "العمولة قبل الأثر الرجعي %": ((g["cost"] - g["retro"]) * 100 / gs).round(2),
+                        "تعديل الكشف (ريال، سالب=خصم)": (-g["adj"]).round(0), "تعديل الكشف (نقاط %)": (g["adj"] * 100 / gs).round(2),
+                        "العمولة بعد كل الأثر الرجعي %": (g["cost"] * 100 / gs).round(2)})
+    out["الفرق عن العقد (نقطة)"] = (out["العمولة بعد كل الأثر الرجعي %"] - out["نسبة العقد %"]).round(2)
+    return t, out
+
+
 def _noon_contract_sku_xlsx(t, m, o, extra=None):
     """إكسيل: ملخص SKU، SKU×شهر، وأوردرات مخالفة بالتفصيل (بتواريخها)."""
     import io
@@ -12920,6 +13041,46 @@ if st.session_state["nav_page"] == "tab_accts":
                                                      column_config={"المبيعات (شامل الضريبة)": st.column_config.NumberColumn(format="%.0f")})
                                         st.caption("لو قسم داخل العقد ظاهر «برا العقد» (أو العكس)، ابعتلي أسماء الأقسام وأظبط القايمة.")
                                         _lazy_excel("acct_ct_fam_dl", lambda: _FAM, f"contract_families_{file_timestamp()}.xlsx", label="⬇️ تحميل جدول الأقسام (Excel)")
+                                    with st.expander("📄 تحليل دفعات (كشوف) شهر معين — بالقسم ونسبة العمولة قبل وبعد الأثر الرجعي"):
+                                        _sc1, _sc2 = st.columns(2)
+                                        _s_store = _sc1.selectbox("المتجر", list(_tstores_all), key="ct_stm_store")
+                                        _s_mon = _sc2.selectbox("شهر الدفعات (تاريخ الكشف)", list(reversed(_ct_months(_t["check_from"] or "2026-04", _now_m) or [_now_m])), key="ct_stm_mon")
+                                        try:
+                                            _sl = _noon_stmt_list(_s_store, _s_mon, _nver)
+                                        except Exception as _e:
+                                            _sl = pd.DataFrame()
+                                            st.error(f"تعذّر جلب الدفعات: {_e}")
+                                        if _sl.empty:
+                                            st.info("مفيش دفعات للمتجر ده في الشهر ده.")
+                                        else:
+                                            _lab = {r["كشف"]: f"{r['كشف']} · {str(r['تاريخ'])[:10]} · {int(r['أوردرات'])} أوردر · تعديل رجعي {r['تعديل رجعي (خصم موجب)']:,.0f}" for _, r in _sl.iterrows()}
+                                            _s_sel = st.multiselect("الدفعات (كشوف)", list(_lab.keys()), default=list(_lab.keys()), format_func=lambda k: _lab.get(k, k), key="ct_stm_sel")
+                                            _s_fam = st.multiselect("قسم محدد بس (سيبه فاضي = كل الأقسام)", sorted(set(_ct_known_fams()) | set(_ct_parse_fr(_t.get("fam_rates") or _CT_DEFAULT_FR).keys())), key="ct_stm_fam")
+                                            if st.button("📥 جهّز تحليل الدفعات", key="acct_ct_stmx_prep") and _s_sel:
+                                                with st.spinner("بحسب الدفعات..."):
+                                                    try:
+                                                        _a, _b = _noon_stmt_analysis(_s_store, tuple(_s_sel), (_t.get("scope") or "FBN") == "FBN", _nver)
+                                                        _tt, _gg = _noon_stmt_table(_a, _b, tuple(_s_fam), float(_t["rate"] or 25), _t.get("fam_rates"))
+                                                        st.session_state["acct_ct_stmx_res"] = (_tt, _gg, _b, _s_store, _s_mon)
+                                                    except Exception as _e:
+                                                        st.session_state["acct_ct_stmx_res"] = None
+                                                        st.error(f"تعذّر التحليل: {_e}")
+                                            _res = st.session_state.get("acct_ct_stmx_res")
+                                            if _res is not None and _res[0] is not None and len(_res[0]):
+                                                _tt, _gg, _bb, _rs, _rm = _res
+                                                st.markdown(f"**ملخص بالقسم — {_rs} / دفعات {_rm}**")
+                                                st.dataframe(_gg, use_container_width=True, hide_index=True)
+                                                st.caption("«قبل الأثر الرجعي» = العمولة (إحالة + شحن FBN + إعانات) على نفس الأوردرات قبل تعديل نون. «بعد» = بعد كل التعديلات لحد دلوقتي. تعديل الكشف = اللي نزل في الدفعات المختارة بس.")
+                                                import io as _io2
+                                                _bufx = _io2.BytesIO()
+                                                with pd.ExcelWriter(_bufx, engine="openpyxl") as _wx:
+                                                    _gg.to_excel(_wx, sheet_name="ملخص بالقسم", index=False)
+                                                    _tt.to_excel(_wx, sheet_name="تفصيل SKU وشهر الأوردر", index=False)
+                                                    _bb.to_excel(_wx, sheet_name="محتوى الكشف بالقسم", index=False)
+                                                st.download_button("⬇️ تحميل تحليل الدفعات (Excel)", data=_bufx.getvalue(), file_name=f"statements_{_rs}_{_rm}_{file_timestamp()}.xlsx",
+                                                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_ct_stmx_dl")
+                                            elif _res is not None:
+                                                st.info("مفيش تعديلات رجعية في الدفعات/الأقسام دي.")
                                     with st.expander("📦 كل التفاصيل في ملف Excel واحد"):
                                         st.caption("شيتات: الفروقات الشهرية · دعم الإعلانات · التخزين الشهري · الأقسام · SKUs بدون قسم · الكشوف (أرقام PS) · التعديل الرجعي بالكشف. (تفصيل كل SKU والتخزين الخام ليهم زرارهم فوق.)")
                                         if st.button("📥 جهّز الملف الشامل", key="acct_ct_all_prep"):
