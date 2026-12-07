@@ -946,7 +946,7 @@ def _noon_contract_check(stores, m_from, m_to, ver=0):
             if h not in col:
                 return "0::double precision"
             c = 'f."%s"' % col[h]
-            return "(CASE WHEN %s ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN %s::double precision ELSE sheet_copy.acct_num(%s) END)" % (c, c, c)
+            return "(CASE WHEN %s IS NULL OR btrim(%s) = '' THEN 0::double precision WHEN %s ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN %s::double precision ELSE sheet_copy.acct_num(%s) END)" % (c, c, c, c, c)
         # نوع التنفيذ (FBN/FBB) من تاب الأوردرات على مستوى الأوردر، والقسم من DailyOrders_API
         t_o, c_o = _tab("Noon_Orders_API")
         t_d, c_d = _tab("DailyOrders_API")
@@ -1128,7 +1128,7 @@ def _ct_ctx(cur):
         if h not in col:
             return "0::double precision"
         c = 'f."%s"' % col[h]
-        return "(CASE WHEN %s ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN %s::double precision ELSE sheet_copy.acct_num(%s) END)" % (c, c, c)
+        return "(CASE WHEN %s IS NULL OR btrim(%s) = '' THEN 0::double precision WHEN %s ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN %s::double precision ELSE sheet_copy.acct_num(%s) END)" % (c, c, c, c, c)
     t_o, c_o = _tab("Noon_Orders_API")
     t_d, c_d = _tab("DailyOrders_API")
     t_i, c_i = _tab("Inventory_API_Raw")
