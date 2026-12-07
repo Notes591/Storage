@@ -1396,8 +1396,8 @@ def _noon_stmt_list(store, month, ver=0):
         td = 'btrim(f."%s")' % col["Transaction Date"]
         sql = ("SELECT %s AS ref_nr, max(%s) AS d, count(*) AS n, count(DISTINCT f.\"%s\") AS orders, "
                "sum(CASE WHEN %s = 'order_update' AND %s THEN -(coalesce(%s,0) + coalesce(%s,0) + coalesce(%s,0)) ELSE 0 END) AS retro_cost "
-               "FROM sheet_copy.\"%s\" f %s WHERE %s = %%s AND left(%s, 7) = %%s AND %s <> '' GROUP BY 1 ORDER BY 2, 1"
-               % (rf, td, col["Order Nr"], c["ty"], c["fee_only"], c["ref"], c["ful"], c["subs"], c["table"], c["j"], c["st"], td, rf))
+               "FROM sheet_copy.\"%s\" f WHERE %s = %%s AND left(%s, 7) = %%s AND %s <> '' GROUP BY 1 ORDER BY 2, 1"
+               % (rf, td, col["Order Nr"], c["ty"], c["fee_only"], c["ref"], c["ful"], c["subs"], c["table"], c["st"], td, rf))
         cur.execute(sql, (store, month))
         d = pd.DataFrame(cur.fetchall(), columns=["كشف", "تاريخ", "صفوف", "أوردرات", "تعديل رجعي (خصم موجب)"])
         d["تعديل رجعي (خصم موجب)"] = d["تعديل رجعي (خصم موجب)"].astype(float)
@@ -1467,8 +1467,8 @@ def _noon_stmt_rows(store, stmts, ver=0):
                 ("رسوم أوردر أخرى", c["nx"]("Other Order Fees including VAT")), ("اعتمادات الشحن", c["nx"]("Shipping Credits including VAT")),
                 ("رسوم بدون أوردر", c["nx"]("Non-Order Fees including VAT")), ("دعم بدون أوردر", c["nx"]("Non-Order Subsidies including VAT"))]
         ssum = ", ".join("round(sum(coalesce(%s,0))::numeric, 2)" % e for _, e in nums)
-        cur.execute("SELECT %s, %s, count(*), %s FROM sheet_copy.\"%s\" f %s WHERE %s = %%s AND %s = ANY(%%s) GROUP BY 1, 2 ORDER BY 1, 2"
-                    % (rf, tx("Transaction Type"), ssum, c["table"], c["j"], c["st"], rf), (store, list(stmts)))
+        cur.execute("SELECT %s, %s, count(*), %s FROM sheet_copy.\"%s\" f WHERE %s = %%s AND %s = ANY(%%s) GROUP BY 1, 2 ORDER BY 1, 2"
+                    % (rf, tx("Transaction Type"), ssum, c["table"], c["st"], rf), (store, list(stmts)))
         g = pd.DataFrame(cur.fetchall(), columns=["كشف", "نوع الحركة", "صفوف"] + [n for n, _ in nums])
         for n, _ in nums:
             g[n] = g[n].astype(float)
