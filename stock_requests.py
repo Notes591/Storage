@@ -1451,6 +1451,38 @@ def _noon_stmt_analysis(store, stmts, fbn_only=True, ver=0):
         conn.close()
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def _noon_stmt_rows(store, stmts, ver=0):
+    """كل صفوف الدفتر لكشوف معينة + ملخص بكل أعمدة الرسوم (شامل الضريبة) لكل (كشف، نوع حركة) — عشان نطابق أي بند في كشف نون."""
+    conn, cur = _ct_pgconn()
+    try:
+        c = _ct_ctx(cur)
+        if not c or "Reference Nr" not in c["col"]:
+            return pd.DataFrame(), pd.DataFrame()
+        col = c["col"]
+        def tx(h):
+            return ("btrim(coalesce(f.\"%s\", ''))" % col[h]) if h in col else "''"
+        rf = tx("Reference Nr")
+        nums = [("الصافي", c["net"]), ("الإحالة", c["ref"]), ("شحن FBN", c["ful"]), ("إعانات الأوردر", c["subs"]),
+                ("رسوم أوردر أخرى", c["nx"]("Other Order Fees including VAT")), ("اعتمادات الشحن", c["nx"]("Shipping Credits including VAT")),
+                ("رسوم بدون أوردر", c["nx"]("Non-Order Fees including VAT")), ("دعم بدون أوردر", c["nx"]("Non-Order Subsidies including VAT"))]
+        sel = ", ".join("coalesce(%s,0) AS n%d" % (e, i) for i, (_, e) in enumerate(nums))
+        sql = ("SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s FROM sheet_copy.\"%s\" f %s WHERE %s = %%s AND %s = ANY(%%s) ORDER BY 1, 3, 5 LIMIT 300000"
+               % (rf, tx("Transaction Type"), tx("Transaction Date"), tx("Order Date"), tx("Order Nr"), tx("SKUs"), tx("Partner SKUs"), c["fam"], tx("Title"),
+                  sel, "'x'", c["table"], c["j"], c["st"], rf))
+        cur.execute(sql, (store, list(stmts)))
+        cols = ["كشف", "نوع الحركة", "تاريخ الحركة", "تاريخ الأوردر", "رقم الأوردر", "SKU", "Partner SKU", "القسم", "العنوان"] + [n for n, _ in nums]
+        d = pd.DataFrame([r[:len(cols)] for r in cur.fetchall()], columns=cols)
+        for n, _ in nums:
+            d[n] = d[n].astype(float)
+        g = d.groupby(["كشف", "نوع الحركة"]).agg(**{"صفوف": ("رقم الأوردر", "size")}, **{n: (n, "sum") for n, _ in nums}).reset_index()
+        for n, _ in nums:
+            g[n] = g[n].round(2)
+        return d, g
+    finally:
+        conn.close()
+
+
 def _noon_stmt_table(a, b, fams, rate, fr=None):
     """بيحوّل التحليل لجدول: القسم، نسبة العقد، النسبة قبل الأثر الرجعي، تعديل الكشف (ريال ونقاط)، النسبة بعد كل الأثر الرجعي، الفرق عن العقد.
     fams = أقسام محددة (فاضي = كل الأقسام)."""
@@ -12783,7 +12815,7 @@ if st.session_state["nav_page"] == "tab_accts":
                         st.caption((f"الرصيد = المستحق (شامل الضريبة {_k['earned']:,.0f}) − المدفوع = {_bal:,.0f} " if _vk > 1 else f"الرصيد = المستحق − المدفوع = {_bal:,.0f} ") +
                                    f"({'مدفوع أكتر من المستحق في الفترة دي — غالباً رصيد من قبل 1/10' if _bal < 0 else 'لسه مستحق لك'}). "
                                    f"ملحوظة: بيان الفترة من تاريخ أول كشف تم سحبه فقط.")
-                        _sub = st.radio("العرض", ["📊 ملخص زي نون", "💹 ربحية المنتجات", "🆕 آخر أوردر", "🏷️ العمولة والتوصيل", "🧾 الكشوف والدفعات", "🧮 تسوية الكشوف والدفعات", "🔔 تعديلات رجعية", "📑 مطابقة العقود", "📦 حسب الصنف (SKU)", "📅 يومي", "⏳ اتسلّمت ولسه ماظهرتش", "📄 كل الصفوف"],
+                        _sub = st.radio("العرض", ["📊 ملخص زي نون", "💹 ربحية المنتجات", "🆕 آخر أوردر", "🏷️ العمولة والتوصيل", "🧾 الكشوف والدفعات", "🧮 تسوية الكشوف والدفعات", "🔔 تعديلات رجعية", "📑 مطابقة العقود", "🔎 تحليل دفعات", "📦 حسب الصنف (SKU)", "📅 يومي", "⏳ اتسلّمت ولسه ماظهرتش", "📄 كل الصفوف"],
                                         horizontal=True, key="acct_noon_view", label_visibility="collapsed")
                         if _sub.startswith("📊"):
                             _stm_all = _S["statements"]
@@ -13041,46 +13073,6 @@ if st.session_state["nav_page"] == "tab_accts":
                                                      column_config={"المبيعات (شامل الضريبة)": st.column_config.NumberColumn(format="%.0f")})
                                         st.caption("لو قسم داخل العقد ظاهر «برا العقد» (أو العكس)، ابعتلي أسماء الأقسام وأظبط القايمة.")
                                         _lazy_excel("acct_ct_fam_dl", lambda: _FAM, f"contract_families_{file_timestamp()}.xlsx", label="⬇️ تحميل جدول الأقسام (Excel)")
-                                    with st.expander("📄 تحليل دفعات (كشوف) شهر معين — بالقسم ونسبة العمولة قبل وبعد الأثر الرجعي"):
-                                        _sc1, _sc2 = st.columns(2)
-                                        _s_store = _sc1.selectbox("المتجر", list(_tstores_all), key="ct_stm_store")
-                                        _s_mon = _sc2.selectbox("شهر الدفعات (تاريخ الكشف)", list(reversed(_ct_months(_t["check_from"] or "2026-04", _now_m) or [_now_m])), key="ct_stm_mon")
-                                        try:
-                                            _sl = _noon_stmt_list(_s_store, _s_mon, _nver)
-                                        except Exception as _e:
-                                            _sl = pd.DataFrame()
-                                            st.error(f"تعذّر جلب الدفعات: {_e}")
-                                        if _sl.empty:
-                                            st.info("مفيش دفعات للمتجر ده في الشهر ده.")
-                                        else:
-                                            _lab = {r["كشف"]: f"{r['كشف']} · {str(r['تاريخ'])[:10]} · {int(r['أوردرات'])} أوردر · تعديل رجعي {r['تعديل رجعي (خصم موجب)']:,.0f}" for _, r in _sl.iterrows()}
-                                            _s_sel = st.multiselect("الدفعات (كشوف)", list(_lab.keys()), default=list(_lab.keys()), format_func=lambda k: _lab.get(k, k), key="ct_stm_sel")
-                                            _s_fam = st.multiselect("قسم محدد بس (سيبه فاضي = كل الأقسام)", sorted(set(_ct_known_fams()) | set(_ct_parse_fr(_t.get("fam_rates") or _CT_DEFAULT_FR).keys())), key="ct_stm_fam")
-                                            if st.button("📥 جهّز تحليل الدفعات", key="acct_ct_stmx_prep") and _s_sel:
-                                                with st.spinner("بحسب الدفعات..."):
-                                                    try:
-                                                        _a, _b = _noon_stmt_analysis(_s_store, tuple(_s_sel), (_t.get("scope") or "FBN") == "FBN", _nver)
-                                                        _tt, _gg = _noon_stmt_table(_a, _b, tuple(_s_fam), float(_t["rate"] or 25), _t.get("fam_rates"))
-                                                        st.session_state["acct_ct_stmx_res"] = (_tt, _gg, _b, _s_store, _s_mon)
-                                                    except Exception as _e:
-                                                        st.session_state["acct_ct_stmx_res"] = None
-                                                        st.error(f"تعذّر التحليل: {_e}")
-                                            _res = st.session_state.get("acct_ct_stmx_res")
-                                            if _res is not None and _res[0] is not None and len(_res[0]):
-                                                _tt, _gg, _bb, _rs, _rm = _res
-                                                st.markdown(f"**ملخص بالقسم — {_rs} / دفعات {_rm}**")
-                                                st.dataframe(_gg, use_container_width=True, hide_index=True)
-                                                st.caption("«قبل الأثر الرجعي» = العمولة (إحالة + شحن FBN + إعانات) على نفس الأوردرات قبل تعديل نون. «بعد» = بعد كل التعديلات لحد دلوقتي. تعديل الكشف = اللي نزل في الدفعات المختارة بس.")
-                                                import io as _io2
-                                                _bufx = _io2.BytesIO()
-                                                with pd.ExcelWriter(_bufx, engine="openpyxl") as _wx:
-                                                    _gg.to_excel(_wx, sheet_name="ملخص بالقسم", index=False)
-                                                    _tt.to_excel(_wx, sheet_name="تفصيل SKU وشهر الأوردر", index=False)
-                                                    _bb.to_excel(_wx, sheet_name="محتوى الكشف بالقسم", index=False)
-                                                st.download_button("⬇️ تحميل تحليل الدفعات (Excel)", data=_bufx.getvalue(), file_name=f"statements_{_rs}_{_rm}_{file_timestamp()}.xlsx",
-                                                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_ct_stmx_dl")
-                                            elif _res is not None:
-                                                st.info("مفيش تعديلات رجعية في الدفعات/الأقسام دي.")
                                     with st.expander("📦 كل التفاصيل في ملف Excel واحد"):
                                         st.caption("شيتات: الفروقات الشهرية · دعم الإعلانات · التخزين الشهري · الأقسام · SKUs بدون قسم · الكشوف (أرقام PS) · التعديل الرجعي بالكشف. (تفصيل كل SKU والتخزين الخام ليهم زرارهم فوق.)")
                                         if st.button("📥 جهّز الملف الشامل", key="acct_ct_all_prep"):
@@ -13094,6 +13086,95 @@ if st.session_state["nav_page"] == "tab_accts":
                                             st.download_button("⬇️ تحميل الملف الشامل (Excel)", data=st.session_state["acct_ct_all_xl"],
                                                                file_name=f"contract_all_{file_timestamp()}.xlsx",
                                                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_ct_all_dl")
+                        elif _sub.startswith("🔎"):
+                            st.caption("بتختار متجر وشهر، وتشوف دفعاته (كشوفه) بالقسم ونسبة العمولة قبل وبعد الأثر الرجعي، وتنزّل Excel. وتقدر تنزّل صفوف الكشف كاملة وتلاقي أي بند (زي الدعم الترويجي).")
+                            try:
+                                _terms = [t for t in _ct_terms() if t["kind"] == "flat_commission"]
+                            except Exception as _e:
+                                _terms = None
+                                st.error(f"تعذّر قراءة بنود العقود: {_e}")
+                            if _terms is None:
+                                pass
+                            elif not _terms:
+                                st.info("مفيش بنود عقود لسه. افتح تاب «📑 العقود» وأضف بند.")
+                            else:
+                                _tp = st.selectbox("العقد / البند", [f"{t['id']} — {t['contract']} — {float(t['rate']):g}% — {t['stores']}" for t in _terms], key="acct_stm_pick")
+                                _t = next(t for t in _terms if str(t["id"]) == _tp.split(" — ")[0])
+                                _now_m = datetime.now().strftime("%Y-%m")
+                                _nver = st.session_state.get("acct_noon_ver", 0)
+                                _tstores_all = [x.strip() for x in (_t["stores"] or "").split(",") if x.strip()]
+
+                                with st.container():
+                                    _sc1, _sc2 = st.columns(2)
+                                    _s_store = _sc1.selectbox("المتجر", list(_tstores_all), key="ct_stm_store")
+                                    _s_mon = _sc2.selectbox("شهر الدفعات (تاريخ الكشف)", list(reversed(_ct_months(_t["check_from"] or "2026-04", _now_m) or [_now_m])), key="ct_stm_mon")
+                                    try:
+                                        _sl = _noon_stmt_list(_s_store, _s_mon, _nver)
+                                    except Exception as _e:
+                                        _sl = pd.DataFrame()
+                                        st.error(f"تعذّر جلب الدفعات: {_e}")
+                                    if _sl.empty:
+                                        st.info("مفيش دفعات للمتجر ده في الشهر ده.")
+                                    else:
+                                        _lab = {r["كشف"]: f"{r['كشف']} · {str(r['تاريخ'])[:10]} · {int(r['أوردرات'])} أوردر · تعديل رجعي {r['تعديل رجعي (خصم موجب)']:,.0f}" for _, r in _sl.iterrows()}
+                                        _s_sel = st.multiselect("الدفعات (كشوف)", list(_lab.keys()), default=list(_lab.keys()), format_func=lambda k: _lab.get(k, k), key="ct_stm_sel")
+                                        _s_fam = st.multiselect("قسم محدد بس (سيبه فاضي = كل الأقسام)", sorted(set(_ct_known_fams()) | set(_ct_parse_fr(_t.get("fam_rates") or _CT_DEFAULT_FR).keys())), key="ct_stm_fam")
+                                        if st.button("📥 جهّز تحليل الدفعات", key="acct_ct_stmx_prep") and _s_sel:
+                                            with st.spinner("بحسب الدفعات..."):
+                                                try:
+                                                    _a, _b = _noon_stmt_analysis(_s_store, tuple(_s_sel), (_t.get("scope") or "FBN") == "FBN", _nver)
+                                                    _tt, _gg = _noon_stmt_table(_a, _b, tuple(_s_fam), float(_t["rate"] or 25), _t.get("fam_rates"))
+                                                    st.session_state["acct_ct_stmx_res"] = (_tt, _gg, _b, _s_store, _s_mon)
+                                                except Exception as _e:
+                                                    st.session_state["acct_ct_stmx_res"] = None
+                                                    st.error(f"تعذّر التحليل: {_e}")
+                                        _res = st.session_state.get("acct_ct_stmx_res")
+                                        if _res is not None and _res[0] is not None and len(_res[0]):
+                                            _tt, _gg, _bb, _rs, _rm = _res
+                                            st.markdown(f"**ملخص بالقسم — {_rs} / دفعات {_rm}**")
+                                            st.dataframe(_gg, use_container_width=True, hide_index=True)
+                                            st.caption("«قبل الأثر الرجعي» = العمولة (إحالة + شحن FBN + إعانات) على نفس الأوردرات قبل تعديل نون. «بعد» = بعد كل التعديلات لحد دلوقتي. تعديل الكشف = اللي نزل في الدفعات المختارة بس.")
+                                            import io as _io2
+                                            _bufx = _io2.BytesIO()
+                                            with pd.ExcelWriter(_bufx, engine="openpyxl") as _wx:
+                                                _gg.to_excel(_wx, sheet_name="ملخص بالقسم", index=False)
+                                                _tt.to_excel(_wx, sheet_name="تفصيل SKU وشهر الأوردر", index=False)
+                                                _bb.to_excel(_wx, sheet_name="محتوى الكشف بالقسم", index=False)
+                                            st.download_button("⬇️ تحميل تحليل الدفعات (Excel)", data=_bufx.getvalue(), file_name=f"statements_{_rs}_{_rm}_{file_timestamp()}.xlsx",
+                                                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_ct_stmx_dl")
+                                        elif _res is not None:
+                                            st.info("مفيش تعديلات رجعية في الدفعات/الأقسام دي.")
+                                if st.session_state.get("acct_ct_stmx_res") is not None or True:
+                                    st.markdown("---")
+                                    st.markdown("**📥 صفوف الكشف كاملة (عشان تلاقي بند معين زي «الدعم الترويجي»)**")
+                                    try:
+                                        _sl2 = _noon_stmt_list(st.session_state.get("ct_stm_store") or _tstores_all[0], st.session_state.get("ct_stm_mon") or _now_m, _nver)
+                                    except Exception:
+                                        _sl2 = pd.DataFrame()
+                                    _pick2 = [x for x in (st.session_state.get("ct_stm_sel") or []) if x in set(_sl2["كشف"])] if not _sl2.empty else []
+                                    st.caption(f"على الدفعات المختارة فوق ({len(_pick2)} كشف). بيطلع ملخص بكل أعمدة الرسوم حسب نوع الحركة، وتقدر تقارن أي رقم بكشف نون (الرقم عندنا شامل الضريبة: اضرب رقم نون × 1.15).")
+                                    if st.button("📥 جهّز صفوف الكشف", key="acct_ct_stmrows_prep") and _pick2:
+                                        with st.spinner("بجيب الصفوف..."):
+                                            try:
+                                                st.session_state["acct_ct_stmrows"] = (_noon_stmt_rows(st.session_state.get("ct_stm_store"), tuple(_pick2), _nver), st.session_state.get("ct_stm_store"), st.session_state.get("ct_stm_mon"))
+                                            except Exception as _e:
+                                                st.session_state["acct_ct_stmrows"] = None
+                                                st.error(f"تعذّر جلب الصفوف: {_e}")
+                                    _rr = st.session_state.get("acct_ct_stmrows")
+                                    if _rr is not None and _rr[0] is not None:
+                                        _rows_df, _sum_df = _rr[0]
+                                        st.markdown("**ملخص أعمدة الرسوم (شامل الضريبة) لكل كشف ونوع حركة**")
+                                        st.dataframe(_sum_df, use_container_width=True, hide_index=True)
+                                        import io as _io3
+                                        _bufr = _io3.BytesIO()
+                                        with pd.ExcelWriter(_bufr, engine="openpyxl") as _wr:
+                                            _sum_df.to_excel(_wr, sheet_name="ملخص أعمدة الكشف", index=False)
+                                            _rows_df.to_excel(_wr, sheet_name="كل الصفوف", index=False)
+                                            if "إعانات الأوردر" in _rows_df.columns:
+                                                _rows_df[_rows_df["إعانات الأوردر"].abs() > 0.005].to_excel(_wr, sheet_name="صفوف إعانات الأوردر", index=False)
+                                        st.download_button("⬇️ تحميل صفوف الكشف (Excel)", data=_bufr.getvalue(), file_name=f"statement_rows_{_rr[1]}_{_rr[2]}_{file_timestamp()}.xlsx",
+                                                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_ct_stmrows_dl")
+
                         elif _sub.startswith("💹"):
                             _use_ads = False   # الإعلانات بتتحسب في «إعلانات ورسوم برا المنتجات» — الخصم التاني كان بيكرّرها
                             _ads_m = {}
