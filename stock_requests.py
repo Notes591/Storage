@@ -1538,6 +1538,73 @@ def _noon_stmt_rows(stores, stmts, ver=0):
         conn.close()
 
 
+@st.cache_data(ttl=900, show_spinner=False, max_entries=2)
+def _noon_stmt_orders(stores, stmts, fbn_only=True, fams=(), ver=0):
+    """تفصيل على مستوى رقم الطلب للدفعات المختارة: كل طلب اتعدّل رجعياً — اللي أخدوه وقت الطلب (قبل)، تعديل الدفعة دي، واللي أخدوه بعد كل التعديلات، والعمولة % قبل وبعد."""
+    conn, cur = _ct_pgconn()
+    try:
+        c = _ct_ctx(cur)
+        if not c or "Reference Nr" not in c["col"]:
+            return pd.DataFrame()
+        col = c["col"]
+        sk = ('btrim(coalesce(f."%s", \'\'))' % col["SKUs"]) if "SKUs" in col else "''"
+        ps = ('btrim(coalesce(f."%s", \'\'))' % col["Partner SKUs"]) if "Partner SKUs" in col else "''"
+        rf = 'btrim(coalesce(f."%s", \'\'))' % col["Reference Nr"]
+        onr = 'btrim(f."%s")' % col["Order Nr"]
+        nofbb = ""
+        if fbn_only:
+            cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", ("Noon_Orders_API",))
+            _m = cur.fetchone()
+            _cm = {str(h).strip(): cc for h, cc in zip(_m[1], _m[2])} if _m else {}
+            if _m and "order_nr" in _cm and "is_fulfilled_by_noon" in _cm:
+                nofbb = ("AND NOT (EXISTS (SELECT 1 FROM sheet_copy.\"%s\" o WHERE btrim(o.\"%s\") = btrim(f.\"%s\")) "
+                         "AND NOT EXISTS (SELECT 1 FROM sheet_copy.\"%s\" o WHERE btrim(o.\"%s\") = btrim(f.\"%s\") AND lower(btrim(o.\"%s\")) = 'true'))"
+                         % (_m[0], _cm["order_nr"], col["Order Nr"], _m[0], _cm["order_nr"], col["Order Nr"], _cm["is_fulfilled_by_noon"]))
+        cst = "-(coalesce(%s,0) + coalesce(%s,0) + coalesce(%s,0))" % (c["ref"], c["ful"], c["subs"])
+        cur.execute("SET statement_timeout = 240000")
+        cur.execute(("SELECT %(st)s, %(rf)s, max(btrim(f.\"%(tdc)s\")), %(onr)s, %(sk)s, %(ps)s, left(btrim(%(od)s), 7), sum(%(cst)s) "
+                     "FROM sheet_copy.\"%(tab)s\" f WHERE %(ty)s = 'order_update' AND %(fo)s AND %(st)s = ANY(%%s) AND %(rf)s = ANY(%%s) %(nf)s "
+                     "GROUP BY 1, 2, 4, 5, 6, 7 LIMIT 200000")
+                    % dict(st=c["st"], rf=rf, tdc=col.get("Transaction Date", col["Order Nr"]), onr=onr, sk=sk, ps=ps, od=c["od"], cst=cst, tab=c["table"], ty=c["ty"], fo=c["fee_only"], nf=nofbb),
+                    (list(stores), list(stmts)))
+        adj = pd.DataFrame(cur.fetchall(), columns=["المتجر", "الدفعة (الكشف)", "تاريخ الدفعة", "رقم الطلب", "SKU", "Partner SKU", "شهر الأوردر", "adj"])
+        if adj.empty:
+            return pd.DataFrame()
+        adj["adj"] = adj["adj"].astype(float)
+        orders = sorted(set(adj["رقم الطلب"]))
+        cur.execute(("SELECT %(st)s, %(onr)s, %(sk)s, %(ps)s, sum(coalesce(%(net)s,0)), "
+                     "sum(CASE WHEN %(ty)s = 'order' THEN %(cst)s ELSE 0 END), "
+                     "sum(CASE WHEN %(fo)s THEN %(cst)s ELSE 0 END) "
+                     "FROM sheet_copy.\"%(tab)s\" f WHERE %(ty)s IN ('order','order_update') AND %(st)s = ANY(%%s) AND %(onr)s = ANY(%%s) %(nf)s GROUP BY 1, 2, 3, 4")
+                    % dict(st=c["st"], onr=onr, sk=sk, ps=ps, net=c["net"], ty=c["ty"], cst=cst, fo=c["fee_only"], tab=c["table"], nf=nofbb),
+                    (list(stores), orders))
+        o = pd.DataFrame(cur.fetchall(), columns=["المتجر", "رقم الطلب", "SKU", "Partner SKU", "sales", "cost_orig", "retro_all"])
+        for k in ("sales", "cost_orig", "retro_all"):
+            o[k] = o[k].astype(float)
+        cur.execute(("WITH led1 AS MATERIALIZED (SELECT f.* FROM sheet_copy.\"%(tab)s\" f WHERE %(ty)s IN ('order','order_update') AND %(st)s = ANY(%%s) AND %(onr)s = ANY(%%s)), "
+                     "rep AS (SELECT DISTINCT ON (%(sk)s, %(ps)s) f.* FROM led1 f ORDER BY %(sk)s, %(ps)s) "
+                     "SELECT %(sk)s, %(ps)s, %(fam)s FROM rep f %(j)s")
+                    % dict(tab=c["table"], ty=c["ty"], st=c["st"], onr=onr, sk=sk, ps=ps, fam=c["fam"], j=c["j"]),
+                    (list(stores), orders))
+        fm = pd.DataFrame(cur.fetchall(), columns=["SKU", "Partner SKU", "القسم"])
+        d = adj.merge(o, on=["المتجر", "رقم الطلب", "SKU", "Partner SKU"], how="left").merge(fm, on=["SKU", "Partner SKU"], how="left")
+        d["القسم"] = d["القسم"].fillna("?").astype(str).str.lower()
+        if fams:
+            d = d[d["القسم"].isin([x.lower() for x in fams])]
+        if d.empty:
+            return pd.DataFrame()
+        sal = d["sales"].where(d["sales"] > 0)
+        out = pd.DataFrame({
+            "المتجر": d["المتجر"], "الدفعة (الكشف)": d["الدفعة (الكشف)"], "تاريخ الدفعة": d["تاريخ الدفعة"].astype(str).str[:10], "رقم الطلب": d["رقم الطلب"],
+            "شهر الأوردر": d["شهر الأوردر"], "القسم": d["القسم"], "SKU": d["SKU"], "Partner SKU": d["Partner SKU"],
+            "مبيعات الطلب": d["sales"].round(2), "اللي أخدوه وقت الطلب (قبل)": d["cost_orig"].round(2), "تعديل الدفعة دي (سالب=خصم)": (-d["adj"]).round(2),
+            "اللي أخدوه بعد كل التعديلات": (d["cost_orig"] + d["retro_all"]).round(2),
+            "العمولة % قبل": (d["cost_orig"] * 100 / sal).round(2), "العمولة % بعد": ((d["cost_orig"] + d["retro_all"]) * 100 / sal).round(2)})
+        return out.sort_values(["المتجر", "تاريخ الدفعة", "الدفعة (الكشف)", "تعديل الدفعة دي (سالب=خصم)"]).reset_index(drop=True)
+    finally:
+        conn.close()
+
+
 def _noon_stmt_table(a, b, fams, rate, fr=None):
     """بيحوّل التحليل لجدول: القسم، نسبة العقد، النسبة قبل الأثر الرجعي، تعديل الكشف (ريال ونقاط)، النسبة بعد كل الأثر الرجعي، الفرق عن العقد.
     fams = أقسام محددة (فاضي = كل الأقسام)."""
@@ -12346,6 +12413,25 @@ if st.session_state["nav_page"] == "tab_accts":
                                sub=f"{_unp_n:,} صف", help_="صافي الصفوف اللي ماليهاش أمر دفع لسه — ده اللي ليك عند تريندول (بغض النظر عن فلتر التاريخ).")
                         _kc_ty(_g2[3], "🎟️ خصم سلة (معلومة)", _m2(_tk["discount"]), "out",
                                "خصومات السلة بتظهر في التقرير بس مش بتتخصم من الدفعة (اتأكدت بمطابقة أمر دفع للقرش).")
+
+                        def _ty_disc_xlsx():
+                            _dd = calc._ty_prep(_ft, _tf, _tt)
+                            _tp = _dd["_ttype"].astype(str)
+                            _xx = _dd[_tp.isin(list(calc._TY_INFO_TYPES))].copy()
+                            _xx["المبلغ (سالب = خصم عليك)"] = (_xx["credit"] - _xx["debt"]).round(2)
+                            _xx["الشهر"] = _xx["_d"].astype(str).str[:7]
+                            _cols = [c for c in ("Store", "orderNumber", "transactionDate", "barcode", "_ttype", "description", "debt", "credit", "المبلغ (سالب = خصم عليك)", "paymentOrderId", "الشهر") if c in _xx.columns]
+                            _det = _xx[_cols].rename(columns={"_ttype": "النوع", "orderNumber": "رقم الأوردر", "transactionDate": "تاريخ المعاملة", "barcode": "الباركود",
+                                                              "description": "الوصف", "debt": "مدين", "credit": "دائن", "paymentOrderId": "أمر الدفع"})
+                            _gk = [c for c in ("Store", "الشهر", "_ttype") if c in _xx.columns]
+                            _sm = (_xx.groupby(_gk).agg(**{"عدد الصفوف": ("المبلغ (سالب = خصم عليك)", "size"), "المبلغ": ("المبلغ (سالب = خصم عليك)", "sum")})
+                                   .reset_index().rename(columns={"_ttype": "النوع"})) if len(_xx) else _xx
+                            if len(_sm):
+                                _sm["المبلغ"] = _sm["المبلغ"].round(2)
+                            return _xl_multi([("تفاصيل خصم السلة", _det), ("ملخص بالشهر", _sm)])
+
+                        _lazy_excel("acct_ty_disc_dl", None, f"trendyol_basket_discount_{file_timestamp()}.xlsx",
+                                    label="⬇️ تحميل خصم السلة (Excel)", custom=_ty_disc_xlsx)
                         _tsub = st.radio("العرض", ["💹 ربحية المنتجات", "🏷️ العمولة والتوصيل", "🧮 تسوية أوامر الدفع", "⏳ غير المدفوع", "🕓 اتسلّمت ولسه ماظهرتش", "⚠️ الغرامات والفواتير", "📅 يومي", "📄 كل الصفوف"],
                                          horizontal=True, key="acct_ty_view", label_visibility="collapsed")
                         if _tsub.startswith("💹"):
@@ -13190,22 +13276,30 @@ if st.session_state["nav_page"] == "tab_accts":
                                                 try:
                                                     _a, _b = _noon_stmt_analysis(tuple(_s_stores), tuple(_s_sel), (_t.get("scope") or "FBN") == "FBN", _nver)
                                                     _tt, _gg = _noon_stmt_table(_a, _b, tuple(_s_fam), float(_t["rate"] or 25), _t.get("fam_rates"))
-                                                    st.session_state["acct_ct_stmx_res"] = (_tt, _gg, _b, _s_store, _s_mon)
+                                                    _oo = _noon_stmt_orders(tuple(_s_stores), tuple(_s_sel), (_t.get("scope") or "FBN") == "FBN", tuple(_s_fam), _nver)
+                                                    st.session_state["acct_ct_stmx_res"] = (_tt, _gg, _b, _s_store, _s_mon, _oo)
                                                 except Exception as _e:
                                                     st.session_state["acct_ct_stmx_res"] = None
                                                     st.error(f"تعذّر التحليل: {_e}")
                                         _res = st.session_state.get("acct_ct_stmx_res")
                                         if _res is not None and _res[0] is not None and len(_res[0]):
-                                            _tt, _gg, _bb, _rs, _rm = _res
+                                            _tt, _gg, _bb, _rs, _rm = _res[:5]
+                                            _oo = _res[5] if len(_res) > 5 else None
                                             st.markdown(f"**ملخص بالقسم — {_rs} / دفعات {_rm}**")
                                             st.dataframe(_gg, use_container_width=True, hide_index=True)
                                             st.caption("«قبل الأثر الرجعي» = العمولة (إحالة + شحن FBN + إعانات) على نفس الأوردرات قبل تعديل نون. «بعد» = بعد كل التعديلات لحد دلوقتي. تعديل الكشف = اللي نزل في الدفعات المختارة بس.")
+                                            if _oo is not None and len(_oo):
+                                                st.markdown("**تفصيل الطلبات (طلب × دفعة)**")
+                                                st.dataframe(_oo, use_container_width=True, hide_index=True)
+                                                st.caption("«بعد كل التعديلات» إجمالي الطلب من كل الدفعات، فبيتكرر لو الطلب اتعدّل في أكتر من دفعة. اجمع «تعديل الدفعة دي» لكل دفعة لوحدها.")
                                             import io as _io2
                                             _bufx = _io2.BytesIO()
                                             with pd.ExcelWriter(_bufx, engine="openpyxl") as _wx:
                                                 _gg.to_excel(_wx, sheet_name="ملخص بالقسم", index=False)
                                                 _tt.to_excel(_wx, sheet_name="تفصيل SKU وشهر الأوردر", index=False)
                                                 _bb.to_excel(_wx, sheet_name="محتوى الكشف بالقسم", index=False)
+                                                if _oo is not None and len(_oo):
+                                                    _oo.to_excel(_wx, sheet_name="تفصيل الطلبات", index=False)
                                             st.download_button("⬇️ تحميل تحليل الدفعات (Excel)", data=_bufx.getvalue(), file_name=f"statements_{_rs}_{_rm}_{file_timestamp()}.xlsx",
                                                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_ct_stmx_dl")
                                         elif _res is not None:
