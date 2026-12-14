@@ -4893,7 +4893,7 @@ def _china_lines_table_html(lines):
 # ── 🎯 محرك القرار: مخزون المستودع + موعد الطلب من الصين | Decision engine ──
 # كله مبني على: المتوفر بالمستودع ومعدل سحب الكود (نفس أساس شارة "آمن — نفاد خلال N يوم") + تواريخ ملف الصين.
 # الإعدادات (مدة التوريد وغيرها) بتتخزن في شيت Settings وتتغير من تاب شحنات الصين.
-CHINA_CFG_DEFAULTS = {"china_lead_time_days": 60, "china_reorder_safety_days": 14, "china_cover_days": 60,
+CHINA_CFG_DEFAULTS = {"china_lead_time_days": 110, "china_reorder_safety_days": 14, "china_cover_days": 60,
                       "china_near_days": 7, "china_stale_days": 3}
 CHINA_CFG_LABELS = {
     "china_lead_time_days": "مدة توريد الصين (من يوم الطلب لحد التوفر في الرياض) — يوم",
@@ -4991,7 +4991,62 @@ def _china_decision_html(inc, sku_up, row, today):
         items.append(f"📦 {src_txt} <b>{stock:,.0f}</b> قطعة بمعدل سحب {rate:.1f} قطعة/يوم{who} — {cover_txt}")
     _lbl = {"gap": "🔴 فجوة في البيع", "order_late": "🔴 كان لازم نطلب من الصين", "order_soon": "🟠 قرب موعد الطلب",
             "need_date": "🟠 مش قادر أحكم", "safe": "🟢 آمن", "no_rate": "ℹ️ مفيش سحب مسجل"}.get(dec["state"], "")
-    return items, _china_decision_boxes(dec, today), _lbl
+    try:
+        _exp = _china_explain_html(dec, dated, sum(u["qty"] for u in undated), cfg, today, stock, rate, src, _china_wh_lookup().get(sku_up) or {}, n_sku)
+    except Exception as _e:
+        print("china explain failed ->", _e)
+        _exp = ""
+    return items, _china_decision_boxes(dec, today) + _exp, _lbl
+
+
+def _china_explain_html(dec, dated, undated_qty, cfg, today, stock, rate, src, whr, n_sku):
+    """شرح الحساب خطوة بخطوة (بيظهر جوه «📦 المخزون وموعد الطلب» لما تفتحه): من المخزون لحد الحالة (آمن / قرب / كان لازم نطلب)."""
+    F = lambda d: _china_fmt_date(d, today)
+    lead, safety, cover = cfg["china_lead_time_days"], cfg["china_reorder_safety_days"], cfg["china_cover_days"]
+    st_ = dec.get("state")
+    out = ["<div style='margin-top:10px;padding:9px 12px;border-radius:8px;background:#0f172a;border:1px dashed #475569;font-weight:400;font-size:13px;line-height:1.9;'>",
+           "<b>🧮 الحساب بالتفصيل</b>"]
+    src_txt = "المتوفر بمستودعنا للكود" if src == "wh" else "مخزون نون (مفيش مخزون مستودع مسجل للكود)"
+    out.append(f"<div>1️⃣ <b>المخزون:</b> {stock:,.0f} قطعة — {src_txt}.</div>")
+    if rate <= 0:
+        out.append("<div>2️⃣ <b>معدل السحب:</b> صفر — مفيش مبيعات مسجلة للكود في آخر 30 يوم، فمفيش حساب للنفاد ولا لموعد الطلب.</div></div>")
+        return "".join(out)
+    parts = []
+    if whr.get("asins") or whr.get("draw_noon") is not None:
+        for k, lab in (("draw_noon", "نون (بدقائق)"), ("draw_amz", "أمازون"), ("draw_ty", "تريندول")):
+            if whr.get(k) is not None:
+                parts.append(f"{lab} {whr.get(k, 0):g}")
+    out.append(f"<div>2️⃣ <b>معدل السحب:</b> {rate:.2f} قطعة/يوم" + (f" = {' + '.join(parts)}" if parts else "")
+               + f" (مبيعات آخر 30 يوم ÷ 30، لكل الـ SKUs اللي تحت نفس الكود{f' — {n_sku} منتج' if n_sku > 1 else ''}).</div>")
+    out.append(f"<div>3️⃣ <b>المخزون لوحده يكفي:</b> {stock:,.0f} ÷ {rate:.2f} = {dec['days_left']:,.0f} يوم → بيخلص يوم {F(dec['stockout'])}.</div>")
+    if dated:
+        bl = "، ".join(f"{b['qty']:,} قطعة يوم {F(b['date'])}" for b in dated[:6]) + (" …" if len(dated) > 6 else "")
+        out.append(f"<div>4️⃣ <b>شحنات الصين الجاية (بتاريخ وصول الرياض):</b> {bl}.</div>")
+    else:
+        out.append("<div>4️⃣ <b>شحنات الصين الجاية:</b> مفيش شحنة ليها تاريخ وصول للرياض.</div>")
+    if undated_qty:
+        out.append(f"<div>⚠️ فيه {undated_qty:,} قطعة جاية من غير تاريخ وصول — مش داخلة في الحساب (اكتب تاريخ الوصول أو تاريخ الطلبية في شيت الصين).</div>")
+    if st_ == "need_date":
+        out.append(f"<div>5️⃣ <b>الحكم:</b> المخزون هيخلص قبل ما يعدّي مدة التوريد + هامش التنبيه ({lead} + {safety} يوم) ومفيش تاريخ وصول لأي شحنة، فمش قادر أحكم ولازم تاريخ.</div></div>")
+        return "".join(out)
+    out.append(f"<div>5️⃣ <b>المخزون + الشحنات بيغطوا لحد:</b> {F(dec['covered'])}.</div>")
+    out.append(f"<div>6️⃣ <b>آخر موعد للطلب</b> = لحد ما بيغطوا − مدة التوريد ({lead} يوم) = {F(dec['order_by'])}.</div>")
+    lb = dec["late_by"]
+    if st_ == "gap":
+        out.append("<div>7️⃣ فيه فترة المخزون بيخلص فيها قبل ما أي شحنة توصل — ده بيغلب على موعد الطلب.</div>")
+    elif lb > 0:
+        out.append(f"<div>7️⃣ النهارده بعد آخر موعد للطلب بـ {lb} يوم.</div>")
+    else:
+        out.append(f"<div>7️⃣ فاضل {-lb} يوم على آخر موعد للطلب (هامش التنبيه {safety} يوم).</div>")
+    verdict = {"gap": f"🔴 فجوة: المخزون هيخلص يوم {F(dec.get('gap_from'))} والشحنة بتوصل بعده ({dec.get('gap_days', 0)} يوم من غير بضاعة).",
+               "order_late": "🔴 كان لازم نطلب: عدّى آخر موعد للطلب.",
+               "order_soon": f"🟠 قرب موعد الطلب: فاضل {-lb} يوم ≤ هامش التنبيه {safety} يوم.",
+               "safe": f"🟢 آمن: فاضل {-lb} يوم على آخر موعد للطلب، وده أكتر من هامش التنبيه ({safety} يوم)."}.get(st_, "")
+    out.append(f"<div>8️⃣ <b>الحكم:</b> {verdict}</div>")
+    if st_ in ("gap", "order_late", "order_soon"):
+        out.append(f"<div>🎯 <b>الكمية المقترحة:</b> {rate:.2f} × {cover} يوم = {dec['suggested']:,} قطعة.</div>")
+    out.append("<div style='opacity:.7;font-size:12px;'>الأرقام (مدة التوريد، هامش التنبيه، تغطية الكمية) من «⚙️ إعدادات التنبيهات» في تاب الصين.</div></div>")
+    return "".join(out)
 
 # ── 📝 ملخص الصين بالعربي الواضح | Plain-Arabic summary card ──
 _CH_PORTS_AR = {"JEDDAH": "جدة", "DAMMAM": "الدمام", "RIYADH": "الرياض"}
@@ -5024,7 +5079,7 @@ def _china_avail_sentence(g, today, owner=_OWN_CU, hide_missing=False):
             dated[d] = (q0 + l["_qty"], e0 or bool(l["_d"].get("eta_dest_est")))
         else:
             undated += l["_qty"]
-    est_note = f"≈ = تقديري (تاريخ وصول الميناء الفعلي + {calc.CHINA_RIYADH_LEAD_DAYS} يوم، مش تاريخ مكتوب)"
+    est_note = f"≈ = تقديري (تاريخ وصول الميناء الفعلي + {calc.CHINA_RIYADH_LEAD_DAYS} يوم، أو تاريخ الطلبية + {calc.CHINA_ORDER_TO_RIYADH_DAYS} يوم لو مفيش وصول فعلي — مش تاريخ مكتوب)"
     parts = [f"{q:,} قطعة يوم {'≈ ' if e else ''}{_china_fmt_date(d, today)}" for d, (q, e) in sorted(dated.items())]
     _tag = (f" <span style='color:#9ca3af;'>({est_note})</span>" if any(e for _, e in dated.values()) else "")
     if hide_missing:   # لسه في خطوة قبل الوصول — طبيعي ماله تاريخ رياض، منذكرش اللي بعدها
@@ -5333,31 +5388,332 @@ def _render_pl_table_impl(df, cols, cfg, plat, keys_fn, key, name_col="المن�
     return d
 
 
+def _cn_base(su):
+    return su.rsplit("-", 1)[0] if "-" in su else su
+
+
+def _cn_p_cost(su, pu):
+    """نفس دالة تكلفة «ربحية المنتجات»: بتجرّب SKU ثم SKU من غير -1 ثم Partner SKU."""
+    for _kx in (su, _cn_base(su), pu):
+        try:
+            _cv = resolve_unit_cost(_kx, None)
+        except Exception:
+            _cv = None
+        if _cv is not None:
+            return _cv
+    return None
+
+
+def _cn_noon_profit_g(d_from, d_to, vat_on, stor_on):
+    """جدول ربحية كل SKU نون للفترة — نفس حساب «💹 ربحية المنتجات» (تكلفة مثبّتة شهريًا + خصم التخزين)، لكل المتاجر."""
+    vat = calc.NOON_VAT if vat_on else 1.0
+    ver = st.session_state.get("acct_noon_ver", 0)
+
+    def _m(a, b, cf):
+        _pp, _e, _a = _noon_light_profit(None, a, b, ver)
+        return calc.acct_noon_profit_finish(_pp, cf, None, vat, True, _noon_pg_order_items)
+    g = _pl_by_month(_m, d_from, d_to,
+                     lambda ym: _cs_cost_fn(ym, lambda su, pu: [("S", su), ("S", _cn_base(su)), ("S", pu)], _cn_p_cost),
+                     _cn_p_cost, ["SKU"], lambda x: x["صافي المبيعات"])
+    if g is None or g.empty:
+        return pd.DataFrame(), vat
+    g = g.copy()
+    g["التخزين"] = 0.0
+    if stor_on and hasattr(calc, "acct_noon_storage"):
+        try:
+            sg, stt = calc.acct_noon_storage(_acct_load("Noon_Storage_API"), None, d_from, d_to, vat)
+            if stt and (stt["net"] != 0 or stt["charge"] != 0):
+                sm = sg.set_index("SKU")["الصافي"]
+                g["التخزين"] = g["SKU"].astype(str).str.strip().str.upper().map(sm).fillna(0.0)
+                g["الربح"] = g["الربح"] - g["التخزين"]
+        except Exception as e:
+            print("china tab storage failed ->", e)
+    return g, vat
+
+
+def _cn_item_row(m, g):
+    """بيجمع صفوف g اللي تخص المنتج (SKU أو SKU من غير -1 أو Partner SKU أو نفس الكود) في صف واحد."""
+    keys = {str(k).strip().upper() for k in (m.get("sku", ""), m.get("key", ""), m.get("code", "")) if k}
+    code = str(m.get("code") or "").strip().upper()
+    if g is None or g.empty:
+        return None
+    sel = []
+    for ix, r in g.iterrows():
+        su, pu = str(r["SKU"]).strip().upper(), str(r["Partner SKU"]).strip().upper()
+        if su in keys or _cn_base(su) in keys or pu in keys:
+            sel.append(ix)
+            continue
+        if code:
+            rc = (_pl_code(su) or _pl_code(_cn_base(su)) or _pl_code(pu) or "").strip().upper()
+            if rc and rc == code:
+                sel.append(ix)
+    if not sel:
+        return None
+    x = g.loc[sel]
+    out = {c: float(x[c].sum()) for c in ("مبيع", "مرتجع", "صافي الكمية", "صافي المبيعات", "_بيع", "الرسوم", "دعم",
+                                         "الصافي بعد الرسوم", "إجمالي التكلفة", "التخزين", "الربح") if c in x.columns}
+    out["تكلفة ناقصة"] = bool(x["تكلفة ناقصة"].any())
+    out["SKU"] = str(x.iloc[0]["SKU"]).strip()
+    out["Partner SKU"] = str(x.iloc[0]["Partner SKU"]).strip()
+    return out
+
+
+def _cn_img(m):
+    lm = get_links_map() or {}
+    for k in (m.get("sku", ""), _cn_base(str(m.get("sku", ""))), m.get("key", "")):
+        k = str(k or "").strip().upper()
+        if not k:
+            continue
+        v = (inv_map.get(k, {}) or {}).get("img") or lm.get(k)
+        if v:
+            return v
+    return None
+
+
+def _cn_order_pdf(items, title_note=""):
+    """PDF طلبية الصين: صورة + كود + اسم + SKU + كمية + تكلفة. items = [{img,code,name,sku,qty,cost}]. بيرجع bytes."""
+    import io as _io
+    import os as _os
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, Image as RLImage
+    font, shape = "Helvetica", (lambda t: str(t))
+    for fp in (r"C:\Windows\Fonts\tahoma.ttf", r"C:\Windows\Fonts\arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+               "/usr/share/fonts/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"):
+        if _os.path.exists(fp):
+            try:
+                pdfmetrics.registerFont(TTFont("CNFont", fp))
+                font = "CNFont"
+                break
+            except Exception:
+                continue
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        if font != "Helvetica":
+            shape = lambda t: get_display(arabic_reshaper.reshape(str(t)))
+    except Exception:
+        pass
+    ar = font != "Helvetica"
+    stl = ParagraphStyle("c", fontName=font, fontSize=8, leading=10)
+    stl_h = ParagraphStyle("h", fontName=font, fontSize=9, leading=11, textColor=colors.white)
+    stl_t = ParagraphStyle("t", fontName=font, fontSize=15, leading=19)
+
+    def _img(url):
+        if not url:
+            return ""
+        try:
+            import requests
+            from PIL import Image as PILImage
+            r = requests.get(url, timeout=6)
+            r.raise_for_status()
+            im = PILImage.open(_io.BytesIO(r.content)).convert("RGB")
+            im.thumbnail((160, 160))
+            bf = _io.BytesIO()
+            im.save(bf, "JPEG", quality=80)
+            bf.seek(0)
+            w, h = im.size
+            k = min(18 * mm / w, 18 * mm / h)
+            return RLImage(bf, width=w * k, height=h * k)
+        except Exception:
+            return ""
+    buf = _io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=10 * mm, rightMargin=10 * mm, topMargin=12 * mm, bottomMargin=12 * mm)
+    head = ["#", "Image" if not ar else shape("الصورة"), "Code" if not ar else shape("الكود"), "Product" if not ar else shape("المنتج"),
+            "SKU", "Qty" if not ar else shape("الكمية"), "Unit cost" if not ar else shape("تكلفة الوحدة"), "Total" if not ar else shape("الإجمالي")]
+    data = [[Paragraph(h, stl_h) for h in head]]
+    tq, tc = 0, 0.0
+    for n, it in enumerate(items, 1):
+        q = int(it.get("qty") or 0)
+        c = it.get("cost")
+        tot = (float(c) * q) if c is not None else None
+        tq += q
+        tc += tot or 0.0
+        data.append([str(n), _img(it.get("img")), Paragraph(str(it.get("code", "")), stl), Paragraph(shape(str(it.get("name", ""))[:90]), stl),
+                     Paragraph(str(it.get("sku", "")), stl), f"{q:,}",
+                     f"{float(c):,.2f}" if c is not None else "-", f"{tot:,.0f}" if tot is not None else "-"])
+    data.append(["", "", "", Paragraph("<b>Total</b>" if not ar else shape("الإجمالي"), stl), "", f"{tq:,}", "", f"{tc:,.0f}"])
+    t = Table(data, colWidths=[8 * mm, 22 * mm, 26 * mm, 56 * mm, 30 * mm, 14 * mm, 20 * mm, 18 * mm], repeatRows=1)
+    t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#334155")), ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+                           ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("FONTNAME", (0, 0), (-1, -1), font), ("FONTSIZE", (0, 0), (-1, -1), 8),
+                           ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor("#f8fafc")]),
+                           ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#e2e8f0"))]))
+    ttl = shape("طلبية الصين") if ar else "China Order"
+    story = [Paragraph(ttl, stl_t), Paragraph(datetime.now().strftime("%Y-%m-%d") + (("  |  " + shape(title_note)) if title_note else ""), stl), Spacer(1, 4 * mm), t]
+    doc.build(story)
+    return buf.getvalue()
+
+
 def render_china_orders_tab():
-    """تاب «طلبيات الصين»: المنتجات اللي اخترتها من الربح والخسارة + حالة شحناتها."""
+    """غلاف: التاب كله جوه fragment — تعديل سعر/كمية أو أي خانة بيحدّث التاب ده بس، مش الصفحة."""
+    try:
+        _frag = st.fragment(_render_china_orders_impl)
+    except Exception:
+        _frag = _render_china_orders_impl
+    return _frag()
+
+
+def _render_china_orders_impl():
+    """تاب «طلبيات الصين»: المنتجات اللي اخترتها من الربح والخسارة — بنفس تفاصيل الربحية + سعر تجريبي + كمية طلب + PDF."""
     st.markdown("### 🚢 طلبيات الصين")
-    st.caption("المنتجات اللي نقلتها من «الربح والخسارة». لسه موجودة هناك. من هنا تشوف كل منتج شحنته فين.")
+    st.caption("المنتجات اللي نقلتها من «الربح والخسارة». لسه موجودة هناك. من هنا تشوف ربحية كل منتج، وتجرّب سعر، وتحدد كمية الطلب وتطلع PDF. "
+               "حالة الشحنات (في البحر / في المصنع…) تحت في «التفاصيل».")
     lst = _cn_orders_load()
     if not lst:
         st.info("لسه مفيش منتجات. روح «حسابات المتاجر ← ربحية المنتجات»، اختار صفوف، ودوس «انقل لطلبيات الصين».")
         return
     today = datetime.now().date()
-    rows = []
+    # ── الفترة ──
+    c1, c2, c3 = st.columns([2, 1, 1])
+    per = c1.radio("فترة الربحية", ["آخر 30 يوم", "آخر 60 يوم", "آخر 90 يوم", "من أول السنة", "مخصص"], horizontal=True, key="cno_period", index=2)
+    vat_on = c2.checkbox("🧾 بدون ضريبة 15%", value=True, key="cno_vat", help="زي «ربحية المنتجات»: الأرقام ÷ 1.15.")
+    stor_on = c3.checkbox("🏬 اخصم التخزين", value=True, key="cno_stor")
+    if per == "مخصص":
+        dd1, dd2 = st.columns(2)
+        d_from = dd1.date_input("من", value=today - timedelta(days=90), key="cno_from")
+        d_to = dd2.date_input("إلى", value=today, key="cno_to")
+    else:
+        n = {"آخر 30 يوم": 30, "آخر 60 يوم": 60, "آخر 90 يوم": 90}.get(per)
+        d_from = (today - timedelta(days=n)) if n else datetime(today.year, 1, 1).date()
+        d_to = today
+    # ── الحساب (مرة لكل فترة/إعدادات) ──
+    sig = (str(d_from), str(d_to), bool(vat_on), bool(stor_on), st.session_state.get("acct_noon_ver", 0))
+    cache = st.session_state.get("_cno_prof")
+    if not cache or cache[0] != sig:
+        try:
+            with st.spinner("بحسب ربحية المنتجات…"):
+                g, vk = _cn_noon_profit_g(d_from, d_to, vat_on, stor_on)
+            cache = (sig, g, vk, None)
+        except Exception as e:
+            cache = (sig, pd.DataFrame(), 1.0, str(e)[:160])
+        st.session_state["_cno_prof"] = cache
+    _sg, g, vk, perr = cache
+    if perr:
+        st.warning(f"⚠️ مقدرتش أحسب الربحية: {perr}")
+    vkk = vk if (vk and vk > 1) else 1.0
+
+    rows, calc_rows = [], []
     for m in lst:
+        ks = [k for k in (m.get("sku", ""), m.get("key", "")) if k]
+        noon = "نون" in str(m.get("plat", ""))
+        a = _cn_item_row(m, g) if noon else None
+        unit_cost = None
+        try:
+            unit_cost = _cn_p_cost(str(m.get("sku", "") or m.get("key", "")).strip().upper(), "")
+        except Exception:
+            pass
+        r = {"📷": _cn_img(m), "الحالة": "⚪", "الكود": m.get("code") or m.get("key"), "المنتج": m.get("name", ""), "المنصة": m.get("plat", "")}
+        if a:
+            nq = a.get("صافي الكمية", 0)
+            r.update({"الحالة": "⚠️" if a["تكلفة ناقصة"] else ("🟢" if a["الربح"] >= 0 else "🔴"), "مبيع": int(a["مبيع"]), "مرتجع": int(a["مرتجع"]),
+                      "صافي الكمية": int(nq), "صافي المبيعات": a["صافي المبيعات"], "الرسوم": a["الرسوم"], "دعم": a["دعم"],
+                      "الصافي بعد الرسوم": a["الصافي بعد الرسوم"],
+                      "تكلفة الوحدة": (a["إجمالي التكلفة"] / nq) if nq else (float(unit_cost) if unit_cost is not None else None),
+                      "إجمالي التكلفة": a["إجمالي التكلفة"], "التخزين": a["التخزين"], "الربح": a["الربح"],
+                      "هامش %": (a["الربح"] / a["صافي المبيعات"] * 100) if a["صافي المبيعات"] else 0.0})
+        else:
+            r.update({"تكلفة الوحدة": float(unit_cost) if unit_cost is not None else None})
+        r["سعر تجريبي (شامل الضريبة)"] = m.get("price") or None
+        r["كمية الطلب"] = int(m.get("qty") or 0)
+        rows.append(r)
+        calc_rows.append(a)
+    df = pd.DataFrame(rows)
+    num = ("صافي المبيعات", "الرسوم", "دعم", "الصافي بعد الرسوم", "إجمالي التكلفة", "التخزين", "الربح")
+    cfg = {c: st.column_config.NumberColumn(c, format="%.0f") for c in num}
+    cfg["تكلفة الوحدة"] = st.column_config.NumberColumn("تكلفة الوحدة", format="%.2f")
+    cfg["هامش %"] = st.column_config.NumberColumn("هامش %", format="%.1f")
+    cfg["📷"] = st.column_config.ImageColumn("📷", width="small")
+    cfg["سعر تجريبي (شامل الضريبة)"] = st.column_config.NumberColumn("سعر تجريبي (شامل الضريبة)", min_value=0.0, step=1.0, format="%.2f",
+                                                                      help="اكتب سعر بيع وبعدين دوس «🧮 احسب» تحت.")
+    cfg["كمية الطلب"] = st.column_config.NumberColumn("كمية الطلب", min_value=0, step=1, format="%d")
+    order = ["📷", "الحالة", "الكود", "المنتج", "المنصة", "مبيع", "مرتجع", "صافي الكمية", "صافي المبيعات", "الرسوم", "دعم", "الصافي بعد الرسوم",
+             "تكلفة الوحدة", "إجمالي التكلفة", "التخزين", "الربح", "هامش %", "سعر تجريبي (شامل الضريبة)", "كمية الطلب"]
+    for c in order:
+        if c not in df.columns:
+            df[c] = None
+    st.caption(f"📅 الربحية من {d_from} إلى {d_to}" + (" · بدون ضريبة" if vkk > 1 else " · شامل الضريبة") + " · 🟢 رابح · 🔴 خاسر · ⚠️ تكلفة ناقصة · ⚪ مفيش مبيعات/مش نون")
+    disabled = [c for c in order if c not in ("سعر تجريبي (شامل الضريبة)", "كمية الطلب")]
+    ed = st.data_editor(df[order], use_container_width=True, hide_index=True, column_config=cfg, disabled=disabled,
+                        key="cno_editor_" + str(abs(hash(tuple(m["key"] for m in lst))) % 10**8))
+    prices = [None if pd.isna(v) else float(v) for v in ed["سعر تجريبي (شامل الضريبة)"]]
+    qtys = [0 if pd.isna(v) else int(v) for v in ed["كمية الطلب"]]
+    b1, b2, b3 = st.columns(3)
+    if b1.button("💾 احفظ الأسعار والكميات", key="cno_save_go"):
+        for m, pv, qv in zip(lst, prices, qtys):
+            m["price"], m["qty"] = pv, qv
+        _cn_orders_save(lst)
+        st.success("✅ اتحفظت.")
+    # ── حساب بالسعر التجريبي ──
+    if b2.button("🧮 احسب الربح بالسعر اللي كتبته", key="cno_calc_go"):
+        out = []
+        for m, a, pv, qv, rr in zip(lst, calc_rows, prices, qtys, rows):
+            if pv is None or pv <= 0:
+                continue
+            nm = str(m.get("name", ""))[:60]
+            if not a or not a.get("مبيع") or not a.get("_بيع"):
+                out.append({"المنتج": nm, "سعرك": pv, "ملاحظة": "مفيش مبيعات في الفترة — مش قادر أقدّر الرسوم"})
+                continue
+            uc = rr.get("تكلفة الوحدة")
+            if uc is None:
+                out.append({"المنتج": nm, "سعرك": pv, "ملاحظة": "تكلفة الوحدة غير مسجلة"})
+                continue
+            avg_in = a["_بيع"] * vkk / a["مبيع"]                       # متوسط سعر البيع الحالي (شامل الضريبة)
+            ratio = (a["الرسوم"] + a["دعم"]) / a["_بيع"]                # نسبة الرسوم صافي الدعم من المبيعات
+            pe = pv / vkk
+            net_u = pe * (1 + ratio)
+            prof_u = net_u - float(uc)
+            now_u = (a["الربح"] / a["صافي الكمية"]) if a["صافي الكمية"] else None
+            out.append({"النتيجة": "🟢" if prof_u >= 0 else "🔴", "المنتج": nm, "سعر البيع الحالي (متوسط)": avg_in, "سعرك": pv,
+                        "الصافي بعد الرسوم/قطعة": net_u, "تكلفة القطعة": float(uc), "الربح/قطعة بسعرك": prof_u,
+                        "هامش %": prof_u / pe * 100 if pe else 0.0, "الربح/قطعة حاليًا": now_u,
+                        "كمية الطلب": qv, "ربح كمية الطلب بسعرك": prof_u * qv if qv else None, "ملاحظة": ""})
+        st.session_state["_cno_whatif"] = out
+    wi = st.session_state.get("_cno_whatif")
+    if wi:
+        st.markdown("**🧮 النتيجة بالسعر اللي كتبته**")
+        wdf = pd.DataFrame(wi)
+        wcfg = {c: st.column_config.NumberColumn(c, format="%.2f") for c in wdf.columns if c not in ("النتيجة", "المنتج", "ملاحظة", "كمية الطلب")}
+        wcfg["هامش %"] = st.column_config.NumberColumn("هامش %", format="%.1f")
+        st.dataframe(wdf, use_container_width=True, hide_index=True, column_config=wcfg)
+        st.caption("التقدير: نسبة الرسوم (عمولة + شحن + دعم) من المبيعات في الفترة بتفضل ثابتة وبتتطبّق على السعر الجديد، والتكلفة ثابتة. "
+                   "رسوم الشحن ثابتة للقطعة في الواقع، فلو السعر بعيد عن الحالي كتير الرقم تقريبي. التخزين والإعلانات مش داخلين.")
+    # ── PDF الطلبية ──
+    if b3.button("📄 جهّز PDF الطلبية", key="cno_pdf_prep"):
+        items = []
+        for m, rr, qv in zip(lst, rows, qtys):
+            if qv and qv > 0:
+                items.append({"img": rr.get("📷"), "code": rr.get("الكود"), "name": m.get("name", ""), "sku": m.get("sku", ""), "qty": qv,
+                              "cost": rr.get("تكلفة الوحدة")})
+        if not items:
+            st.warning("اكتب كمية طلب لمنتج واحد على الأقل.")
+        else:
+            try:
+                with st.spinner("بجهّز الـ PDF…"):
+                    st.session_state["_cno_pdf"] = (_cn_order_pdf(items), len(items))
+            except ImportError:
+                st.error("محتاج مكتبات PDF: شغّل  py -m pip install reportlab pillow arabic-reshaper python-bidi  وبعدين ريستارت للتطبيق.")
+            except Exception as e:
+                st.error(f"فشل عمل الـ PDF: {str(e)[:200]}")
+    _pp = st.session_state.get("_cno_pdf")
+    if _pp:
+        st.download_button(f"⬇️ تحميل PDF الطلبية ({_pp[1]} منتج)", data=_pp[0], file_name=f"china_order_{file_timestamp()}.pdf",
+                           mime="application/pdf", key="cno_pdf_dl")
+    # ── تفاصيل الشحنات تحت ──
+    st.markdown("**التفاصيل (حالة الشحنات)**")
+    for m, r in zip(lst, rows):
         ks = [k for k in (m.get("sku", ""), m.get("key", "")) if k]
         ls = _pl_lines(ks)
         inc = [l for l in ls if l["_status"] == "incoming"]
         dated, undated = china_batches_for_lines(inc) if inc else ([], [])
         nxt = _china_fmt_date(dated[0]["date"], today) if dated else ("بدون تاريخ" if undated else "")
-        rows.append({"الكود": m.get("code") or m.get("key"), "المنتج": m.get("name", ""), "المنصة": m.get("plat", ""),
-                     "الحالة": _pl_china_short(ks) or ("مفيش شحنات" if not ls else ""), "قادم (قطعة)": sum(l["_qty"] for l in inc),
-                     "أقرب وصول للرياض": nxt, "اتضاف": m.get("added", "")})
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    st.markdown("**التفاصيل**")
-    for m, r in zip(lst, rows):
-        ks = [k for k in (m.get("sku", ""), m.get("key", "")) if k]
-        with st.expander(f"🏷️ {r['الكود']} · {r['المنتج'][:60]} — {r['الحالة']}"):
-            if _pl_lines(ks):
+        stat = _pl_china_short(ks) or ("مفيش شحنات" if not ls else "")
+        with st.expander(f"🏷️ {r['الكود']} · {str(r['المنتج'])[:60]} — {stat}"):
+            st.caption(f"قادم: {sum(l['_qty'] for l in inc):,} قطعة" + (f" · أقرب وصول للرياض: {nxt}" if nxt else "") + f" · اتضاف: {m.get('added', '')}")
+            if ls:
                 for k in ks:
                     if china_lines_for_sku(k):
                         render_china_for_sku(k)
@@ -5977,6 +6333,25 @@ def render_china_alerts_board(bundle, today):
         st.caption(f"موعد الطلب والفجوة محسوبين على المتوفر بالمستودع ومعدل سحب الكود | منتجات محللة: {n_prod}"
                    + (f" | {no_stock} كود صين بدون مخزون مستودع مسجل (مش داخلين في الحساب)" if no_stock else "")
                    + f" | مدة التوريد المستخدمة {cfg['china_lead_time_days']} يوم")
+        with st.expander("ℹ️ ازاي بيتحسب تاريخ الوصول وموعد الطلب؟ | How dates are calculated", expanded=False):
+            st.markdown(
+                f"""**1) تاريخ وصول الشحنة لمخزن الرياض** (بالترتيب، أول حاجة موجودة هي اللي بتتاخد):
+1. **«وصول متوقع للمستودع»** لو مكتوب في شيت الصين — بيعتمد عليه زي ما هو.
+2. لو مفيش، وفيه **وصول فعلي للميناء** — بنحسب وصول الميناء **+ {calc.CHINA_RIYADH_LEAD_DAYS} يوم**، ويتعلّم «≈ تقديري».
+3. لو مفيش ده ولا ده، وفيه **تاريخ الطلبية** — بنحسب تاريخ الطلبية **+ {calc.CHINA_ORDER_TO_RIYADH_DAYS} يوم** (المدة من الطلب لحد ما توصل عندنا)، ويتعلّم «≈ تقديري».
+4. لو مفيش أي تاريخ من دول، الحالة بتفضل **«🟠 مش قادر أحكم»** لحد ما حد يكتب تاريخ.
+
+**2) مدة التوريد ({cfg['china_lead_time_days']} يوم دلوقتي):** من **يوم تطلب الشحنة من الصين لحد ما تتوفر في مخزن الرياض**. بنحسب لحد امتى المخزون + الشحنات الجاية هيغطوا، وبنطرح منه مدة التوريد، فيطلع **«آخر موعد للطلب»**.
+- فات آخر موعد: **🔴 كان لازم نطلب**.
+- فاضل عليه {cfg['china_reorder_safety_days']} يوم أو أقل: **🟠 قرب موعد الطلب**.
+- أكتر من كده: **🟢 آمن**.
+
+**3) ملاحظات مهمة:**
+- مدة التوريد رقم **ثابت** بتحدده من الإعدادات تحت (الافتراضي {CHINA_CFG_DEFAULTS['china_lead_time_days']} يوم) — مش محسوب من الشحنات الفعلية. لو كان محفوظ رقم قديم (زي 60) هيفضل لحد ما يتغيّر.
+- كل ما مدة التوريد تكبر، منتجات كانت «🟢 آمن» ممكن تبقى «🟠 قرب موعد الطلب» أو «🔴». ده طبيعي لأن الطلب بقى محتاج وقت أطول قبل ما المخزون يخلص.
+- معدل السحب = مبيعات نون (بدقائق) + أمازون + تريندول للكود كله، آخر 30 يوم.
+- التواريخ التقديرية (≈) بتتحدّث لوحدها أول ما يتكتب تاريخ الوصول الفعلي."""
+            )
         with st.expander("⚙️ إعدادات التنبيهات | Alert settings", expanded=False):
             cols = st.columns(len(CHINA_CFG_DEFAULTS))
             new = {}
@@ -7518,6 +7893,33 @@ def fbn_stock_and_month(chs):
     return _stk, _mon
 
 @st.cache_data(ttl=900, show_spinner=False)
+def _minutes_units_cached(window_days, ver=0):
+    """قطع «نون مينتس» المتباعة لكل SKU في آخر window_days يوم، منتهية عند آخر يوم فيه أوردرات في الكشوف (مش النهارده)،
+    عشان كشوف دقائق بتتأخر — لو حسبنا لحد النهارده المعدل هيطلع أقل من الحقيقي. بيرجّع (dict SKU_UP→قطع، آخر يوم)."""
+    c, r = _pg_q("SELECT MAX(left(order_date::text, 10)) FROM sheet_copy.noon_minutes_api WHERE btrim(fee_name) = 'Net Proceeds'", ())
+    last = r[0][0] if r and r[0][0] else None
+    if not last:
+        return {}, None
+    end = datetime.fromisoformat(str(last)[:10]).date()
+    start = end - timedelta(days=int(window_days) - 1)
+    c, r = _pg_q("""SELECT upper(btrim(sku)), COUNT(DISTINCT item_nr)
+                    FROM sheet_copy.noon_minutes_api
+                    WHERE btrim(fee_name) = 'Net Proceeds' AND NULLIF(btrim(fee_amount), '')::numeric > 0
+                      AND left(order_date::text, 10) >= %s AND left(order_date::text, 10) <= %s
+                    GROUP BY 1""", (str(start), str(end)))
+    return {k: int(v) for k, v in r}, str(end)
+
+
+def get_minutes_units(window_days=30):
+    """واجهة لـ calc: {SKU_UP: قطع دقائق في الفترة}. أي مشكلة = {} (الحساب يكمّل من غيرها)."""
+    try:
+        return _minutes_units_cached(int(window_days), st.session_state.get("sales_pg_ver", 0))[0]
+    except Exception as e:
+        print("minutes units skipped ->", str(e)[:140])
+        return {}
+
+
+@st.cache_data(ttl=900, show_spinner=False)
 def _noon_minutes_daily(since_iso, ver=0):
     """مبيعات «نون مينتس» يوم بيوم من noon_minutes_api (تاريخ الأوردر). الوحدة = صنف اتسلّم (Net Proceeds موجب)."""
     sql = """SELECT store, btrim(sku) AS sku, MAX(btrim(partner_sku)) AS psku, MAX(title_en) AS title,
@@ -7536,6 +7938,99 @@ def _noon_minutes_daily(since_iso, ver=0):
     rt = pd.DataFrame(r2, columns=c2)
     c3, r3 = _pg_q("SELECT MAX(left(order_date::text, 10)), MAX(left(statement_date::text, 10)) FROM sheet_copy.noon_minutes_api", ())
     return d, rt, (r3[0] if r3 else (None, None))
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _minutes_acct_data(stores, d_from, d_to, ver=0):
+    """حسابات «نون مينتس» لوحدها: كشوف + مدفوعات حساب NOONINSTANT من الدفتر. (جدول الكشوف, المدفوع, عدد الأوردرات, مدى التواريخ)"""
+    st_ = list(stores) if stores else None
+    prm = (st_, st_, str(d_from) if d_from else None, str(d_from) if d_from else None, str(d_to) if d_to else None, str(d_to) if d_to else None)
+    w = ("WHERE (%s::text[] IS NULL OR store = ANY(%s::text[])) "
+         "AND (%s::text IS NULL OR left(statement_date::text, 10) >= %s::text) "
+         "AND (%s::text IS NULL OR left(statement_date::text, 10) <= %s::text)")
+    c, r = _pg_q("""SELECT btrim(statement_nr) AS "الكشف", MAX(left(statement_date::text, 10)) AS "التاريخ", MAX(store) AS "المتجر",
+                COUNT(DISTINCT order_nr) AS "أوردرات",
+                COALESCE(SUM(NULLIF(btrim(fee_amount), '')::numeric) FILTER (WHERE btrim(fee_name) = 'Net Proceeds'), 0) AS "صافي العائد",
+                COALESCE(SUM(NULLIF(btrim(fee_amount), '')::numeric) FILTER (WHERE btrim(fee_name) = 'Referral Fee'), 0) AS "العمولة",
+                COALESCE(SUM(NULLIF(btrim(fee_amount), '')::numeric) FILTER (WHERE btrim(fee_name) = 'Minutes Outbound Fee'), 0) AS "رسوم Minutes",
+                COALESCE(SUM(NULLIF(btrim(fee_amount), '')::numeric) FILTER (WHERE btrim(fee_name) = 'Minutes Coupon Discount'), 0) AS "كوبون",
+                COALESCE(SUM(NULLIF(btrim(fee_amount), '')::numeric), 0) AS "إجمالي الكشف"
+                FROM sheet_copy.noon_minutes_api """ + w + " GROUP BY btrim(statement_nr) ORDER BY 2 DESC", prm)
+    stm = pd.DataFrame(r, columns=c)
+    for col in stm.columns:
+        if col not in ("الكشف", "التاريخ", "المتجر"):
+            stm[col] = pd.to_numeric(stm[col]).astype(float if col != "أوردرات" else int)
+    paid = 0.0
+    try:
+        wf = ("WHERE (%s::text[] IS NULL OR store = ANY(%s::text[])) AND upper(contract) LIKE '%%INSTANT%%' "
+              "AND transaction_type = 'payment' "
+              "AND (%s::text IS NULL OR left(transaction_date::text, 10) >= %s::text) "
+              "AND (%s::text IS NULL OR left(transaction_date::text, 10) <= %s::text)")
+        c2, r2 = _pg_q("SELECT COALESCE(SUM(NULLIF(btrim(total), '')::numeric), 0) FROM sheet_copy.noon_finance_api " + wf, prm)
+        paid = float(r2[0][0] or 0)
+    except Exception as e:
+        print("minutes paid skipped ->", str(e)[:140])
+    c3, r3 = _pg_q("SELECT MIN(left(statement_date::text, 10)), MAX(left(statement_date::text, 10)) FROM sheet_copy.noon_minutes_api", ())
+    return stm, paid, (r3[0] if r3 else (None, None))
+
+
+def render_noon_minutes_accounts():
+    """حسابات «⚡ نون مينتس» لوحدها (مفصولة عن حساب نون العادي): كروت + كشوف + ربحية الأصناف (قبل التكلفة)."""
+    st.markdown("### ⚡ حسابات نون مينتس")
+    st.caption("من كشوف دقائق (NOONINSTANT) — حساب منفصل عن نون العادي في بوابة نون. الأرقام شاملة الضريبة زي ما نون بتكتبها. "
+               "نفس الأرقام دي داخلة كمان في كروت وربحية «نون» (علشان تطابق «المجموع» في البوابة).")
+    try:
+        c, r = _pg_q("SELECT DISTINCT store FROM sheet_copy.noon_minutes_api ORDER BY 1", ())
+        stores = [x[0] for x in r if x[0]]
+        _, _, (dmin, dmax) = _minutes_acct_data(None, None, None, st.session_state.get("acct_noon_ver", 0))
+    except Exception as e:
+        st.warning(f"مش قادر أقرا جدول دقائق (noon_minutes_api): {str(e)[:150]} — اسحب دقائق من «حسابات نون» (🛵 دقائق بس).")
+        return
+    if not stores or not dmin:
+        st.info("لسه مفيش بيانات دقائق. اسحب من «حسابات نون» بخيار 🛵 دقائق بس.")
+        return
+    a, b, c3 = st.columns([2, 1, 1])
+    pick = a.multiselect("المتجر | Store", stores, default=stores, key="acct_min_stores")
+    d0 = datetime.fromisoformat(str(dmin)[:10]).date()
+    d1 = datetime.fromisoformat(str(dmax)[:10]).date()
+    f = b.date_input("من (تاريخ الكشف)", value=d0, min_value=d0, max_value=d1, key="acct_min_from")
+    t = c3.date_input("إلى", value=d1, min_value=d0, max_value=d1, key="acct_min_to")
+    ver = st.session_state.get("acct_noon_ver", 0)
+    stm, paid, _ = _minutes_acct_data(tuple(pick) if pick else None, str(f), str(t), ver)
+    if stm.empty:
+        st.info("مفيش كشوف دقائق في الفترة دي.")
+        return
+    net, ref, outb, cpn, tot = (float(stm[x].sum()) for x in ("صافي العائد", "العمولة", "رسوم Minutes", "كوبون", "إجمالي الكشف"))
+    m = lambda v: f"{v:,.0f}"
+    r1 = st.columns(4)
+    def card(col, label, val, kind, sub=None):
+        cl = {"in": "#3d8f65", "out": "#b5605b"}.get(kind, "inherit")
+        sb = f'<div style="font-size:0.75rem;opacity:0.55;margin-top:1px">{sub}</div>' if sub else ""
+        col.markdown(f'<div style="padding:2px 0 12px 0"><div style="font-size:0.8rem;opacity:0.7">{label}</div>'
+                     f'<div style="font-size:1.4rem;font-weight:500;color:{cl};line-height:1.3">{val}</div>{sb}</div>', unsafe_allow_html=True)
+    card(r1[0], "💰 صافي العائد (بعد المرتجع)", m(net), "in", f"{int(stm['أوردرات'].sum()):,} أوردر في {len(stm)} كشف")
+    card(r1[1], "🏷️ عمولة نون", m(ref), "out")
+    card(r1[2], "🛵 رسوم Minutes الصادرة", m(outb), "out")
+    card(r1[3], "🎟️ كوبون (بيرجع لك)", m(cpn), "in")
+    r2 = st.columns(4)
+    card(r2[0], "🧾 مستحق من الكشوف", m(tot), "in" if tot >= 0 else "out")
+    card(r2[1], "🏦 اتحوّل لبنكك (حساب دقائق)", m(abs(paid)), "in", "من دفعات عقد NOONINSTANT في الدفتر")
+    card(r2[2], "⚖️ الباقي (مستحق − مدفوع)", m(tot + paid), "in" if tot + paid >= 0 else "out",
+         "من غير رصيد افتتاحي — بيبدأ من أول كشف دقائق عندنا")
+    v = st.radio("العرض", ["🧾 الكشوف", "📦 حسب الصنف (SKU)"], horizontal=True, key="acct_min_view")
+    if v.startswith("🧾"):
+        st.dataframe(stm, use_container_width=True, hide_index=True, height=420)
+        dl_btn(stm, "noon_minutes_statements", key="acct_min_stm_dl")
+    else:
+        g, _z = _noon_minutes_agg(tuple(pick) if pick else None, str(f), str(t), ver)
+        if g is None or g.empty:
+            st.info("مفيش أصناف في الفترة دي.")
+        else:
+            g = g.sort_values("الصافي بعد الرسوم", ascending=False).rename(columns={"_بيع": "مبيعات (موجب)"})
+            st.dataframe(g, use_container_width=True, hide_index=True, height=520)
+            st.caption("«الصافي بعد الرسوم» = صافي العائد − العمولة − رسوم Minutes + الكوبون، من غير تكلفة البضاعة. "
+                       "الربح بعد التكلفة بيظهر في «💹 ربحية المنتجات» جوه حساب نون (دقائق داخلة فيها).")
+            dl_btn(g, "noon_minutes_skus", key="acct_min_sku_dl")
 
 
 def render_noon_minutes_view(q, sales_dates, sales_labels):
@@ -13458,7 +13953,7 @@ if st.session_state["nav_page"] == "tab_accts":
                 _nver = st.session_state.get("acct_noon_ver", 0)
                 _nv0 = str(st.session_state.get("acct_noon_view", ""))
                 _lmeta = None
-                if _pg_enabled() and hasattr(calc, "acct_noon_brk_labels") and (_nv0 == "" or _nv0.startswith(("📊", "🧾", "📦", "📅", "💹", "🆕", "🏷️", "⏳", "🧮", "🔔", "📑", "🔎"))):
+                if _pg_enabled() and hasattr(calc, "acct_noon_brk_labels") and (_nv0 == "" or _nv0.startswith(("📊", "🧾", "📦", "📅", "💹", "🆕", "🏷️", "⏳", "🧮", "🔔", "📑", "🔎", "⚡"))):
                     # عرض «ملخص زي نون»: بيتحسب جوه PostgreSQL من غير ما نحمّل الدفتر كله (لو فشل بنرجع للطريقة القديمة)
                     try:
                         _lmeta = _noon_light_meta(_nver)
@@ -13652,9 +14147,11 @@ if st.session_state["nav_page"] == "tab_accts":
                         st.caption((f"الرصيد = المستحق (شامل الضريبة {_k['earned']:,.0f}) − المدفوع = {_bal:,.0f} " if _vk > 1 else f"الرصيد = المستحق − المدفوع = {_bal:,.0f} ") +
                                    f"({'مدفوع أكتر من المستحق في الفترة دي — غالباً رصيد من قبل 1/10' if _bal < 0 else 'لسه مستحق لك'}). "
                                    f"ملحوظة: بيان الفترة من تاريخ أول كشف تم سحبه فقط.")
-                        _sub = st.radio("العرض", ["📊 ملخص زي نون", "💹 ربحية المنتجات", "🆕 آخر أوردر", "🏷️ العمولة والتوصيل", "🧾 الكشوف والدفعات", "🧮 تسوية الكشوف والدفعات", "🔔 تعديلات رجعية", "📑 مطابقة العقود", "🔎 تحليل دفعات", "📦 حسب الصنف (SKU)", "📅 يومي", "⏳ اتسلّمت ولسه ماظهرتش", "📄 كل الصفوف"],
+                        _sub = st.radio("العرض", ["📊 ملخص زي نون", "💹 ربحية المنتجات", "🆕 آخر أوردر", "🏷️ العمولة والتوصيل", "🧾 الكشوف والدفعات", "🧮 تسوية الكشوف والدفعات", "🔔 تعديلات رجعية", "📑 مطابقة العقود", "🔎 تحليل دفعات", "📦 حسب الصنف (SKU)", "📅 يومي", "⏳ اتسلّمت ولسه ماظهرتش", "📄 كل الصفوف", "⚡ نون مينتس"],
                                         horizontal=True, key="acct_noon_view", label_visibility="collapsed")
-                        if _sub.startswith("📊"):
+                        if _sub.startswith("⚡"):
+                            render_noon_minutes_accounts()
+                        elif _sub.startswith("📊"):
                             _stm_all = _S["statements"]
                             _refs = list(_stm_all["Reference Nr"]) if not _stm_all.empty else []
                             _pick = st.multiselect("الكشوف (سيبها فاضية = كل الفترة المحددة فوق)", _refs, key="acct_noon_stm_pick",

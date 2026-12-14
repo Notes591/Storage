@@ -748,7 +748,7 @@ CHINA_CONT_COLS = ["shipment_id","container_no","seal_no","container_type","ship
                    "warehouse_arrival_actual","container_status","last_known_location","tracking_url",
                    "gross_weight_kg","total_cbm","total_cartons","total_units","customs_status","delay_reason",
                    "last_updated_at","updated_by","record_key","row_state","days_to_eta","delay_days","final_destination"]
-CHINA_DATE_FIELDS = {"planned_etd","actual_etd","eta_port","eta_destination","last_updated_at","production_ready_date",
+CHINA_DATE_FIELDS = {"order_date","planned_etd","actual_etd","eta_port","eta_destination","last_updated_at","production_ready_date",
                      "actual_load_date","port_arrival_actual","warehouse_arrival_actual"}
 CHINA_SKIP_COLS = {"days_to_eta", "delay_days"}
 CHINA_STAGES = ["Factory Confirmed", "In Production", "Production Completed", "Ready to Ship", "Allocated to Container",
@@ -775,6 +775,7 @@ _CS_RANK = {code: i for i, (code, _) in enumerate(CHINA_STATUS)}
 _CS_LABEL = dict(CHINA_STATUS)
 _CS_LOOKUP = {}
 CHINA_FLAT_COLS = [
+ ("ORDER","order_date","تاريخ الطلبية",13,"d"),
  ("ORDER","internal_order_no","رقم الطلب الداخلي NO.xxx",14,"t"),("ORDER","po_no","رقم طلب المصنع PO",16,"t"),
  ("KEY","barcode","الباركود",16,"t"),("KEY","product_image","صورة المنتج (تلقائي من الباركود)",13,"g"),
  ("KEY","shipment_id","رقم الشحنة STxxxxx",13,"t"),("KEY","container_no","رقم الحاوية",15,"t"),
@@ -815,6 +816,7 @@ CHINA_FLAT_COLS = [
 ]
 # ترتيب أعمدة شيت China الفعلي (التواريخ متجمّعة جنب بعض بترتيب الرحلة) + عناوينها عربي/صيني — لو غيّرت الترتيب في الشيت لازم يتغيّر هنا بنفس الشكل
 _CF_ORDER = [
+    "order_date",
     "internal_order_no",
     "po_no",
     "barcode",
@@ -886,6 +888,7 @@ _CF_ORDER = [
     "row_state",
 ]
 _CF_LABELS_OVERRIDE = {
+    "order_date": 'تاريخ الطلبية\n下单日期',
     "production_ready_date": 'جاهزية الإنتاج\n生产完成日期',
     "planned_etd": 'تاريخ الإبحار المتوقع\n预计开航日',
     "actual_load_date": 'تاريخ التحميل\n装柜日期',
@@ -903,10 +906,10 @@ CHINA_FLAT_COLS = [(_CF_GROUP_OVERRIDE.get(k, _cf_by_key[k][0]), k, _CF_LABELS_O
 CHINA_FLAT_KEYS = [c[1] for c in CHINA_FLAT_COLS]
 CHINA_FLAT_FORMULA_KEYS = {c[1] for c in CHINA_FLAT_COLS if c[0] == "AUTO"} | {"product_image"}   # أعمدة معادلات — الموظف مبيكتبش فيها
 CHINA_FLAT_INPUT_KEYS = [c[1] for c in CHINA_FLAT_COLS if c[1] not in CHINA_FLAT_FORMULA_KEYS]
-_CF_SHIP_ONLY = ["internal_order_no","po_no","supplier_name","buyer_company","shipment_mode","incoterm","origin_location","invoice_no",
+_CF_SHIP_ONLY = ["order_date","internal_order_no","po_no","supplier_name","buyer_company","shipment_mode","incoterm","origin_location","invoice_no",
                  "invoice_value","freight_value","currency","planned_etd","eta_destination","booking_no",
                  "container_count","final_destination"]
-_CF_SHIP_DATA = ["supplier_name","buyer_company","shipment_mode","incoterm","origin_location","invoice_no","invoice_value",
+_CF_SHIP_DATA = ["order_date","supplier_name","buyer_company","shipment_mode","incoterm","origin_location","invoice_no","invoice_value",
                  "freight_value","planned_etd","eta_destination","booking_no","container_count","order_notes"]
 _CF_CONT_ONLY = ["container_no","seal_no","container_type","vessel_name","voyage_no","port_arrival_actual","warehouse_arrival_actual",
                  "customs_status","last_known_location","delay_reason"]
@@ -1838,6 +1841,7 @@ def _china_diff(env, parsed):
                         "ثابت": len(new) - len(added) - len(changed), "عندنا ومش في الملف": len(removed)})
     return summary, details
 
+CHINA_ORDER_TO_RIYADH_DAYS = 110   # من تاريخ الطلبية لحد ما الشحنة توصل مخزن الرياض (تقدير لما مفيش تاريخ وصول مكتوب ولا وصول فعلي للميناء)
 CHINA_RIYADH_LEAD_DAYS = 12      # تقدير الأيام من وصول الميناء لوصول مخزن الرياض (لما التاريخ الفعلي مش مكتوب)
 
 def _china_enrich(line, conts, ship_by_pair, ship_by_no):
@@ -1895,9 +1899,14 @@ def _china_enrich(line, conts, ship_by_pair, ship_by_no):
     if status == "incoming" and not e["_d"]["eta_dest"]:
         # التقدير بس من تاريخ الوصول الفعلي للميناء اللي موظف الجمرك كتبه — من غيره مفيش تقدير
         _base = _china_date(e["_d"]["port_arr"])
+        _od = _china_date(shp.get("order_date", ""))
         if _base:
             e["_d"]["eta_dest"] = (_base + timedelta(days=CHINA_RIYADH_LEAD_DAYS)).strftime("%Y-%m-%d")
             e["_d"]["eta_dest_est"] = True
+        elif _od:                # مفيش وصول فعلي للميناء: تاريخ الطلبية + 110 يوم (تقدير)
+            e["_d"]["eta_dest"] = (_od + timedelta(days=CHINA_ORDER_TO_RIYADH_DAYS)).strftime("%Y-%m-%d")
+            e["_d"]["eta_dest_est"] = True
+            e["_d"]["eta_dest_basis"] = "order"
     e["_upd"] = ctr.get("last_updated_at") or line.get("last_updated_at", "")
     e["_upd_by"] = ctr.get("updated_by") or line.get("updated_by", "")
     e["_qty"] = _china_int(line.get("total_qty", ""))
@@ -3456,6 +3465,10 @@ def compute_warehouse_stockout_rows(env):
         _cn_by_code, _cn_cfg = {}, None
     _today_wh = datetime.now().date()
 
+    try:
+        _min_units_wh = env.get_minutes_units(30) or {}
+    except Exception:
+        _min_units_wh = {}
     rows = []
     for code, qty_str in stock_map_wh.items():
         try:
@@ -3466,6 +3479,7 @@ def compute_warehouse_stockout_rows(env):
         skus = reverse_map_wh.get(code, [])
         asins = reverse_map_amz_wh.get(code, [])
         total_sold_noon = sum(sum(multi_counts_wh.get(sku_up, {}).values()) for sku_up in skus)
+        total_sold_noon += sum(_min_units_wh.get(str(sku_up).upper(), 0) * (window_days / 30.0) for sku_up in skus)   # «نون مينتس» (من مخزون FBN) — آخر 30 يوم مضروبة في نسبة النافذة
         total_sold_amz  = sum(sum(multi_counts_amz_wh.get(asin_up, {}).values()) for asin_up in asins)
         total_sold_ty = sum(sum(multi_counts_ty_wh.get(sku_up, {}).values()) for sku_up in skus)
         total_sold = total_sold_noon + total_sold_amz + total_sold_ty
@@ -3985,6 +3999,10 @@ def _t14_build_rows(env, kind, sales_dates, sales_display_days):
     else:
         multi_counts_t14 = build_daily_orders_counts_fbb(env, sales_dates)
         prices_map_t14   = build_daily_orders_prices_fbb(env, sales_dates)
+    try:
+        _min_units_t14 = env.get_minutes_units(30) if kind == "fbn" else {}
+    except Exception:
+        _min_units_t14 = {}
     rows = []
     for sku_up, info in env.inv_map.items():
         stock       = info.get("total_stock", 0)
@@ -3996,6 +4014,8 @@ def _t14_build_rows(env, kind, sales_dates, sales_display_days):
         total_recent = sum(day_counts.get(d, 0) for d in sales_dates)
         avg_daily_t14 = (total_recent / sales_display_days) if sales_display_days > 0 else (sales_month / 30 if sales_month > 0 else 0)
         effective_avg_t14 = avg_daily_t14 if avg_daily_t14 > 0 else (sales_month / 30 if sales_month > 0 else 0)
+        if kind == "fbn":        # «نون مينتس» بتسحب من مخزون FBN → بتتضاف على معدل السحب (متوسط 30 يوم لحد آخر كشف)
+            effective_avg_t14 += _min_units_t14.get(str(sku_up).upper(), 0) / 30.0
         days_to_stockout_t14 = round(stock / effective_avg_t14) if effective_avg_t14 > 0 else 9999
         rows.append({
             "sku": sku_disp, "sku_up": sku_up,
