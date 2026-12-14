@@ -5800,7 +5800,8 @@ def _render_china_orders_impl():
     rows, calc_rows, vkk, items, hid = [], [], 1.0, [], []
     if True:
         sig = (kind, str(d_from), str(d_to), bool(vat_on), bool(stor_on), st.session_state.get("acct_noon_ver", 0), bool(st.session_state.get("acct_cs_use", True)))
-        cache = st.session_state.get("_cno_prof", {}).get(kind)
+        _pc = st.session_state.get("_cno_prof2")
+        cache = _pc.get(kind) if isinstance(_pc, dict) else None
         if not cache or cache[0] != sig:
             try:
                 with st.spinner("بحسب ربحية المنتجات…"):
@@ -5808,14 +5809,16 @@ def _render_china_orders_impl():
                 cache = (sig, g, vk, note)
             except Exception as e:
                 cache = (sig, pd.DataFrame(), 1.0, f"مقدرتش أحسب الربحية: {str(e)[:160]}")
-            st.session_state.setdefault("_cno_prof", {})[kind] = cache
+            if not isinstance(st.session_state.get("_cno_prof2"), dict):
+                st.session_state["_cno_prof2"] = {}
+            st.session_state["_cno_prof2"][kind] = cache
         _sg, g, vk, note = cache
         items, hid = _cn_items_from_g(kind, g, lst)
         if note:
             st.warning(f"⚠️ {note}")
         vkk = vk if (vk and vk > 1) else 1.0
-        scn = bool(st.session_state.get("_cno_scn", {}).get(kind))
-        vals = st.session_state.get("_cno_vals", {})
+        scn = bool(st.session_state.get("_cno_scn2", {}).get(kind))
+        vals = st.session_state.get("_cno_vals2", {})
         for m in items:
             a = _cn_item_row(m, g, kind)
             pv0 = (vals.get(m["key"]) or (m.get("price"), m.get("qty")))
@@ -5873,17 +5876,17 @@ def _render_china_orders_impl():
         disabled = [c for c in cols if c not in (_CN_P, _CN_Q)]
         ed = st.data_editor(df[cols], use_container_width=True, hide_index=True, column_config=cfg, disabled=disabled,
                             key=f"cno_ed_{kind}_{abs(hash(tuple(m['key'] for m in items))) % 10**8}")
-        vals = st.session_state.setdefault("_cno_vals", {})
+        vals = st.session_state.setdefault("_cno_vals2", {})
         for m, pv, qv in zip(items, ed[_CN_P], ed[_CN_Q]):
             vals[m["key"]] = (None if pd.isna(pv) else float(pv), 0 if pd.isna(qv) else int(qv))
         b1, b2, b3 = st.columns(3)
         if not scn:
             if b1.button("🧪 اعرض الأرقام بالتكلفة دي", key=f"cno_scn_on_{kind}", help="بيحسب الربح بتكلفة الوحدة اللي كتبتها — عرض مؤقت."):
-                st.session_state.setdefault("_cno_scn", {})[kind] = True
+                st.session_state.setdefault("_cno_scn2", {})[kind] = True
                 st.rerun(scope="fragment")
         else:
             if b1.button("↩️ رجّع الأرقام الفعلية", key=f"cno_scn_off_{kind}"):
-                st.session_state.setdefault("_cno_scn", {})[kind] = False
+                st.session_state.setdefault("_cno_scn2", {})[kind] = False
                 st.rerun(scope="fragment")
         if b2.button("💾 احفظ الأسعار والكميات", key="cno_save_go"):
             for m in items:
@@ -5911,7 +5914,7 @@ def _render_china_orders_impl():
     else:
         st.info(f"مفيش منتجات {_CN_LABEL[kind]} في طلبيات الصين لسه.")
     # ── PDF + إكسيل الطلبية (كل المنصات): صورة + كود + كمية، وليها رقم طلبية ──
-    vals = st.session_state.get("_cno_vals", {})
+    vals = st.session_state.get("_cno_vals2", {})
     try:
         _seq = int(load_settings().get("china_order_seq", "0") or 0)
     except Exception:
@@ -5935,14 +5938,14 @@ def _render_china_orders_impl():
         else:
             try:
                 with st.spinner("بجهّز الـ PDF والإكسيل…"):
-                    st.session_state["_cno_pdf"] = (_cn_order_pdf(pitems, "No. " + ono), _cn_order_xlsx(pitems, ono), len(pitems), ono)
+                    st.session_state["_cno_pdf2"] = (_cn_order_pdf(pitems, "No. " + ono), _cn_order_xlsx(pitems, ono), len(pitems), ono)
                 if ono == _auto:
                     save_setting("china_order_seq", str(_seq + 1))
             except ImportError:
                 st.error("محتاج مكتبات PDF: شغّل  py -m pip install reportlab pillow arabic-reshaper python-bidi openpyxl  وبعدين ريستارت للتطبيق.")
             except Exception as e:
                 st.error(f"فشل عمل الملفات: {str(e)[:200]}")
-    _pp = st.session_state.get("_cno_pdf")
+    _pp = st.session_state.get("_cno_pdf2")
     if _pp:
         d1, d2 = st.columns(2)
         _fn = "".join(ch for ch in _pp[3] if ch.isalnum() or ch in "-_") or "order"
