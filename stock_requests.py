@@ -4523,6 +4523,7 @@ def get_china_flat_ws():
             time.sleep(1 * (2 ** attempt))
     if ws is None:
         raise last
+    _lay_fail = False
     if created:
         try:
             _china_format_flat(ws)
@@ -4545,6 +4546,7 @@ def get_china_flat_ws():
         st.session_state["china_flash"] = ("✅ تم إنشاء شيت China في Google Sheet" + (f" ونقل {moved} صف من البيانات القديمة له." if moved else ".")
                                            + " الموظف تقدر تعدّل فيه مباشرة.")
     elif _china_layout_outdated(ws):
+        _lay_fail = True
         try:
             old_rows = _china_read_flat(ws.get_all_values())
             try:                                   # بقايا محاولة تحديث سابقة وقفت في النص — الشيت الأصلي لسه سليم فنمسحها ونبدأ من جديد
@@ -4563,10 +4565,11 @@ def get_china_flat_ws():
                 ws.update_title(CHINA_FLAT_TAB)    # لو التسمية فشلت نرجّع الأصلي مكانه عشان ما نفقدش شيت China
                 raise
             ws = tmp
+            _lay_fail = False
             st.session_state["china_flash"] = (f"✅ اتحدّث ترتيب أعمدة شيت China (رقم الشحنة ورقم الحاوية بعد الصورة وبقوا في الجزء المتثبت) ونقل {len(old_rows)} صف. "
                                                "النسخة القديمة اتحفظت كتاب باسم China_backup_… ومسموح تمسحها بعد ما تتأكد.")
         except Exception as e:
-            st.warning(f"⚠️ تحديث ترتيب أعمدة شيت China فشل: {e}")
+            st.warning(f"⚠️ تحديث ترتيب أعمدة شيت China فشل: {e} — لو الرسالة عن حد الخلايا (20 مليون): امسح النسخ القديمة من «🧹 تنضيف نسخ China» تحت وبعدين دوس «🔄 حدّث من الشيت».")
     elif not getattr(ws, "frozen_row_count", 0):
         try:
             _china_format_flat(ws)
@@ -4581,8 +4584,9 @@ def get_china_flat_ws():
     except Exception as e:
         st.warning(f"⚠️ مقدرتش أتأكد من معادلات الصورة/المطلوب دلوقتي: {e}")
     else:
-        _done["ok"] = True
-        _done["keys"] = tuple(CHINA_FLAT_KEYS)
+        if not _lay_fail:
+            _done["ok"] = True
+            _done["keys"] = tuple(CHINA_FLAT_KEYS)
     st.session_state["china_flat_ws"] = ws
     if not _done.get("seed_checked"):
         _done["seed_checked"] = True
@@ -6739,6 +6743,7 @@ def render_china_tab():
     with _cb2:
         if st.button("🔄 حدّث من الشيت | Refresh", key="china_refresh_flat", use_container_width=True):
             st.session_state["china_flat_ts"] = 0
+            st.session_state.pop("china_flat_ws", None)
             st.session_state.pop("china_bundle", None)
             st.session_state.pop("china_bundle_src", None)
             st.rerun()
