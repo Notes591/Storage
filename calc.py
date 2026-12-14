@@ -888,7 +888,7 @@ _CF_ORDER = [
     "row_state",
 ]
 _CF_LABELS_OVERRIDE = {
-    "order_date": 'تاريخ الطلبية\n下单日期',
+    "order_date": 'تاريخ الطلبية\nOrder Date\n下单日期',
     "production_ready_date": 'جاهزية الإنتاج\n生产完成日期',
     "planned_etd": 'تاريخ الإبحار المتوقع\n预计开航日',
     "actual_load_date": 'تاريخ التحميل\n装柜日期',
