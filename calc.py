@@ -6174,26 +6174,32 @@ def acct_noon_recon(fin):
         rows = []
         for _, s in sts.iterrows():
             rows.append(dict(ref=s["Reference Nr"], d=s["d"], v=float(s["v"]), bank=0.0, tr=0.0, pd=None, rem=float(s["v"]), exact=False, note="", n_pay=0))
-        # ── المرحلة 1: مطابقة مباشرة ──
-        for r in rows:
-            best = None
-            for p in pays:
-                if p["used"] or p["d"] < r["d"]:
+        # ── المرحلة 1: مطابقة مباشرة (الدفعة لازم تكون بعد الكشف بحد أقصى MAX_LAG1 يوم، عشان دفعة 2026 ماتتربطش بكشف 2025 بالصدفة) ──
+        #    مرحلة أ: دفعة واحدة بنفس المبلغ.  مرحلة ب: الباقي، ومعاها لحد 3 تحويلات رصيد.
+        MAX_LAG1 = 45
+        for use_tr in (False, True):
+            for r in rows:
+                if r["exact"]:
                     continue
-                free = [b for b in bts if not b["used"]]
-                for n in range(0, min(len(free), 3) + 1):
-                    for sub in combinations(free, n):
-                        tot = p["v"] + sum(b["v"] for b in sub)
-                        diff = tot - r["v"]
-                        tol = max(2.0, abs(r["v"]) * 0.001)
-                        if abs(diff) <= tol and (best is None or abs(diff) < abs(best[2])):
-                            best = (p, sub, diff)
-            if best:
-                p, sub, diff = best
-                p["used"] = True
-                for b in sub:
-                    b["used"] = True
-                r.update(bank=p["v"], tr=sum(b["v"] for b in sub), pd=p["d"], rem=0.0, exact=True, diff=diff)
+                best = None
+                free = [b for b in bts if not b["used"]] if use_tr else []
+                for p in pays:
+                    gap = (p["d"] - r["d"]).days
+                    if p["used"] or gap < 0 or gap > MAX_LAG1:
+                        continue
+                    for n in range(0, min(len(free), 3) + 1):
+                        for sub in combinations(free, n):
+                            tot = p["v"] + sum(b["v"] for b in sub)
+                            diff = tot - r["v"]
+                            tol = max(2.0, abs(r["v"]) * 0.001)
+                            if abs(diff) <= tol and (best is None or abs(diff) < abs(best[2])):
+                                best = (p, sub, diff)
+                if best:
+                    p, sub, diff = best
+                    p["used"] = True
+                    for b in sub:
+                        b["used"] = True
+                    r.update(bank=p["v"], tr=sum(b["v"] for b in sub), pd=p["d"], rem=0.0, exact=True, diff=diff)
         # ── المرحلة 2أ: الكشف السالب (خصم رجعي مثلاً) بيتخصم من الكشوف اللي بعده بدل ما يستنى دفعة ──
         debts = []
         for r in rows:
