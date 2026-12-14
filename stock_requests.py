@@ -2970,6 +2970,7 @@ TAB_LOCK_OPTIONS = [
     ("tab9",      "📊 المخزون | Inventory"),
     ("tab_wh",    "🏭 مخزون المستودع | Warehouse Stockout"),
     ("tab_china", "🚢 شحنات الصين | China Shipments"),
+    ("tab_china_orders", "📌 طلبيات الصين | China Orders"),
     ("tab_contracts", "📑 العقود | Contracts"),
     ("tab10",     "🔴 مراجعة المخزون | Stock Review"),
     ("tab11",     "🗂️ منتهية | Expired"),
@@ -5134,6 +5135,326 @@ def render_china_for_sku(sku_up, row=None):
             st.caption("موعد الطلب والفجوة محسوبين على المتوفر بالمستودع ومعدل سحب الكود (نفس أساس شارة النفاد) + تواريخ ملف الصين.")
     except Exception as e:
         st.caption(f"⚠️ تعذر عرض بيانات الصين لهذا الـ SKU: {e}")
+
+# ══ ربحية المنتجات: عمود التكويد + حالة شحنات الصين + نقل منتجات لتاب «طلبيات الصين» ══
+# القائمة بتتخزن في Settings (المفتاح china_orders_list) — النقل مجرد «علامة»، والمنتج بيفضل في الربح والخسارة زي ما هو.
+_CN_ORD_KEY = "china_orders_list"
+
+def _cn_orders_load():
+    import json as _json
+    try:
+        v = _json.loads(load_settings().get(_CN_ORD_KEY, "") or "[]")
+        return [x for x in v if isinstance(x, dict) and x.get("key")] if isinstance(v, list) else []
+    except Exception:
+        return []
+
+def _cn_orders_save(lst):
+    import json as _json
+    save_setting(_CN_ORD_KEY, _json.dumps(lst, ensure_ascii=False))
+
+def _pl_code(k):
+    try:
+        return get_tacweed_map().get(k, "") or get_tacweed_amazon_map().get(k, "") or ""
+    except Exception:
+        return ""
+
+def _pl_lines(ks):
+    for k in ks:
+        try:
+            ls = china_lines_for_sku(k)
+        except Exception:
+            ls = []
+        if ls:
+            return ls
+    return []
+
+def _pl_china_short(ks):
+    """سطر قصير: الكمية القادمة من الصين وفين هي (في المصنع / في البحر / ميناء وتخليص)."""
+    ls = _pl_lines(ks)
+    if not ls:
+        return ""
+    inc = [l for l in ls if l["_status"] == "incoming"]
+    if not inc:
+        return "✅ وصلت" if any(l["_status"] == "received" for l in ls) else ""
+    g = {}
+    for l in inc:
+        n = _china_group(l["_idx"])
+        g[n] = g.get(n, 0) + l["_qty"]
+    return "🚢 " + " | ".join(f"{n}: {q:,}" for n, q in g.items())
+
+def render_pl_table(df, cols, cfg, plat, keys_fn, key, name_col="المنتج"):
+    """جدول الربح والخسارة + عمود التكويد وحالة الصين. دوس على صف (أو أكتر) تشوف شحنات الصين بتاعته، وتقدر تنقله لتاب «طلبيات الصين» (بيفضل موجود هنا)."""
+    moved = {m["key"] for m in _cn_orders_load()}
+    codes, shorts, flags, rkeys = [], [], [], []
+    for _, r in df.iterrows():
+        ks = []
+        for k in keys_fn(r):
+            k = str(k or "").strip().upper()
+            if k and k not in ks:
+                ks.append(k)
+        code = next((c for c in (_pl_code(k) for k in ks) if c), "")
+        rk = code or (ks[0] if ks else "")
+        codes.append(code)
+        shorts.append(_pl_china_short(ks))
+        flags.append("📌 في طلبيات الصين" if rk and rk in moved else "")
+        rkeys.append(rk)
+    d = df.assign(**{"🏷️ كود": codes, "🚢 الصين": shorts, "📌": flags}).reset_index(drop=True)
+    show = list(cols)
+    at = show.index(name_col) + 1 if name_col in show else len(show)
+    show[at:at] = ["🏷️ كود", "🚢 الصين", "📌"]
+    cfg = dict(cfg)
+    cfg["🏷️ كود"] = st.column_config.TextColumn("🏷️ كود")
+    cfg["🚢 الصين"] = st.column_config.TextColumn("🚢 الصين")
+    cfg["📌"] = st.column_config.TextColumn("📌")
+    sel = []
+    try:
+        ev = st.dataframe(d[show], use_container_width=True, hide_index=True, column_config=cfg,
+                          on_select="rerun", selection_mode="multi-row", key=key)
+        sel = [i for i in list(ev.selection.rows) if i < len(d)]
+    except Exception:
+        st.dataframe(d[show], use_container_width=True, hide_index=True, column_config=cfg)
+    if not sel:
+        st.caption("👆 دوس على صف (أو أكتر) تشوف شحنات الصين بتاعة الكود (في المصنع ولا في البحر ولا فين)، وتقدر تنقل المحدد لتاب «🚢 طلبيات الصين».")
+        return d
+    st.markdown(f"**المحدد: {len(sel)} منتج**")
+    for i in sel[:8]:
+        r = d.iloc[i]
+        ks = [k for k in (str(x or "").strip().upper() for x in keys_fn(r)) if k]
+        with st.expander(f"🏷️ {r['🏷️ كود'] or '— بدون كود —'} · {str(r.get(name_col, ''))[:70]}", expanded=len(sel) <= 2):
+            if not r["🏷️ كود"]:
+                st.warning("المنتج ده مالوش كود في تاب التكويد، فمش هيتربط بشحنات الصين.")
+            ls = _pl_lines(ks)
+            if not ls:
+                st.info("مفيش شحنات صين مربوطة بالكود ده.")
+            else:
+                for k in ks:
+                    if china_lines_for_sku(k):
+                        render_china_for_sku(k)
+                        break
+    if len(sel) > 8:
+        st.caption(f"اتعرض أول 8 بس من {len(sel)}.")
+    _b1, _b2 = st.columns(2)
+    if _b1.button(f"🚢 انقل المحدد ({len(sel)}) لطلبيات الصين", key=key + "_mv"):
+        cur = _cn_orders_load()
+        have = {m["key"] for m in cur}
+        add = 0
+        for i in sel:
+            if rkeys[i] and rkeys[i] not in have:
+                r = d.iloc[i]
+                cur.append({"key": rkeys[i], "code": codes[i], "name": str(r.get(name_col, ""))[:80], "plat": plat,
+                            "sku": next((k for k in (str(x or "").strip().upper() for x in keys_fn(r)) if k), ""),
+                            "added": datetime.now().strftime("%Y-%m-%d")})
+                have.add(rkeys[i])
+                add += 1
+        _cn_orders_save(cur)
+        st.success(f"✅ اتنقل {add} منتج لتاب «طلبيات الصين» (وفضلوا موجودين هنا).")
+        st.rerun()
+    if _b2.button(f"↩️ شيل المحدد ({len(sel)}) من طلبيات الصين", key=key + "_rm"):
+        rm = {rkeys[i] for i in sel}
+        _cn_orders_save([m for m in _cn_orders_load() if m["key"] not in rm])
+        st.success("اتشال من طلبيات الصين (لسه موجود في الربح والخسارة).")
+        st.rerun()
+    return d
+
+
+def render_china_orders_tab():
+    """تاب «طلبيات الصين»: المنتجات اللي اخترتها من الربح والخسارة + حالة شحناتها."""
+    st.markdown("### 🚢 طلبيات الصين")
+    st.caption("المنتجات اللي نقلتها من «الربح والخسارة». لسه موجودة هناك. من هنا تشوف كل منتج شحنته فين.")
+    lst = _cn_orders_load()
+    if not lst:
+        st.info("لسه مفيش منتجات. روح «حسابات المتاجر ← ربحية المنتجات»، اختار صفوف، ودوس «انقل لطلبيات الصين».")
+        return
+    today = datetime.now().date()
+    rows = []
+    for m in lst:
+        ks = [k for k in (m.get("sku", ""), m.get("key", "")) if k]
+        ls = _pl_lines(ks)
+        inc = [l for l in ls if l["_status"] == "incoming"]
+        dated, undated = china_batches_for_lines(inc) if inc else ([], [])
+        nxt = _china_fmt_date(dated[0]["date"], today) if dated else ("بدون تاريخ" if undated else "")
+        rows.append({"الكود": m.get("code") or m.get("key"), "المنتج": m.get("name", ""), "المنصة": m.get("plat", ""),
+                     "الحالة": _pl_china_short(ks) or ("مفيش شحنات" if not ls else ""), "قادم (قطعة)": sum(l["_qty"] for l in inc),
+                     "أقرب وصول للرياض": nxt, "اتضاف": m.get("added", "")})
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.markdown("**التفاصيل**")
+    for m, r in zip(lst, rows):
+        ks = [k for k in (m.get("sku", ""), m.get("key", "")) if k]
+        with st.expander(f"🏷️ {r['الكود']} · {r['المنتج'][:60]} — {r['الحالة']}"):
+            if _pl_lines(ks):
+                for k in ks:
+                    if china_lines_for_sku(k):
+                        render_china_for_sku(k)
+                        break
+            else:
+                st.info("مفيش شحنات صين مربوطة بالكود ده.")
+            if st.button("↩️ شيله من القائمة", key=f"cno_rm_{m['key']}"):
+                _cn_orders_save([x for x in lst if x["key"] != m["key"]])
+                st.rerun()
+
+
+# ══ تثبيت التكلفة آخر كل شهر ══
+# كل شهر ليه تاب في الشيت اسمه CostSnap_YYYY-MM فيه تكلفة كل SKU نون وكل ASIN أمازون وقت التثبيت.
+# التثبيت بيتحدّث مرة في اليوم (أول مرة تفتح فيها حسابات المتاجر) لحد آخر يوم في الشهر، وبعدها الشهر بيتقفل ومحدش بيلمسه.
+# يعني الشهر بياخد تكلفة آخر يوم اتفتح فيه التطبيق. وبعد كده أي تغيير في التكلفة ما يأثرش على الشهور اللي فاتت.
+_CS_PREFIX = "CostSnap_"
+_CS_HDR = ["Month", "Kind", "Key", "Cost", "Saved"]
+
+def _cs_now_rows(ym):
+    rows = []
+    try:
+        for sku in get_tacweed_data():
+            c = get_sku_cost(sku)
+            if c is not None:
+                rows.append([ym, "S", str(sku).strip().upper(), f"{float(c):.4f}"])
+    except Exception as e:
+        print("cost snapshot (sku) failed ->", e)
+    try:
+        for asin in get_tacweed_amazon_data():
+            c = get_asin_cost(asin)
+            if c is not None:
+                rows.append([ym, "A", str(asin).strip().upper(), f"{float(c):.4f}"])
+    except Exception as e:
+        print("cost snapshot (asin) failed ->", e)
+    return rows
+
+def cost_snapshot_refresh(force=False):
+    """يحدّث تثبيت الشهر الحالي بس. بيرجع رسالة قصيرة أو None لو مفيش حاجة اتعملت."""
+    today_s = datetime.now().strftime("%Y-%m-%d")
+    if not force and st.session_state.get("_cs_done") == today_s:
+        return None
+    ym = datetime.now().strftime("%Y-%m")
+    rows = _cs_now_rows(ym)
+    if not rows:
+        return "مفيش تكاليف في تاب التكويد — ما اتثبّتش حاجة."
+    ws = _ws_once(_CS_PREFIX + ym, _CS_HDR)
+    cur = get_cached(ws, force=True)
+
+    def _f(v):
+        try:
+            return round(float(str(v).replace(",", "")), 4)
+        except Exception:
+            return None
+    old = {(r[1], r[2]): _f(r[3]) for r in cur[1:] if len(r) >= 4}
+    new = {(r[1], r[2]): _f(r[3]) for r in rows}
+    st.session_state["_cs_done"] = today_s
+    st.session_state.pop("_cs_months", None)
+    st.session_state.pop(f"_csm_{ym}", None)
+    if old == new:
+        return None
+    if len(cur) > 1 and not safe_delete_all(ws):
+        return "⚠️ ما قدرتش أمسح التثبيت القديم للشهر ده — جرّب تاني."
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    ok = True
+    for i in range(0, len(rows), 2000):
+        ok = safe_batch_append(ws, [r + [stamp] for r in rows[i:i + 2000]]) and ok
+    clear_cache(ws)
+    return (f"🧊 اتثبّتت تكلفة {ym}: {len(rows):,} منتج" if ok else "⚠️ التثبيت اتكتب ناقص — اضغط «ثبّت دلوقتي» تاني.")
+
+def _cs_months():
+    """الشهور اللي ليها تثبيت (YYYY-MM)."""
+    v = st.session_state.get("_cs_months")
+    if v is not None:
+        return v
+    try:
+        v = sorted(w.title[len(_CS_PREFIX):] for w in ss.worksheets() if w.title.startswith(_CS_PREFIX))
+    except Exception:
+        v = []
+    st.session_state["_cs_months"] = v
+    return v
+
+def _cs_map(ym):
+    k = f"_csm_{ym}"
+    if k in st.session_state:
+        return st.session_state[k]
+    m = {"S": {}, "A": {}}
+    try:
+        for r in get_cached(_ws_once(_CS_PREFIX + ym, _CS_HDR))[1:]:
+            if len(r) >= 4 and r[1] in m:
+                try:
+                    m[r[1]][str(r[2]).strip().upper()] = float(str(r[3]).replace(",", ""))
+                except Exception:
+                    pass
+    except Exception as e:
+        print("cost snapshot read failed ->", e)
+    st.session_state[k] = m
+    return m
+
+def _cs_cost_fn(ym, keys_fn, fallback):
+    """دالة تكلفة للشهر ده: بتدوّر في المثبّت الأول، ولو المنتج مش فيه (منتج جديد) بترجع للتكلفة الحالية."""
+    m = _cs_map(ym)
+
+    def f(*a):
+        for kind, key in keys_fn(*a):
+            v = m[kind].get(str(key).strip().upper())
+            if v is not None:
+                return v
+        return fallback(*a)
+    return f
+
+def _pl_merge(frames, keycols, base_fn):
+    df = pd.concat(frames, ignore_index=True)
+    skip = set(keycols) | {"تكلفة الوحدة", "هامش %"}
+    agg = {}
+    for c in df.columns:
+        if c in skip:
+            continue
+        if df[c].dtype == bool:
+            agg[c] = "max"
+        elif pd.api.types.is_numeric_dtype(df[c]):
+            agg[c] = "sum"
+        else:
+            agg[c] = "first"
+    uc = df.groupby(keycols, sort=False)["تكلفة الوحدة"].max()
+    g = df.groupby(keycols, as_index=False, sort=False).agg(agg)
+    q = g["صافي الكمية"]
+    unit = (g["إجمالي التكلفة"] / q.where(q != 0))
+    key_idx = pd.MultiIndex.from_frame(g[keycols]) if len(keycols) > 1 else pd.Index(g[keycols[0]])
+    g["تكلفة الوحدة"] = unit.fillna(pd.Series(uc.reindex(key_idx).values, index=g.index)).fillna(0.0)
+    base = base_fn(g)
+    g["هامش %"] = (g["الربح"] / base.where(base != 0)).fillna(0) * 100
+    return g.sort_values(["صافي الكمية", "الربح"], ascending=False).reset_index(drop=True)
+
+def _pl_by_month(compute, d_from, d_to, mk_cost, default_cost, keycols, base_fn):
+    """يحسب الربحية شهر شهر بتكلفة كل شهر المثبّتة (لو الشهر ليه تثبيت)، ويجمعهم. لو مفيش تثبيت للفترة، بيحسب مرة واحدة زي الأول."""
+    months = _cs_months() if st.session_state.get("acct_cs_use", True) else []
+    if not months or not d_from or not d_to:
+        return compute(d_from, d_to, default_cost)
+    spans, cur = [], datetime(d_from.year, d_from.month, 1).date()
+    while cur <= d_to:
+        nxt = datetime(cur.year + (cur.month == 12), cur.month % 12 + 1, 1).date()
+        spans.append((cur.strftime("%Y-%m"), max(d_from, cur), min(d_to, nxt - timedelta(days=1))))
+        cur = nxt
+    if not any(ym in months for ym, _a, _b in spans):
+        return compute(d_from, d_to, default_cost)
+    frames = []
+    for ym, a, b in spans:
+        f = compute(a, b, mk_cost(ym) if ym in months else default_cost)
+        if f is not None and not f.empty:
+            frames.append(f)
+    if not frames:
+        return compute(d_from, d_to, default_cost)
+    return _pl_merge(frames, keycols, base_fn)
+
+def render_cost_freeze_box():
+    """صندوق صغير فوق حسابات المتاجر: تثبيت التكلفة الشهرية."""
+    try:
+        msg = cost_snapshot_refresh()
+    except Exception as e:
+        msg = f"⚠️ تثبيت التكلفة: {e}"
+    ms = _cs_months()
+    with st.expander(f"🧊 تثبيت التكلفة الشهرية — {len(ms)} شهر مثبّت", expanded=False):
+        st.checkbox("استخدم التكلفة المثبّتة لكل شهر في الربح والخسارة", value=True, key="acct_cs_use",
+                    help="الشهر اللي ليه تثبيت بيتحسب بتكلفته وقت التثبيت، حتى لو التكلفة اتغيّرت بعد كده. الشهر اللي مالوش تثبيت بياخد التكلفة الحالية.")
+        if msg:
+            st.caption(msg)
+        st.caption("التثبيت بيتحدّث مرة في اليوم أول ما تفتح حسابات المتاجر، لحد آخر يوم في الشهر، وبعدها الشهر بيتقفل. "
+                   "يعني الشهر بياخد تكلفة آخر يوم اتفتح فيه التطبيق. الشهور اللي قبل أول تثبيت بتاخد التكلفة الحالية.")
+        if ms:
+            st.caption("الشهور المثبّتة: " + "، ".join(ms))
+        if st.button("🧊 ثبّت تكلفة الشهر الحالي دلوقتي", key="acct_cs_now"):
+            st.success(cost_snapshot_refresh(force=True) or "التكلفة زي ما هي، ما اتغيّرتش من آخر تثبيت.")
+
 
 def render_china_sales_status(sku_ups):
     """سطر حالة صغير فوق قائمة مبيعات FBN/FBB: بيوضح هل بيانات الصين اتحمّلت وكام SKU في القائمة
@@ -7329,6 +7650,7 @@ NAV_ITEMS = [
     ("tab9",     "📦", "المخزون | Inventory"),
     ("tab_wh",   "🏭", "مخزون المستودع | Warehouse Stockout"),
     ("tab_china", "🚢", "شحنات الصين | China Shipments"),
+    ("tab_china_orders", "📌", "طلبيات الصين | China Orders"),
     ("tab_contracts", "📑", "العقود | Contracts"),
     ("tab16",    "🗂️", "مخزون بدون بيع | No Sales"),
     ("tab_ads",  "📢", "الإعلانات | Ads"),
@@ -7500,6 +7822,7 @@ tab_dash = st.container(key="navpanel_tab_dash")
 tab9     = st.container(key="navpanel_tab9")
 tab_wh   = st.container(key="navpanel_tab_wh")
 tab_china = st.container(key="navpanel_tab_china")
+tab_china_orders = st.container(key="navpanel_tab_china_orders")
 tab_contracts = st.container(key="navpanel_tab_contracts")
 tab16    = st.container(key="navpanel_tab16")
 tab_ads  = st.container(key="navpanel_tab_ads")
@@ -12204,6 +12527,11 @@ if st.session_state["nav_page"] == "tab_china":
         if _tab_gate("tab_china", "🚢 شحنات الصين | China Shipments"):
             render_china_tab()
 
+if st.session_state["nav_page"] == "tab_china_orders":
+    with tab_china_orders:
+        if _tab_gate("tab_china_orders", "📌 طلبيات الصين | China Orders"):
+            render_china_orders_tab()
+
 if st.session_state["nav_page"] == "tab_contracts":
     with tab_contracts:
         if _tab_gate("tab_contracts", "📑 العقود | Contracts"):
@@ -12354,6 +12682,7 @@ if st.session_state["nav_page"] == "tab_accts":
                              f'<div style="font-size:1.4rem;font-weight:500;color:{_cl};line-height:1.3">{val}</div>{_sb}</div>', unsafe_allow_html=True)
 
             # اختيار المنصة: بنشغّل كود المنصة المختارة بس (st.tabs كان بينفّذ التلاتة مع بعض ويحمّل كل البيانات الكبيرة في كل مرة = كراش)
+            render_cost_freeze_box()
             _a_pick = st.radio("المنصة", ["🟢 نون | Noon", "🟣 تريندول | Trendyol", "🟠 أمازون | Amazon"], horizontal=True,
                                key="acct_platform", label_visibility="collapsed")
             _a_noon, _a_ty, _a_amz = (_a_pick.startswith("🟢"), _a_pick.startswith("🟣"), _a_pick.startswith("🟠"))
@@ -12413,6 +12742,39 @@ if st.session_state["nav_page"] == "tab_accts":
                                sub=f"{_unp_n:,} صف", help_="صافي الصفوف اللي ماليهاش أمر دفع لسه — ده اللي ليك عند تريندول (بغض النظر عن فلتر التاريخ).")
                         _kc_ty(_g2[3], "🎟️ خصم سلة (معلومة)", _m2(_tk["discount"]), "out",
                                "خصومات السلة بتظهر في التقرير بس مش بتتخصم من الدفعة (اتأكدت بمطابقة أمر دفع للقرش).")
+                        # ── الربح برة (زي نون): ربح المنتجات بعد العمولة والتكلفة، بدون ضريبة 15%، من غير ما تدخل «ربحية المنتجات» ──
+                        try:
+                            _opk_t = ("ty", len(_ft), str(_tf), str(_tt), st.session_state.get("acct_cs_use", True), tuple(_cs_months()))
+                            if st.session_state.get("_ty_op_key") != _opk_t:
+                                _tpm_o = {}
+                                try:
+                                    _tpm_o = get_ty_products()
+                                except Exception:
+                                    pass
+
+                                def _o_cost_t(bu):
+                                    for _kx in (bu, bu.rsplit("-", 1)[0] if "-" in bu else bu):
+                                        try:
+                                            _cv = resolve_unit_cost(_kx, None)
+                                        except Exception:
+                                            _cv = None
+                                        if _cv is not None:
+                                            return _cv
+                                    return None
+                                _pf_t = _pl_by_month(lambda a, b, cf: calc.acct_ty_profit(_ft, a, b, cf, lambda bu: (_tpm_o.get("name") or {}).get(bu), vat=calc.NOON_VAT),
+                                                     _tf, _tt,
+                                                     lambda ym: _cs_cost_fn(ym, lambda bu: [("S", bu), ("S", bu.rsplit("-", 1)[0] if "-" in bu else bu)], _o_cost_t),
+                                                     _o_cost_t, ["Barcode"], lambda g: g["إجمالي المبيعات"] - g["قيمة المرتجع"])
+                                _val_t = (0.0, 0) if _pf_t.empty else (float(_pf_t[~_pf_t["تكلفة ناقصة"]]["الربح"].sum()), int(_pf_t["تكلفة ناقصة"].sum()))
+                                st.session_state["_ty_op_key"], st.session_state["_ty_op_val"] = _opk_t, _val_t
+                            _pv_t, _pm_t = st.session_state.get("_ty_op_val", (0.0, 0))
+                            _g3t = st.columns(4)
+                            _kc_ty(_g3t[0], "✅ ربح المنتجات (بعد العمولة والتكلفة)" if _pv_t >= 0 else "🔻 خسارة المنتجات (بعد العمولة والتكلفة)", _m2(_pv_t),
+                                   "in" if _pv_t >= 0 else "out",
+                                   "صافي البائع بعد عمولة تريندول ÷ 1.15 − تكلفة البضاعة. نفس رقم «💹 ربحية المنتجات». الغرامات والإعلانات مش داخلة. المنتجات اللي تكلفتها غير مسجلة مش محسوبة.",
+                                   sub=(f"⚠️ {_pm_t} منتج تكلفته ناقصة — مش محسوبين" if _pm_t else None))
+                        except Exception as _e:
+                            print("outer ty profit failed ->", _e)
 
                         def _ty_disc_xlsx():
                             _dd = calc._ty_prep(_ft, _tf, _tt)
@@ -12452,7 +12814,10 @@ if st.session_state["nav_page"] == "tab_accts":
                                 return None
                             _tvat = calc.NOON_VAT if st.checkbox("🧾 بدون ضريبة 15% (الصافي والمبيعات والعمولة ÷ 1.15 — زي حساب المحاسب)", value=True, key="acct_ty_p_vat",
                                                                  help="تريندول بتدفع المبلغ شامل الضريبة؛ المحاسب بيخصم الضريبة قبل الربح. شيله لو عايز الأرقام شاملة الضريبة.") else 1.0
-                            _tpf = calc.acct_ty_profit(_ft, _tf, _tt, _t_cost, lambda bu: (_tpm.get("name") or {}).get(bu), vat=_tvat)
+                            _tpf = _pl_by_month(lambda a, b, cf: calc.acct_ty_profit(_ft, a, b, cf, lambda bu: (_tpm.get("name") or {}).get(bu), vat=_tvat),
+                                                _tf, _tt,
+                                                lambda ym: _cs_cost_fn(ym, lambda bu: [("S", bu), ("S", bu.rsplit("-", 1)[0] if "-" in bu else bu)], _t_cost),
+                                                _t_cost, ["Barcode"], lambda g: g["إجمالي المبيعات"] - g["قيمة المرتجع"])
                             if _tpf.empty:
                                 st.info("مفيش مبيعات في الفترة.")
                             else:
@@ -12488,11 +12853,10 @@ if st.session_state["nav_page"] == "tab_accts":
                                 try:
                                     _tcfg["📷"] = st.column_config.ImageColumn("📷", width="small")
                                     _tcfg["🔗"] = st.column_config.LinkColumn(" ", display_text="🔗", width="small")
-                                    st.dataframe(_tsh[_tcols], use_container_width=True, hide_index=True, column_config=_tcfg)
                                 except Exception:
-                                    _tcfg["📷"] = st.column_config.ImageColumn("📷")
-                                    _tcfg["🔗"] = st.column_config.LinkColumn(" ", display_text="🔗")
-                                    st.dataframe(_tsh[_tcols], use_container_width=True, hide_index=True, column_config=_tcfg)
+                                    pass
+                                render_pl_table(_tsh, _tcols, _tcfg, "تريندول",
+                                                lambda r: [r["Barcode"], str(r["Barcode"]).rsplit("-", 1)[0]], "acct_ty_p_tbl")
                                 st.caption("مرتبة من الأكتر كمية. الصافي بعد الرسوم = صافي البائع (مبيعات − مرتجعات) بعد عمولة تريندول. التكلفة = تكلفة الوحدة × (مبيع − مرتجع) "
                                            "(على افتراض إن المرتجع رجع للمخزون). الغرامات والفواتير والإعلانات مش على منتج فمش داخلة هنا.")
                                 st.download_button("⬇️ تحميل الربحية (Excel)", data=to_excel(_tsh[[c for c in _tcols if c != "📷"]]), file_name=f"trendyol_profit_{file_timestamp()}.xlsx",
@@ -12626,6 +12990,39 @@ if st.session_state["nav_page"] == "tab_accts":
                                    help_="أوردرات اتشحنت ولسه أمازون ماأفرجتش عنها (بعد التسليم بحوالي أسبوع) — ده ليك بس لسه ماوصلش.")
                         _acct_card(_g3[3], "💳 إجمالي مستحق ليك", _m2a(_kp_a["open"] + _kp_a["held"]), "in", sub="الجاية + المحجوز",
                                    help_="اللي لسه ماتحوّلش لبنكك.")
+                        # ── الربح النهائي برة (زي نون) من غير ما تدخل «ربحية المنتجات» ──
+                        try:
+                            _opk_a = ("amz", len(_fa), str(_af), str(_at), st.session_state.get("acct_cs_use", True), tuple(_cs_months()))
+                            if st.session_state.get("_amz_op_key") != _opk_a:
+                                def _o_cost_a(su, au):
+                                    for _sk, _ak2 in ((su, au), (su, None)):
+                                        try:
+                                            _cv = resolve_unit_cost(_sk, _ak2)
+                                        except Exception:
+                                            _cv = None
+                                        if _cv is not None:
+                                            return _cv
+                                    return None
+                                _pf_a = _pl_by_month(lambda a, b, cf: calc.acct_amz_profit(_fa, a, b, cf), _af, _at,
+                                                     lambda ym: _cs_cost_fn(ym, lambda su, au: [("A", au), ("S", su)], _o_cost_a),
+                                                     _o_cost_a, ["ASIN"], lambda g: (g["إجمالي المبيعات"] - g["قيمة المرتجع"]) / (1.0 + calc.AMZ_VAT))
+                                if _pf_a.empty:
+                                    _val_a = (0.0, 0.0, 0)
+                                else:
+                                    _acc_o, _ = calc.acct_amz_account_items(_fa, _af, _at)
+                                    _val_a = (float(_pf_a[~_pf_a["تكلفة ناقصة"]]["الربح"].sum()), float(_acc_o), int(_pf_a["تكلفة ناقصة"].sum()))
+                                st.session_state["_amz_op_key"], st.session_state["_amz_op_val"] = _opk_a, _val_a
+                            _pp_a, _ac_a, _pm_a = st.session_state.get("_amz_op_val", (0.0, 0.0, 0))
+                            _g4a = st.columns(4)
+                            _acct_card(_g4a[0], "✅ ربح المنتجات" if _pp_a >= 0 else "🔻 خسارة المنتجات", _m2a(_pp_a), "in" if _pp_a >= 0 else "out",
+                                       sub=(f"⚠️ {_pm_a} منتج تكلفته ناقصة — مش محسوبين" if _pm_a else None),
+                                       help_="صافي المبيعات بدون ضريبة − تكلفة البضاعة. نفس رقم «💹 ربحية المنتجات».")
+                            _acct_card(_g4a[1], "📣 إعلانات وتخزين وتسويات (بدون ضريبة)", _m2a(_ac_a), "out" if _ac_a < 0 else "in",
+                                       help_="إعلانات + رسوم الخدمات والتخزين + التسويات، ÷ 1.15 زي المحاسب.")
+                            _acct_card(_g4a[2], "🏁 الربح النهائي (زي المحاسب)" if (_pp_a + _ac_a) >= 0 else "🔻 الخسارة النهائية (زي المحاسب)", _m2a(_pp_a + _ac_a),
+                                       "in" if (_pp_a + _ac_a) >= 0 else "out", help_="ربح المنتجات + بنود الحساب (بدون ضريبة).")
+                        except Exception as _e:
+                            print("outer amz profit failed ->", _e)
                         _asub = st.radio("العرض", ["💹 ربحية المنتجات", "🏷️ العمولة والتوصيل", "🧮 تسوية الدفعات", "🔒 المحجوز", "🕓 اتشحنت ولسه ماظهرتش", "🧾 الأوردرات", "📣 إعلانات ورسوم", "📅 يومي", "📄 كل الصفوف"],
                                          horizontal=True, key="acct_amz_view", label_visibility="collapsed")
                         if _asub.startswith("💹"):
@@ -12639,7 +13036,9 @@ if st.session_state["nav_page"] == "tab_accts":
                                         return _cv
                                 return None
                             _amz_img_map = get_links_map_asin()
-                            _apf = calc.acct_amz_profit(_fa, _af, _at, _a_cost)
+                            _apf = _pl_by_month(lambda a, b, cf: calc.acct_amz_profit(_fa, a, b, cf), _af, _at,
+                                                lambda ym: _cs_cost_fn(ym, lambda su, au: [("A", au), ("S", su)], _a_cost),
+                                                _a_cost, ["ASIN"], lambda g: (g["إجمالي المبيعات"] - g["قيمة المرتجع"]) / (1.0 + calc.AMZ_VAT))
                             if _apf.empty:
                                 st.info("مفيش مبيعات في الفترة.")
                             else:
@@ -12684,11 +13083,10 @@ if st.session_state["nav_page"] == "tab_accts":
                                 try:
                                     _acfg["🔗"] = st.column_config.LinkColumn(" ", display_text="🔗", width="small")
                                     _acfg["📷"] = st.column_config.ImageColumn(" ", width="small")
-                                    st.dataframe(_ash[_acols], use_container_width=True, hide_index=True, column_config=_acfg)
                                 except Exception:
-                                    _acfg["🔗"] = st.column_config.LinkColumn(" ", display_text="🔗")
-                                    _acfg["📷"] = st.column_config.ImageColumn(" ")
-                                    st.dataframe(_ash[_acols], use_container_width=True, hide_index=True, column_config=_acfg)
+                                    pass
+                                render_pl_table(_ash, _acols, _acfg, "أمازون",
+                                                lambda r: [r["ASIN"], r["SKU"]], "acct_amz_p_tbl")
                                 st.caption("مرتبة من الأكتر كمية. الصافي بعد الرسوم = إجمالي المعاملات (سعر + شحن − خصم شحن − عمولة − رسوم FBA − رسوم تانية). "
                                            "صافي المبيعات بدون ضريبة = ده ÷ 1.15 (طريقة المحاسب)، والربح = ده − التكلفة. الإعلانات والتخزين والتسويات مش على منتج فبتتخصم في «الربح النهائي» فوق. التكلفة = تكلفة الوحدة × (مبيع − مرتجع) على افتراض إن المرتجع رجع للمخزون.")
                                 st.download_button("⬇️ تحميل الربحية (Excel)", data=to_excel(_ash[[c for c in _acols if c not in ("🔗", "📷")]]), file_name=f"amazon_profit_{file_timestamp()}.xlsx",
@@ -12963,7 +13361,7 @@ if st.session_state["nav_page"] == "tab_accts":
                         try:   # الربح بعد كل الرسوم على الشاشة الخارجية — نفس حساب «💹 ربحية المنتجات» بإعداداتها الافتراضية (التخزين مخصوم، من غير توزيع رجعي)
                             if not _lok:
                                 raise RuntimeError("الملخص السريع مش شغال")
-                            _opk = (tuple(_sel) if _sel else (), str(_df_from), str(_df_to), float(_vk), _nver)
+                            _opk = (tuple(_sel) if _sel else (), str(_df_from), str(_df_to), float(_vk), _nver, st.session_state.get("acct_cs_use", True), tuple(_cs_months()))
                             if st.session_state.get("_noon_op_key") != _opk:
                                 _pp_o, _e_o, _a_o = _noon_light_profit(tuple(_sel) if _sel else None, _df_from, _df_to, _nver)
 
@@ -12976,7 +13374,16 @@ if st.session_state["nav_page"] == "tab_accts":
                                         if _cv is not None:
                                             return _cv
                                     return None
-                                _pf_o = calc.acct_noon_profit_finish(_pp_o, _op_cost, None, _vk, True, _noon_pg_order_items)
+                                _tt_o = [0.0]
+
+                                def _noon_om(a, b, cf):
+                                    _ppm, _em, _am = _noon_light_profit(tuple(_sel) if _sel else None, a, b, _nver)
+                                    _tt_o[0] += float(_em or 0)
+                                    return calc.acct_noon_profit_finish(_ppm, cf, None, _vk, True, _noon_pg_order_items)
+                                _pf_o = _pl_by_month(_noon_om, _df_from, _df_to,
+                                                     lambda ym: _cs_cost_fn(ym, lambda su, pu: [("S", su), ("S", su.rsplit("-", 1)[0] if "-" in su else su), ("S", pu)], _op_cost),
+                                                     _op_cost, ["SKU"], lambda g: g["صافي المبيعات"])
+                                _e_o = _tt_o[0]
                                 _val_o = None
                                 if _pf_o is not None and not _pf_o.empty:
                                     _stor_un_o = 0.0
@@ -13428,9 +13835,21 @@ if st.session_state["nav_page"] == "tab_accts":
                                     _pf, _sql_tot, _lok = pd.DataFrame(), None, False
                             if _lok:
                                 try:
-                                    _pp, _e_tot, _a_tot = _noon_light_profit(tuple(_sel) if _sel else None, _df_from, _df_to, _nver)
-                                    _pf = calc.acct_noon_profit_finish(_pp, _p_cost, _p_ads if _use_ads else None, _vat_p, True, _noon_pg_order_items)
-                                    _sql_tot = (_e_tot, _a_tot)
+                                    _tt_n = [0.0, 0.0]
+
+                                    def _noon_m(a, b, cf):
+                                        _pp, _e, _a = _noon_light_profit(tuple(_sel) if _sel else None, a, b, _nver)
+                                        _tt_n[0] += float(_e or 0)
+                                        _tt_n[1] += float(_a or 0)
+                                        return calc.acct_noon_profit_finish(_pp, cf, None, _vat_p, True, _noon_pg_order_items)
+                                    _pf = _pl_by_month(_noon_m, _df_from, _df_to,
+                                                       lambda ym: _cs_cost_fn(ym, lambda su, pu: [("S", su), ("S", su.rsplit("-", 1)[0] if "-" in su else su), ("S", pu)], _p_cost),
+                                                       _p_cost, ["SKU"], lambda g: g["صافي المبيعات"])
+                                    if _use_ads and _pf is not None and not _pf.empty:      # الإعلانات للفترة كلها (مش شهر شهر) فبتتخصم بعد الجمع
+                                        _pf["الإعلانات"] = [float(_p_ads(str(r["SKU"]).strip().upper(), str(r["Partner SKU"]).strip().upper()) or 0.0) for _, r in _pf.iterrows()]
+                                        _pf["الربح"] = _pf["الربح"] - _pf["الإعلانات"]
+                                        _pf["هامش %"] = (_pf["الربح"] / _pf["صافي المبيعات"].where(_pf["صافي المبيعات"] != 0)).fillna(0) * 100
+                                    _sql_tot = (_tt_n[0], _tt_n[1])
                                 except Exception as _e:
                                     print("noon light profit failed ->", _e)
                                     _pf = None
@@ -13533,11 +13952,10 @@ if st.session_state["nav_page"] == "tab_accts":
                                 try:
                                     _cfg["📷"] = st.column_config.ImageColumn("📷", width="small")
                                     _cfg["🔗"] = st.column_config.LinkColumn(" ", display_text="🔗", width="small")
-                                    st.dataframe(_sh[_cols], use_container_width=True, hide_index=True, column_config=_cfg)
                                 except Exception:
-                                    _cfg["📷"] = st.column_config.ImageColumn("📷")
-                                    _cfg["🔗"] = st.column_config.LinkColumn(" ", display_text="🔗")
-                                    st.dataframe(_sh[_cols], use_container_width=True, hide_index=True, column_config=_cfg)
+                                    pass
+                                render_pl_table(_sh, _cols, _cfg, "نون",
+                                                lambda r: [r["SKU"], str(r["SKU"]).rsplit("-", 1)[0], r["Partner SKU"]], "acct_noon_p_tbl")
                                 st.caption("مرتبة من الأكتر كمية. الصافي بعد الرسوم = صافي المبيعات − العمولة − رسوم الشحن/FBN − رسوم أخرى + الدعم، وبعد خصم المرتجعات. "
                                            "التكلفة = تكلفة الوحدة × (مبيع − مرتجع) (على افتراض إن المرتجع رجع للمخزون). رسوم الشحن المباشر ورسوم الإعلانات في الكشف مش داخلة هنا لأنها مش على صنف.")
                                 st.download_button("⬇️ تحميل الربحية (Excel)", data=to_excel(_sh[[c for c in _cols if c not in ("📷",)]]), file_name=f"noon_profit_{file_timestamp()}.xlsx",
