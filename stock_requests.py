@@ -2354,6 +2354,14 @@ def _noon_light_summary(stores, d_from, d_to, ver=0):
     for k in row:
         if k not in ("orders_n", "returns_n"):
             row[k] = float(row[k])
+    _mg, _mz = _noon_minutes_agg(stores, d_from, d_to, ver)      # «دقائق» تتضاف على كروت الشاشة الخارجية
+    if _mg is not None:
+        for _a, _b in (("net", "net"), ("referral", "referral"), ("fulfil", "fulfil"), ("subsidy", "subsidy"),
+                       ("returns_amt", "returns_amt"), ("earned", "total"), ("balance", "total")):
+            if _a in row:
+                row[_a] = row[_a] + _mz[_b]
+        if "returns_n" in row:
+            row["returns_n"] = int(row["returns_n"]) + _mz["returns_n"]
     c, r = _pg_q(NOON_STM_SQL, prm)
     return {"kpi": row, "statements": pd.DataFrame(r, columns=c)}
 
@@ -2385,6 +2393,62 @@ def _noon_light_view(view, stores, d_from, d_to, ver=0):
 
 
 @st.cache_data(ttl=900, show_spinner=False)
+def _noon_minutes_agg(stores, d_from, d_to, ver=0):
+    """كشوف «دقائق» (Noon Minutes) من جدول noon_minutes_api — عائداتها ورسومها مش في تقرير المعاملات (دفتر نون العادي).
+    بيرجّع (جدول لكل SKU بنفس أعمدة ربحية المنتجات | None ، {إجماليات}). أي خطأ أو جدول مش موجود = (None, أصفار)."""
+    z = {"net": 0.0, "referral": 0.0, "fulfil": 0.0, "subsidy": 0.0, "total": 0.0, "sold": 0, "returns_n": 0, "returns_amt": 0.0}
+    try:
+        prm = {"stores": list(stores) if stores else None, "d_from": str(d_from) if d_from else None, "d_to": str(d_to) if d_to else None}
+        w = ("WHERE (%(stores)s::text[] IS NULL OR store = ANY(%(stores)s::text[])) "
+             "AND (%(d_from)s::text IS NULL OR left(statement_date::text, 10) >= %(d_from)s::text) "
+             "AND (%(d_to)s::text IS NULL OR left(statement_date::text, 10) <= %(d_to)s::text)")
+        base = ("WITH m AS (SELECT btrim(sku) AS sku, btrim(partner_sku) AS psku, title_en, btrim(fee_name) AS fee, "
+                "NULLIF(btrim(fee_amount), '')::numeric AS amt FROM sheet_copy.noon_minutes_api " + w + ") ")
+        c, r = _pg_q(base + """SELECT sku AS "SKU", MAX(title_en) AS "المنتج", MAX(psku) AS "Partner SKU",
+            COUNT(*) FILTER (WHERE fee = 'Net Proceeds' AND amt > 0) AS "مبيع",
+            COUNT(*) FILTER (WHERE fee = 'Net Proceeds' AND amt < 0) AS "مرتجع",
+            COALESCE(SUM(amt) FILTER (WHERE fee = 'Net Proceeds'), 0) AS "صافي المبيعات",
+            COALESCE(SUM(amt) FILTER (WHERE fee = 'Net Proceeds' AND amt > 0), 0) AS "_بيع",
+            COALESCE(SUM(amt) FILTER (WHERE fee NOT IN ('Net Proceeds', 'Minutes Coupon Discount')), 0) AS "الرسوم",
+            COALESCE(SUM(amt) FILTER (WHERE fee = 'Minutes Coupon Discount'), 0) AS "دعم",
+            COALESCE(SUM(amt), 0) AS "الصافي بعد الرسوم",
+            COALESCE(SUM(amt) FILTER (WHERE fee = 'Referral Fee'), 0) AS _ref,
+            COALESCE(SUM(amt) FILTER (WHERE fee = 'Net Proceeds' AND amt < 0), 0) AS _retamt
+            FROM m GROUP BY sku""", prm)
+        if not r:
+            return None, z
+        g = pd.DataFrame(r, columns=c)
+        for col in g.columns:
+            if col not in ("SKU", "المنتج", "Partner SKU"):
+                g[col] = pd.to_numeric(g[col]).astype(int) if col in ("مبيع", "مرتجع") else pd.to_numeric(g[col]).astype(float).round(6)
+        z = {"net": float(g["صافي المبيعات"].sum()), "referral": float(g["_ref"].sum()),
+             "fulfil": float(g["الرسوم"].sum() - g["_ref"].sum()), "subsidy": float(g["دعم"].sum()),
+             "total": float(g["الصافي بعد الرسوم"].sum()), "sold": int(g["مبيع"].sum()),
+             "returns_n": int(g["مرتجع"].sum()), "returns_amt": float(g["_retamt"].sum())}
+        return g.drop(columns=["_ref", "_retamt"]), z
+    except Exception as e:
+        print("minutes agg skipped ->", str(e)[:160])
+        return None, z
+
+
+def _merge_minutes_g(g, mg):
+    """بيدمج أصناف «دقائق» في جدول أصناف الدفتر (بالـ SKU): الأعمدة الرقمية بتتجمع، والنصية بتاخد الأول."""
+    if mg is None or mg.empty:
+        return g
+    if g is None or g.empty:
+        return mg.copy()
+    cols = list(g.columns)
+    mm = mg.reindex(columns=cols)
+    both = pd.concat([g, mm], ignore_index=True)
+    agg = {c: ("first" if c in ("المنتج", "Partner SKU") else "sum") for c in cols if c != "SKU"}
+    out = both.groupby("SKU", sort=False, as_index=False).agg(agg)
+    for c in ("مبيع", "مرتجع"):
+        if c in out.columns:
+            out[c] = out[c].fillna(0).astype(int)
+    return out[cols]
+
+
+@st.cache_data(ttl=900, show_spinner=False)
 def _noon_light_profit(stores, d_from, d_to, ver=0):
     """المرحلة الأولى من ربحية المنتجات من PostgreSQL: نفس (g, o_tot, o_sub, im) بتاعة calc.acct_noon_profit_raw + (إجمالي المستحق, إعلانات الكشف)."""
     prm = {"stores": list(stores) if stores else None, "d_from": d_from, "d_to": d_to}
@@ -2392,11 +2456,14 @@ def _noon_light_profit(stores, d_from, d_to, ver=0):
     g = pd.DataFrame(r, columns=c)
     c, r = _pg_q(NOON_OUTSIDE_SQL, prm)
     earn_tot, ads_tot = float(r[0][0]), float(r[0][1])
-    if g.empty:
+    _mg, _mz = _noon_minutes_agg(stores, d_from, d_to, ver)      # «دقائق»: مبيعاتها ورسومها بتدخل في ربحية المنتجات والمستحق
+    earn_tot += _mz["total"]
+    if g.empty and _mg is None:
         return None, earn_tot, ads_tot
     for col in g.columns:
         if col not in ("SKU", "المنتج", "Partner SKU"):
             g[col] = pd.to_numeric(g[col]).astype(int) if col in ("مبيع", "مرتجع") else pd.to_numeric(g[col]).astype(float).round(6)   # التقريب بيشيل ضوضاء 1e-13 (صافي صفر لازم يبقى صفر)
+    g = _merge_minutes_g(g, _mg)
     c, r = _pg_q(NOON_PROFIT_O_SQL, prm)
     o_tot = o_sub = im = None
     if r:
@@ -5183,6 +5250,15 @@ def _pl_china_short(ks):
     return "🚢 " + " | ".join(f"{n}: {q:,}" for n, q in g.items())
 
 def render_pl_table(df, cols, cfg, plat, keys_fn, key, name_col="المنتج"):
+    """غلاف: الجدول وتفاصيل الصفوف المحددة جوه fragment — الدوس على صف بيحدّث الجدول ده بس، مش الصفحة كلها."""
+    try:
+        _frag = st.fragment(_render_pl_table_impl)
+    except Exception:
+        _frag = _render_pl_table_impl
+    return _frag(df, cols, cfg, plat, keys_fn, key, name_col)
+
+
+def _render_pl_table_impl(df, cols, cfg, plat, keys_fn, key, name_col="المنتج"):
     """جدول الربح والخسارة + عمود التكويد وحالة الصين. دوس على صف (أو أكتر) تشوف شحنات الصين بتاعته، وتقدر تنقله لتاب «طلبيات الصين» (بيفضل موجود هنا)."""
     moved = {m["key"] for m in _cn_orders_load()}
     codes, shorts, flags, rkeys = [], [], [], []
@@ -7440,6 +7516,89 @@ def fbn_stock_and_month(chs):
     _stk = float((chs.get("FBN") or {}).get("stock") or 0)
     _mon = sum(float((chs.get(k) or {}).get("sales_month") or 0) for k in ("FBN", "FBB"))
     return _stk, _mon
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _noon_minutes_daily(since_iso, ver=0):
+    """مبيعات «نون مينتس» يوم بيوم من noon_minutes_api (تاريخ الأوردر). الوحدة = صنف اتسلّم (Net Proceeds موجب)."""
+    sql = """SELECT store, btrim(sku) AS sku, MAX(btrim(partner_sku)) AS psku, MAX(title_en) AS title,
+                left(order_date::text, 10) AS d,
+                COUNT(DISTINCT item_nr) FILTER (WHERE btrim(fee_name) = 'Net Proceeds' AND NULLIF(btrim(fee_amount), '')::numeric > 0) AS qty,
+                COALESCE(SUM(NULLIF(btrim(fee_amount), '')::numeric) FILTER (WHERE btrim(fee_name) = 'Net Proceeds' AND NULLIF(btrim(fee_amount), '')::numeric > 0), 0) AS sales
+             FROM sheet_copy.noon_minutes_api
+             WHERE left(order_date::text, 10) >= %s
+             GROUP BY store, btrim(sku), left(order_date::text, 10)"""
+    c, r = _pg_q(sql, (since_iso,))
+    d = pd.DataFrame(r, columns=c)
+    c2, r2 = _pg_q("""SELECT store, btrim(sku) AS sku, COUNT(DISTINCT item_nr) AS ret
+             FROM sheet_copy.noon_minutes_api
+             WHERE btrim(fee_name) = 'Net Proceeds' AND NULLIF(btrim(fee_amount), '')::numeric < 0 AND left(statement_date::text, 10) >= %s
+             GROUP BY store, btrim(sku)""", (since_iso,))
+    rt = pd.DataFrame(r2, columns=c2)
+    c3, r3 = _pg_q("SELECT MAX(left(order_date::text, 10)), MAX(left(statement_date::text, 10)) FROM sheet_copy.noon_minutes_api", ())
+    return d, rt, (r3[0] if r3 else (None, None))
+
+
+def render_noon_minutes_view(q, sales_dates, sales_labels):
+    """عرض «⚡ نون مينتس» في تاب المبيعات: مبيعات كل SKU يوم بيوم. المصدر كشوف دقائق (مفيش تقرير أوردرات ليها)،
+    فآخر أيام بتتأخر لحد ما نون تنزّل الكشف (غالبًا أسبوعي)."""
+    st.markdown("**⚡ نون مينتس | Noon Minutes** — مبيعات دقائق يوم بيوم (مخزونها من تخزين نون FBN، ومش داخلة في أرقام نون FBN/FBB العادية)")
+    try:
+        d0 = min(sales_dates) if sales_dates else datetime.now().date() - timedelta(days=7)
+        d, rt, (last_ord, last_stm) = _noon_minutes_daily(str(d0), st.session_state.get("sales_pg_ver", 0))
+    except Exception as e:
+        st.warning(f"مش قادر أقرا جدول دقائق (noon_minutes_api): {str(e)[:150]}")
+        return
+    if last_ord:
+        _lag = (datetime.now().date() - datetime.fromisoformat(str(last_ord)[:10]).date()).days
+        st.info(f"📅 آخر أوردر دقائق وصل في الكشوف: {last_ord} (آخر كشف: {last_stm}). "
+                f"{'الأيام بعد ' + str(last_ord) + ' لسه مستنية كشف جديد من نون — فمش هتلاقي فيها مبيعات.' if _lag >= 1 else ''}")
+    if d.empty:
+        st.info("مفيش مبيعات دقائق في الفترة دي. اسحب دقائق من «حسابات نون» (🛵 دقائق بس).")
+        return
+    d["qty"] = pd.to_numeric(d["qty"]).astype(int)
+    d["sales"] = pd.to_numeric(d["sales"]).astype(float)
+    stores = sorted(d["store"].dropna().unique())
+    pick = st.multiselect("المتجر", stores, default=stores, key="t14_min_stores") if len(stores) > 1 else stores
+    d = d[d["store"].isin(pick)]
+    tac = {}
+    try:
+        tac = get_tacweed_map()
+    except Exception:
+        pass
+    ds = {str(x): lab for x, lab in zip(sales_dates, sales_labels)}
+    dd = d[d["d"].isin(ds.keys())]
+    piv = dd.pivot_table(index="sku", columns="d", values="qty", aggfunc="sum", fill_value=0)
+    info = d.groupby("sku").agg(psku=("psku", "first"), title=("title", "first"), sales=("sales", "sum")).reset_index()
+    t = info.set_index("sku").join(piv, how="left").fillna(0).reset_index()
+    for k in ds:
+        if k not in t.columns:
+            t[k] = 0
+    t["الإجمالي"] = t[list(ds.keys())].sum(axis=1).astype(int)
+    t["كود"] = t["sku"].map(lambda x: tac.get(str(x).upper(), "") or "")
+    if len(rt):
+        t = t.merge(rt.groupby("sku")["ret"].sum().rename("مرتجع").reset_index(), on="sku", how="left")
+    else:
+        t["مرتجع"] = 0
+    t["مرتجع"] = pd.to_numeric(t["مرتجع"]).fillna(0).astype(int)
+    if q:
+        hay = (t["sku"].astype(str) + " " + t["psku"].astype(str) + " " + t["كود"].astype(str) + " " + t["title"].astype(str)).str.upper()
+        t = t[hay.str.contains(q, regex=False)]
+    t = t.sort_values(["الإجمالي"], ascending=False)
+    t = t[t["الإجمالي"] > 0] if not q else t
+    tot = [int(t[k].sum()) for k in ds]
+    cols = st.columns(min(len(ds), 7) or 1)
+    for i, (k, lab) in enumerate(ds.items()):
+        cols[i % len(cols)].metric(lab, f"{tot[i]:,}")
+    out = t[["كود", "sku", "psku", "title"] + list(ds.keys()) + ["الإجمالي", "مرتجع"]].rename(
+        columns={"sku": "SKU", "psku": "Partner SKU", "title": "المنتج", **ds})
+    st.dataframe(out, use_container_width=True, hide_index=True, height=520)
+    st.caption("الرقم = عدد القطع اللي اتسلّمت في اليوم ده (تاريخ الأوردر). «مرتجع» = قطع اتسجّل مرتجعها في الكشوف خلال الفترة. "
+               "الأرقام من كشوف دقائق، ولسه مش داخلة في معدل السحب وقرار الصين.")
+    try:
+        dl_btn(out, "noon_minutes_sales", key="dlbtn_noon_minutes")
+    except Exception:
+        pass
+
 
 def render_channel_gap_view(kind, q="", low_keys=None):
     """العرض المخصص لقناة واحدة في تاب المبيعات + تحميل Excel."""
@@ -11543,9 +11702,12 @@ if st.session_state["nav_page"] == "tab14":
                 _VIEWS = {"🧩 الكل | All": "all", "🟢 نون | Noon": "noon", "🟠 أمازون | Amazon": "amz",
                           "🟣 تريندول | Trendyol": "ty",
                           "🟢 نون FBN فقط": "g_fbn", "🟢 نون FBB فقط": "g_fbb",
-                          "🟠 أمازون FBA فقط": "g_fba", "🟠 أمازون عادي FSAB فقط": "g_fsab"}
+                          "🟠 أمازون FBA فقط": "g_fba", "🟠 أمازون عادي FSAB فقط": "g_fsab",
+                          "⚡ نون مينتس | Noon Minutes": "g_min"}
                 _vw = _VIEWS[st.radio("🏬 اعرض متجر | Show store", list(_VIEWS), horizontal=True, key="t14_view")]
-                if _vw.startswith("g_"):
+                if _vw == "g_min":
+                    render_noon_minutes_view(q_t14, sales_dates, sales_labels)
+                elif _vw.startswith("g_"):
                     _low_keys_t14 = None
                     if _vw == "g_fbn":
                         # SKUs نون FBN مخزونها أقل من نص مبيعاتها الشهرية (ومش مجدولة آخر 4 أيام ولا قيد الموافقة) — نفس شرط علامة 🔴 وسطر المتابعة
