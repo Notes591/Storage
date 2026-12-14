@@ -6749,6 +6749,33 @@ def render_china_tab():
             st.rerun()
     with _cb3:
         st.caption("التعديل بيتم في الشيت مباشرة، والتطبيق بيقرأه تلقائي (كل دقيقتين أو بزرار التحديث) | Edit in the sheet; the app re-reads it automatically")
+    try:
+        _k2 = [str(c).strip() for c in _cfw.row_values(2)]
+    except Exception:
+        _k2 = []
+    if _k2 and "order_date" not in _k2 and "internal_order_no" in _k2:
+        st.warning("⚠️ عمود «تاريخ الطلبية» لسه مش موجود في شيت China.")
+        if st.button("➕ أضف عمود «تاريخ الطلبية | Order Date | 下单日期» أول الشيت", key="china_add_orderdate"):
+            try:
+                _sid = _cfw.id
+                _lab = calc._CF_LABELS_OVERRIDE.get("order_date", "Order Date")
+                _mr = int(getattr(_cfw, "row_count", 3000) or 3000)
+                _cfw.spreadsheet.batch_update({"requests": [
+                    {"insertDimension": {"range": {"sheetId": _sid, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 1}, "inheritFromBefore": False}},
+                    {"copyPaste": {"source": {"sheetId": _sid, "startRowIndex": 0, "endRowIndex": _mr, "startColumnIndex": 1, "endColumnIndex": 2},
+                                   "destination": {"sheetId": _sid, "startRowIndex": 0, "endRowIndex": _mr, "startColumnIndex": 0, "endColumnIndex": 1},
+                                   "pasteType": "PASTE_FORMAT"}},
+                    {"repeatCell": {"range": {"sheetId": _sid, "startRowIndex": 3, "endRowIndex": _mr, "startColumnIndex": 0, "endColumnIndex": 1},
+                                    "cell": {"userEnteredFormat": {"numberFormat": {"type": "DATE", "pattern": "yyyy-mm-dd"}}}, "fields": "userEnteredFormat.numberFormat"}},
+                    {"updateDimensionProperties": {"range": {"sheetId": _sid, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 1},
+                                                   "properties": {"pixelSize": 110}, "fields": "pixelSize"}},
+                ]})
+                _cfw.update(range_name="A2:A3", values=[["order_date"], [_lab]], value_input_option="RAW")
+                st.session_state.pop("china_flat_ws", None)
+                st.session_state["china_flash"] = "✅ اتضاف عمود «تاريخ الطلبية» أول شيت China. اكتب فيه تاريخ كل طلبية (2026-10-01)."
+                st.rerun()
+            except Exception as e:
+                st.error(f"فشلت الإضافة: {str(e)[:250]}")
     with st.expander("🧹 تنضيف نسخ China الاحتياطية القديمة (بتقلّل ثقل الشيت)"):
         try:
             _bk = sorted([w for w in ss.worksheets() if str(w.title).startswith(("China_backup_", "China_new_tmp"))], key=lambda w: str(w.title))
