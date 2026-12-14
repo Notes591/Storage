@@ -5467,6 +5467,47 @@ def render_cost_freeze_box():
             st.success(cost_snapshot_refresh(force=True) or "التكلفة زي ما هي، ما اتغيّرتش من آخر تثبيت.")
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def _noon_net_by_store(ver=0, since="2025-12-01"):
+    """صافي حركة الدفتر (شامل الضريبة) لكل متجر من تاريخ «since» (شامل) — من PostgreSQL مباشرة."""
+    c, r = _pg_q("SELECT store, SUM(NULLIF(btrim(total), '')::numeric) FROM sheet_copy.noon_finance_api "
+                 "WHERE left(transaction_date::text, 10) >= %s GROUP BY store", (since,))
+    return {str(a): float(b or 0) for a, b in r}
+
+def render_noon_open_balance(sel, nver):
+    """كارت «المستحق عند نون» = الرصيد الافتتاحي (من البوابة) + صافي حركة الدفتر. بيرجّع (قيمة, متاجر ناقصها رصيد افتتاحي)."""
+    stt = load_settings()
+    since = str(stt.get("noon_open_bal_date", "") or "2025-12-01")
+    net = _noon_net_by_store(nver, since)
+    use = [x for x in (sel or sorted(net)) if x in net]
+    tot, miss = 0.0, []
+    for x in use:
+        ob = stt.get(f"noon_open_bal_{x}", "")
+        try:
+            tot += float(str(ob).replace(",", "")) + net[x]
+        except Exception:
+            miss.append(x)
+    return tot, miss, net, stt
+
+def render_noon_open_balance_inputs(net, stt):
+    with st.expander("🏦 الرصيد الافتتاحي من بوابة نون (عشان كارت «المستحق عند نون» يطلع صح)", expanded=False):
+        st.caption("روح بوابة نون ← كشف الحساب (تفاصيل الحساب) ← اختار شهر **ديسمبر 2025** ← خد رقم **الرصيد الافتتاحي** لكل متجر (ده رصيدك يوم 1-12-2025)، واكتبه هنا. "
+                   "الرصيد الافتتاحي + حركة الدفتر من التاريخ ده = اللي ليك عند نون دلوقتي. الأرقام شاملة الضريبة زي البوابة.")
+        _d0 = str(stt.get("noon_open_bal_date", "") or "2025-12-01")
+        _dv = st.text_input("تاريخ الرصيد الافتتاحي (يوم/شهر/سنة بالشكل ده: 2025-12-01)", value=_d0, key="acct_ob_date")
+        vals = {}
+        for x in sorted(net):
+            try:
+                cur = float(str(stt.get(f"noon_open_bal_{x}", "") or 0).replace(",", ""))
+            except Exception:
+                cur = 0.0
+            vals[x] = st.number_input(f"{x} — الرصيد الافتتاحي", value=cur, step=1000.0, format="%.2f", key=f"acct_ob_{x}")
+        if st.button("💾 احفظ الأرصدة الافتتاحية", key="acct_ob_save_go"):
+            save_setting("noon_open_bal_date", (_dv or "2025-12-01").strip()[:10])
+            for x, v in vals.items():
+                save_setting(f"noon_open_bal_{x}", f"{v:.2f}")
+            st.success("اتحفظت. حدّث الصفحة.")
+
 def render_china_sales_status(sku_ups):
     """سطر حالة صغير فوق قائمة مبيعات FBN/FBB: بيوضح هل بيانات الصين اتحمّلت وكام SKU في القائمة
     اتربط بيها — عشان لو مفيش شارات يبان السبب فورًا | One status line above the FBN/FBB list."""
@@ -13361,7 +13402,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                 _unp = _rc[_rc["الحالة"].str.contains("لسه")]
                                 _unp_v = float(_unp["قيمة الكشف"].sum())
                             _orph_v = float(_orph["المبلغ"].sum()) if (_orph is not None and not _orph.empty) else 0.0
-                            _kc(_r3[1], f"⏳ لسه ماتحوّلش ({len(_unp)} كشف)", _m(_unp_v), "in" if _unp_v >= 0 else "out",
+                            _kc(_r3[1], f"⏳ كشوف لسه مش متسددة — تقدير بالمطابقة ({len(_unp)} كشف)", _m(_unp_v), "in" if _unp_v >= 0 else "out",
                                 "اللي لسه ماتسدّدش من الكشوف بعد توزيع الدفعات والتحويلات بالترتيب الزمني (الكشف السالب بيتخصم من اللي بعده). "
                                 f"دفعات ملهاش كشف في البيانات (كشوف أقدم من بداية السحب): {_orph_v:,.0f}. (بغض النظر عن فلتر التاريخ فوق) "
                                 f"المحسوب هنا كشوف من {_unp_cut} وبعدين. كشوف أقدم: {_old_n} كشف بمتبقي {_old_v:,.0f} — غالباً دفعاتها القديمة مش نازلة في الدفتر مش فلوس عند نون.",
@@ -13369,6 +13410,14 @@ if st.session_state["nav_page"] == "tab_accts":
                         except Exception:
                             _rc, _orph = None, None
                         _kc(_r3[1], "⚖️ الرصيد (مستحق − بنك − تحويل رصيد)", _m(_k["balance"]), "in" if _k["balance"] >= 0 else "out")
+                        try:
+                            _ob_v, _ob_miss, _ob_net, _ob_stt = render_noon_open_balance(_sel, _nver)
+                            _kc(_r3[3], "🏦 المستحق عند نون دلوقتي (شامل الضريبة)", _m(_ob_v), "in" if _ob_v >= 0 else "out",
+                                "الرصيد الافتتاحي (من البوابة، في تاريخ الافتتاح اللي كتبته) + صافي كل حركات الدفتر (مبيعات − رسوم − دفعات − تحويلات). ده رقم «الرصيد الختامي» في بوابة نون. بيتجاهل فلتر التاريخ.",
+                                sub=(f"⚠️ ناقص رصيد افتتاحي لـ {', '.join(_ob_miss)} — اكتبه من الخانة تحت" if _ob_miss else None))
+                            render_noon_open_balance_inputs(_ob_net, _ob_stt)
+                        except Exception as _e:
+                            print("open balance card failed ->", _e)
                         try:   # الربح بعد كل الرسوم على الشاشة الخارجية — نفس حساب «💹 ربحية المنتجات» بإعداداتها الافتراضية (التخزين مخصوم، من غير توزيع رجعي)
                             if not _lok:
                                 raise RuntimeError("الملخص السريع مش شغال")
