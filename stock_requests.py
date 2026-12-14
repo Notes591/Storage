@@ -6744,6 +6744,32 @@ def render_china_tab():
             st.rerun()
     with _cb3:
         st.caption("التعديل بيتم في الشيت مباشرة، والتطبيق بيقرأه تلقائي (كل دقيقتين أو بزرار التحديث) | Edit in the sheet; the app re-reads it automatically")
+    with st.expander("🧹 تنضيف نسخ China الاحتياطية القديمة (بتقلّل ثقل الشيت)"):
+        try:
+            _bk = sorted([w for w in ss.worksheets() if str(w.title).startswith(("China_backup_", "China_new_tmp"))], key=lambda w: str(w.title))
+        except Exception as e:
+            _bk = []
+            st.warning(f"مقدرتش أقرأ قايمة التابات: {str(e)[:120]}")
+        if not _bk:
+            st.info("مفيش نسخ احتياطية قديمة. الشيت نضيف ✅")
+        else:
+            _keep = st.checkbox("احتفظ بأحدث نسخة احتياطية واحدة (للأمان)", value=True, key="china_bk_keep")
+            _bks = [w for w in _bk if str(w.title).startswith("China_backup_")]
+            _del = [w for w in _bk if not (_keep and _bks and w is _bks[-1])]
+            st.caption(f"هيتمسح {len(_del)} تاب من {len(_bk)}: " + "، ".join(str(w.title) for w in _del[:12]) + (" …" if len(_del) > 12 else ""))
+            st.caption("شيت «China» الأساسي مش بيتمسح أبدًا — بس التابات اللي أسماؤها China_backup_… و China_new_tmp…")
+            _ok = st.checkbox("أيوه متأكد، امسحهم", key="china_bk_ok")
+            if st.button(f"🗑️ امسح {len(_del)} تاب", key="china_bk_go", disabled=not (_ok and _del)):
+                n_ok, errs = 0, []
+                for w in _del:
+                    try:
+                        ss.del_worksheet(w)
+                        n_ok += 1
+                        time.sleep(0.4)
+                    except Exception as e:
+                        errs.append(f"{w.title}: {str(e)[:60]}")
+                st.session_state["china_flash"] = f"✅ اتمسح {n_ok} تاب قديم." + (f" ⚠️ فشل {len(errs)}: " + " | ".join(errs[:3]) if errs else "")
+                st.rerun()
     _ctr = _ct_state().get("last")
     with st.expander("🔗 مزامنة Container tracking" + (f" — آخر مرة {_ctr['time']}" if _ctr else ""),
                      expanded=bool(_ctr and (_ctr["error"] or _ctr["notes"]))):
