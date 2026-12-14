@@ -5234,7 +5234,7 @@ def render_pl_table(df, cols, cfg, plat, keys_fn, key, name_col="المنتج"):
     if len(sel) > 8:
         st.caption(f"اتعرض أول 8 بس من {len(sel)}.")
     _b1, _b2 = st.columns(2)
-    if _b1.button(f"🚢 انقل المحدد ({len(sel)}) لطلبيات الصين", key=key + "_mv"):
+    if _b1.button(f"🚢 انقل المحدد ({len(sel)}) لطلبيات الصين", key=key + "_mv_go"):
         cur = _cn_orders_load()
         have = {m["key"] for m in cur}
         add = 0
@@ -5249,7 +5249,7 @@ def render_pl_table(df, cols, cfg, plat, keys_fn, key, name_col="المنتج"):
         _cn_orders_save(cur)
         st.success(f"✅ اتنقل {add} منتج لتاب «طلبيات الصين» (وفضلوا موجودين هنا).")
         st.rerun()
-    if _b2.button(f"↩️ شيل المحدد ({len(sel)}) من طلبيات الصين", key=key + "_rm"):
+    if _b2.button(f"↩️ شيل المحدد ({len(sel)}) من طلبيات الصين", key=key + "_rm_go"):
         rm = {rkeys[i] for i in sel}
         _cn_orders_save([m for m in _cn_orders_load() if m["key"] not in rm])
         st.success("اتشال من طلبيات الصين (لسه موجود في الربح والخسارة).")
@@ -5463,7 +5463,7 @@ def render_cost_freeze_box():
                    "يعني الشهر بياخد تكلفة آخر يوم اتفتح فيه التطبيق. الشهور اللي قبل أول تثبيت بتاخد التكلفة الحالية.")
         if ms:
             st.caption("الشهور المثبّتة: " + "، ".join(ms))
-        if st.button("🧊 ثبّت تكلفة الشهر الحالي دلوقتي", key="acct_cs_now"):
+        if st.button("🧊 ثبّت تكلفة الشهر الحالي دلوقتي", key="acct_cs_now_go"):
             st.success(cost_snapshot_refresh(force=True) or "التكلفة زي ما هي، ما اتغيّرتش من آخر تثبيت.")
 
 
@@ -12867,7 +12867,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                 except Exception:
                                     pass
                                 render_pl_table(_tsh, _tcols, _tcfg, "تريندول",
-                                                lambda r: [r["Barcode"], str(r["Barcode"]).rsplit("-", 1)[0]], "acct_ty_p_tbl")
+                                                lambda r: [r["Barcode"], str(r["Barcode"]).rsplit("-", 1)[0]], "acct_ty_p_tbl_go")
                                 st.caption("مرتبة من الأكتر كمية. الصافي بعد الرسوم = صافي البائع (مبيعات − مرتجعات) بعد عمولة تريندول. التكلفة = تكلفة الوحدة × (مبيع − مرتجع) "
                                            "(على افتراض إن المرتجع رجع للمخزون). الغرامات والفواتير والإعلانات مش على منتج فمش داخلة هنا.")
                                 st.download_button("⬇️ تحميل الربحية (Excel)", data=to_excel(_tsh[[c for c in _tcols if c != "📷"]]), file_name=f"trendyol_profit_{file_timestamp()}.xlsx",
@@ -13097,7 +13097,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                 except Exception:
                                     pass
                                 render_pl_table(_ash, _acols, _acfg, "أمازون",
-                                                lambda r: [r["ASIN"], r["SKU"]], "acct_amz_p_tbl")
+                                                lambda r: [r["ASIN"], r["SKU"]], "acct_amz_p_tbl_go")
                                 st.caption("مرتبة من الأكتر كمية. الصافي بعد الرسوم = إجمالي المعاملات (سعر + شحن − خصم شحن − عمولة − رسوم FBA − رسوم تانية). "
                                            "صافي المبيعات بدون ضريبة = ده ÷ 1.15 (طريقة المحاسب)، والربح = ده − التكلفة. الإعلانات والتخزين والتسويات مش على منتج فبتتخصم في «الربح النهائي» فوق. التكلفة = تكلفة الوحدة × (مبيع − مرتجع) على افتراض إن المرتجع رجع للمخزون.")
                                 st.download_button("⬇️ تحميل الربحية (Excel)", data=to_excel(_ash[[c for c in _acols if c not in ("🔗", "📷")]]), file_name=f"amazon_profit_{file_timestamp()}.xlsx",
@@ -13966,7 +13966,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                 except Exception:
                                     pass
                                 render_pl_table(_sh, _cols, _cfg, "نون",
-                                                lambda r: [r["SKU"], str(r["SKU"]).rsplit("-", 1)[0], r["Partner SKU"]], "acct_noon_p_tbl")
+                                                lambda r: [r["SKU"], str(r["SKU"]).rsplit("-", 1)[0], r["Partner SKU"]], "acct_noon_p_tbl_go")
                                 st.caption("مرتبة من الأكتر كمية. الصافي بعد الرسوم = صافي المبيعات − العمولة − رسوم الشحن/FBN − رسوم أخرى + الدعم، وبعد خصم المرتجعات. "
                                            "التكلفة = تكلفة الوحدة × (مبيع − مرتجع) (على افتراض إن المرتجع رجع للمخزون). رسوم الشحن المباشر ورسوم الإعلانات في الكشف مش داخلة هنا لأنها مش على صنف.")
                                 st.download_button("⬇️ تحميل الربحية (Excel)", data=to_excel(_sh[[c for c in _cols if c not in ("📷",)]]), file_name=f"noon_profit_{file_timestamp()}.xlsx",
