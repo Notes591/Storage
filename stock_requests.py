@@ -4491,7 +4491,7 @@ def _china_format_flat(ws):
 
 @st.cache_resource
 def _china_checked_flags():
-    """علم على مستوى السيرفر كله: فحص ترتيب الأعمدة والمعادلات بيتعمل مرة واحدة بس، مش مع كل جلسة."""
+    """(v2 — مربوط بترتيب الأعمدة) علم على مستوى السيرفر كله: فحص ترتيب الأعمدة والمعادلات بيتعمل مرة واحدة بس، مش مع كل جلسة."""
     return {}
 
 def get_china_flat_ws():
@@ -4502,7 +4502,7 @@ def get_china_flat_ws():
     ws, created, last = None, False, None
     _done = _china_checked_flags()
     ws = st.session_state.get("_ws_existing", {}).get(CHINA_FLAT_TAB)
-    if ws is not None and _done.get("ok"):
+    if ws is not None and _done.get("ok") and _done.get("keys") == tuple(CHINA_FLAT_KEYS):
         st.session_state["china_flat_ws"] = ws
         return ws
     ws = None
@@ -4582,6 +4582,7 @@ def get_china_flat_ws():
         st.warning(f"⚠️ مقدرتش أتأكد من معادلات الصورة/المطلوب دلوقتي: {e}")
     else:
         _done["ok"] = True
+        _done["keys"] = tuple(CHINA_FLAT_KEYS)
     st.session_state["china_flat_ws"] = ws
     if not _done.get("seed_checked"):
         _done["seed_checked"] = True
