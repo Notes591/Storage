@@ -5321,11 +5321,13 @@ def _cs_now_rows(ym):
 def cost_snapshot_refresh(force=False):
     """يحدّث تثبيت الشهر الحالي بس. بيرجع رسالة قصيرة أو None لو مفيش حاجة اتعملت."""
     today_s = datetime.now().strftime("%Y-%m-%d")
-    if not force and st.session_state.get("_cs_done") == today_s:
-        return None
+    if not force and (_SH.get("cs_day") == today_s or st.session_state.get("_cs_done") == today_s):
+        return None            # اتعمل النهارده على السيرفر (مرة واحدة لكل الجلسات) — مفيش حاجة تتحسب ولا تتقرا
+    _SH["cs_day"] = today_s    # نحجز اليوم الأول عشان جلسة تانية ما تبدأش نفس الشغل
     ym = datetime.now().strftime("%Y-%m")
     rows = _cs_now_rows(ym)
     if not rows:
+        _SH["cs_day"] = None
         return "مفيش تكاليف في تاب التكويد — ما اتثبّتش حاجة."
     ws = _ws_once(_CS_PREFIX + ym, _CS_HDR)
     cur = get_cached(ws, force=True)
@@ -5338,35 +5340,44 @@ def cost_snapshot_refresh(force=False):
     old = {(r[1], r[2]): _f(r[3]) for r in cur[1:] if len(r) >= 4}
     new = {(r[1], r[2]): _f(r[3]) for r in rows}
     st.session_state["_cs_done"] = today_s
-    st.session_state.pop("_cs_months", None)
-    st.session_state.pop(f"_csm_{ym}", None)
+    _SH.pop("cs_months", None)
+    _SH.setdefault("cs_maps", {}).pop(ym, None)
     if old == new:
         return None
     if len(cur) > 1 and not safe_delete_all(ws):
+        _SH["cs_day"] = None
         return "⚠️ ما قدرتش أمسح التثبيت القديم للشهر ده — جرّب تاني."
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     ok = True
     for i in range(0, len(rows), 2000):
         ok = safe_batch_append(ws, [r + [stamp] for r in rows[i:i + 2000]]) and ok
     clear_cache(ws)
+    if not ok:
+        _SH["cs_day"] = None
+    _SH.pop("cs_months", None)
     return (f"🧊 اتثبّتت تكلفة {ym}: {len(rows):,} منتج" if ok else "⚠️ التثبيت اتكتب ناقص — اضغط «ثبّت دلوقتي» تاني.")
 
 def _cs_months():
     """الشهور اللي ليها تثبيت (YYYY-MM)."""
-    v = st.session_state.get("_cs_months")
-    if v is not None:
-        return v
+    e = _SH.get("cs_months")
+    if e is not None and time.time() - e[0] < 600:
+        return e[1]
     try:
-        v = sorted(w.title[len(_CS_PREFIX):] for w in ss.worksheets() if w.title.startswith(_CS_PREFIX))
+        if hasattr(ss, "_titles"):          # وضع PostgreSQL: أسماء التابات من القاعدة بس (من غير أي طلب لجوجل)
+            ts = ss._titles()
+        else:
+            ts = [w.title for w in ss.worksheets()]
+        v = sorted(t[len(_CS_PREFIX):] for t in ts if str(t).startswith(_CS_PREFIX))
     except Exception:
         v = []
-    st.session_state["_cs_months"] = v
+    _SH["cs_months"] = (time.time(), v)
     return v
 
 def _cs_map(ym):
-    k = f"_csm_{ym}"
-    if k in st.session_state:
-        return st.session_state[k]
+    cache = _SH.setdefault("cs_maps", {})
+    e = cache.get(ym)
+    if e is not None and time.time() - e[0] < (600 if ym == datetime.now().strftime("%Y-%m") else 86400):
+        return e[1]
     m = {"S": {}, "A": {}}
     try:
         for r in get_cached(_ws_once(_CS_PREFIX + ym, _CS_HDR))[1:]:
@@ -5377,7 +5388,7 @@ def _cs_map(ym):
                     pass
     except Exception as e:
         print("cost snapshot read failed ->", e)
-    st.session_state[k] = m
+    cache[ym] = (time.time(), m)
     return m
 
 def _cs_cost_fn(ym, keys_fn, fallback):
