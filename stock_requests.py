@@ -5315,7 +5315,7 @@ def render_pl_table(df, cols, cfg, plat, keys_fn, key, name_col="المنتج"):
 
 def _render_pl_table_impl(df, cols, cfg, plat, keys_fn, key, name_col="المنتج"):
     """جدول الربح والخسارة + عمود التكويد وحالة الصين. دوس على صف (أو أكتر) تشوف شحنات الصين بتاعته، وتقدر تنقله لتاب «طلبيات الصين» (بيفضل موجود هنا)."""
-    moved = {m["key"] for m in _cn_orders_load()}
+    moved = {m["key"] for m in _cn_orders_load() if m.get("hidden")}
     codes, shorts, flags, rkeys = [], [], [], []
     for _, r in df.iterrows():
         ks = []
@@ -5327,7 +5327,7 @@ def _render_pl_table_impl(df, cols, cfg, plat, keys_fn, key, name_col="المن�
         rk = code or (ks[0] if ks else "")
         codes.append(code)
         shorts.append(_pl_china_short(ks))
-        flags.append("📌 في طلبيات الصين" if rk and rk in moved else "")
+        flags.append("🙈 مخفي من طلبيات الصين" if rk and rk in moved else "")
         rkeys.append(rk)
     d = df.assign(**{"🏷️ كود": codes, "🚢 الصين": shorts, "📌": flags}).reset_index(drop=True)
     show = list(cols)
@@ -5345,7 +5345,7 @@ def _render_pl_table_impl(df, cols, cfg, plat, keys_fn, key, name_col="المن�
     except Exception:
         st.dataframe(d[show], use_container_width=True, hide_index=True, column_config=cfg)
     if not sel:
-        st.caption("👆 دوس على صف (أو أكتر) تشوف شحنات الصين بتاعة الكود (في المصنع ولا في البحر ولا فين)، وتقدر تنقل المحدد لتاب «🚢 طلبيات الصين».")
+        st.caption("👆 دوس على صف (أو أكتر) تشوف شحنات الصين بتاعة الكود (في المصنع ولا في البحر ولا فين)، وتقدر تخفيه من تاب «🚢 طلبيات الصين».")
         return d
     st.markdown(f"**المحدد: {len(sel)} منتج**")
     for i in sel[:8]:
@@ -5365,25 +5365,25 @@ def _render_pl_table_impl(df, cols, cfg, plat, keys_fn, key, name_col="المن�
     if len(sel) > 8:
         st.caption(f"اتعرض أول 8 بس من {len(sel)}.")
     _b1, _b2 = st.columns(2)
-    if _b1.button(f"🚢 انقل المحدد ({len(sel)}) لطلبيات الصين", key=key + "_mv_go"):
+    if _b1.button(f"🙈 اخفِ المحدد ({len(sel)}) من طلبيات الصين", key=key + "_mv_go"):
         cur = _cn_orders_load()
-        have = {m["key"] for m in cur}
-        add = 0
         for i in sel:
-            if rkeys[i] and rkeys[i] not in have:
+            if rkeys[i]:
                 r = d.iloc[i]
-                cur.append({"key": rkeys[i], "code": codes[i], "name": str(r.get(name_col, ""))[:80], "plat": plat,
-                            "sku": next((k for k in (str(x or "").strip().upper() for x in keys_fn(r)) if k), ""),
-                            "added": datetime.now().strftime("%Y-%m-%d")})
-                have.add(rkeys[i])
-                add += 1
+                _cn_upsert(cur, {"key": rkeys[i], "code": codes[i], "name": str(r.get(name_col, ""))[:80], "plat": plat,
+                                 "sku": next((k for k in (str(x or "").strip().upper() for x in keys_fn(r)) if k), ""),
+                                 "added": datetime.now().strftime("%Y-%m-%d")}, hidden=True)
         _cn_orders_save(cur)
-        st.success(f"✅ اتنقل {add} منتج لتاب «طلبيات الصين» (وفضلوا موجودين هنا).")
+        st.success("اتخفى من طلبيات الصين (لسه موجود هنا).")
         st.rerun()
-    if _b2.button(f"↩️ شيل المحدد ({len(sel)}) من طلبيات الصين", key=key + "_rm_go"):
+    if _b2.button(f"↩️ رجّع المحدد ({len(sel)}) لطلبيات الصين", key=key + "_rm_go"):
         rm = {rkeys[i] for i in sel}
-        _cn_orders_save([m for m in _cn_orders_load() if m["key"] not in rm])
-        st.success("اتشال من طلبيات الصين (لسه موجود في الربح والخسارة).")
+        cur = _cn_orders_load()
+        for x in cur:
+            if x["key"] in rm:
+                x["hidden"] = False
+        _cn_orders_save(cur)
+        st.success("اتعاد ظهوره في طلبيات الصين.")
         st.rerun()
     return d
 
@@ -5404,58 +5404,140 @@ def _cn_p_cost(su, pu):
     return None
 
 
-def _cn_noon_profit_g(d_from, d_to, vat_on, stor_on):
-    """جدول ربحية كل SKU نون للفترة — نفس حساب «💹 ربحية المنتجات» (تكلفة مثبّتة شهريًا + خصم التخزين)، لكل المتاجر."""
-    vat = calc.NOON_VAT if vat_on else 1.0
-    ver = st.session_state.get("acct_noon_ver", 0)
-
-    def _m(a, b, cf):
-        _pp, _e, _a = _noon_light_profit(None, a, b, ver)
-        return calc.acct_noon_profit_finish(_pp, cf, None, vat, True, _noon_pg_order_items)
-    g = _pl_by_month(_m, d_from, d_to,
-                     lambda ym: _cs_cost_fn(ym, lambda su, pu: [("S", su), ("S", _cn_base(su)), ("S", pu)], _cn_p_cost),
-                     _cn_p_cost, ["SKU"], lambda x: x["صافي المبيعات"])
-    if g is None or g.empty:
-        return pd.DataFrame(), vat
-    g = g.copy()
-    g["التخزين"] = 0.0
-    if stor_on and hasattr(calc, "acct_noon_storage"):
+def _cn_t_cost(bu):
+    for _kx in (bu, _cn_base(bu)):
         try:
-            sg, stt = calc.acct_noon_storage(_acct_load("Noon_Storage_API"), None, d_from, d_to, vat)
-            if stt and (stt["net"] != 0 or stt["charge"] != 0):
-                sm = sg.set_index("SKU")["الصافي"]
-                g["التخزين"] = g["SKU"].astype(str).str.strip().str.upper().map(sm).fillna(0.0)
-                g["الربح"] = g["الربح"] - g["التخزين"]
-        except Exception as e:
-            print("china tab storage failed ->", e)
-    return g, vat
+            _cv = resolve_unit_cost(_kx, None)
+        except Exception:
+            _cv = None
+        if _cv is not None:
+            return _cv
+    return None
 
 
-def _cn_item_row(m, g):
-    """بيجمع صفوف g اللي تخص المنتج (SKU أو SKU من غير -1 أو Partner SKU أو نفس الكود) في صف واحد."""
+def _cn_a_cost(su, au):
+    for _sk, _ak2 in ((su, au), (su, None)):
+        try:
+            _cv = resolve_unit_cost(_sk, _ak2)
+        except Exception:
+            _cv = None
+        if _cv is not None:
+            return _cv
+    return None
+
+
+def _cn_plat_of(m):
+    p = str(m.get("plat", ""))
+    return "ty" if "تريند" in p else ("amz" if ("أمازون" in p or "امازون" in p) else "noon")
+
+
+def _cn_profit_g(kind, d_from, d_to, vat_on, stor_on):
+    """جدول ربحية كل منتج للمنصة والفترة — نفس حساب «💹 ربحية المنتجات» بالظبط (بما فيه تثبيت التكلفة الشهرية). بيرجع (g, vk, ملاحظة)."""
+    ver = st.session_state.get("acct_noon_ver", 0)
+    if kind == "noon":
+        vat = calc.NOON_VAT if vat_on else 1.0
+
+        def _m(a, b, cf):
+            _pp, _e, _a = _noon_light_profit(None, a, b, ver)
+            return calc.acct_noon_profit_finish(_pp, cf, None, vat, True, _noon_pg_order_items)
+        g = _pl_by_month(_m, d_from, d_to,
+                         lambda ym: _cs_cost_fn(ym, lambda su, pu: [("S", su), ("S", _cn_base(su)), ("S", pu)], _cn_p_cost),
+                         _cn_p_cost, ["SKU"], lambda x: x["صافي المبيعات"])
+        if g is None or g.empty:
+            return pd.DataFrame(), vat, ""
+        g = g.copy()
+        g["التخزين"] = 0.0
+        if stor_on and hasattr(calc, "acct_noon_storage"):
+            try:
+                sg, stt = calc.acct_noon_storage(_acct_load("Noon_Storage_API"), None, d_from, d_to, vat)
+                if stt and (stt["net"] != 0 or stt["charge"] != 0):
+                    sm = sg.set_index("SKU")["الصافي"]
+                    g["التخزين"] = g["SKU"].astype(str).str.strip().str.upper().map(sm).fillna(0.0)
+                    g["الربح"] = g["الربح"] - g["التخزين"]
+            except Exception as e:
+                print("china tab storage failed ->", e)
+        return g, vat, ""
+    if kind == "ty":
+        vat = calc.NOON_VAT if vat_on else 1.0
+        ws = _acct_ws("Trendyol_Finance_API")
+        fin = _memo_from_sheet(ws, "acct_ty_df", calc.acct_ty_rows_to_df) if ws is not None else None
+        if fin is None or fin.empty:
+            return pd.DataFrame(), vat, "مفيش بيانات في Trendyol_Finance_API."
+        tpm = get_ty_products() or {}
+        g = _pl_by_month(lambda a, b, cf: calc.acct_ty_profit(fin, a, b, cf, lambda bu: (tpm.get("name") or {}).get(bu), vat=vat), d_from, d_to,
+                         lambda ym: _cs_cost_fn(ym, lambda bu: [("S", bu), ("S", _cn_base(bu))], _cn_t_cost),
+                         _cn_t_cost, ["Barcode"], lambda x: x["إجمالي المبيعات"] - x["قيمة المرتجع"])
+        return (g if g is not None else pd.DataFrame()), vat, ""
+    ws = _acct_ws("Amazon_Finance_API")
+    fin = _memo_from_sheet(ws, "acct_amz_df", calc.acct_amz_rows_to_df) if ws is not None else None
+    if fin is None or fin.empty:
+        return pd.DataFrame(), 1.0 + calc.AMZ_VAT, "مفيش بيانات في Amazon_Finance_API."
+    g = _pl_by_month(lambda a, b, cf: calc.acct_amz_profit(fin, a, b, cf), d_from, d_to,
+                     lambda ym: _cs_cost_fn(ym, lambda su, au: [("A", au), ("S", su)], _cn_a_cost),
+                     _cn_a_cost, ["ASIN"], lambda x: (x["إجمالي المبيعات"] - x["قيمة المرتجع"]) / (1.0 + calc.AMZ_VAT))
+    return (g if g is not None else pd.DataFrame()), 1.0 + calc.AMZ_VAT, ""
+
+
+_CN_AGG = {
+    "noon": ("مبيع", "مرتجع", "صافي الكمية", "صافي المبيعات", "_بيع", "الرسوم", "دعم", "الصافي بعد الرسوم", "إجمالي التكلفة", "التخزين", "الربح"),
+    "ty": ("مبيع", "مرتجع", "صافي الكمية", "إجمالي المبيعات", "قيمة المرتجع", "العمولة", "الصافي بعد الرسوم", "إجمالي التكلفة", "الربح"),
+    "amz": ("مبيع", "مرتجع", "صافي الكمية", "إجمالي المبيعات", "قيمة المرتجع", "العمولة", "رسوم FBA", "باقي الرسوم", "الصافي بعد الرسوم",
+            "صافي المبيعات (بدون ضريبة)", "إجمالي التكلفة", "الربح"),
+}
+
+
+def _cn_row_ids(kind, r):
+    if kind == "noon":
+        su, pu = str(r["SKU"]).strip().upper(), str(r["Partner SKU"]).strip().upper()
+        return [su, _cn_base(su), pu]
+    if kind == "ty":
+        bu = str(r["Barcode"]).strip().upper()
+        return [bu, _cn_base(bu)]
+    return [str(r["ASIN"]).strip().upper(), str(r["SKU"]).strip().upper()]
+
+
+def _cn_item_row(m, g, kind="noon"):
+    """بيجمع صفوف g اللي تخص المنتج (نفس الـ SKU/Barcode/ASIN أو نفس الكود) في صف واحد."""
     keys = {str(k).strip().upper() for k in (m.get("sku", ""), m.get("key", ""), m.get("code", "")) if k}
     code = str(m.get("code") or "").strip().upper()
     if g is None or g.empty:
         return None
     sel = []
     for ix, r in g.iterrows():
-        su, pu = str(r["SKU"]).strip().upper(), str(r["Partner SKU"]).strip().upper()
-        if su in keys or _cn_base(su) in keys or pu in keys:
+        ids = _cn_row_ids(kind, r)
+        if any(x and x in keys for x in ids):
             sel.append(ix)
             continue
         if code:
-            rc = (_pl_code(su) or _pl_code(_cn_base(su)) or _pl_code(pu) or "").strip().upper()
-            if rc and rc == code:
+            rc = next((c for c in (_pl_code(x) for x in ids if x) if c), "")
+            if rc and rc.strip().upper() == code:
                 sel.append(ix)
     if not sel:
         return None
     x = g.loc[sel]
-    out = {c: float(x[c].sum()) for c in ("مبيع", "مرتجع", "صافي الكمية", "صافي المبيعات", "_بيع", "الرسوم", "دعم",
-                                         "الصافي بعد الرسوم", "إجمالي التكلفة", "التخزين", "الربح") if c in x.columns}
+    out = {c: float(x[c].sum()) for c in _CN_AGG[kind] if c in x.columns}
     out["تكلفة ناقصة"] = bool(x["تكلفة ناقصة"].any())
-    out["SKU"] = str(x.iloc[0]["SKU"]).strip()
-    out["Partner SKU"] = str(x.iloc[0]["Partner SKU"]).strip()
+    first = x.iloc[0]
+    if kind == "noon":
+        out["SKU"], out["Partner SKU"] = str(first["SKU"]).strip(), str(first["Partner SKU"]).strip()
+    elif kind == "ty":
+        out["Barcode"] = str(first["Barcode"]).strip()
+    else:
+        out["ASIN"], out["SKU"] = str(first["ASIN"]).strip(), str(first["SKU"]).strip()
     return out
+
+
+def _cn_rho(kind, a, vkk):
+    """(نسبة الصافي بعد الرسوم من سعر البيع، قاسم الضريبة) من أرقام نفس جدول الربحية — أساس حساب «لو السعر كان كذا». None لو مفيش مبيعات."""
+    if not a or not a.get("مبيع"):
+        return None
+    if kind == "noon":
+        sold = a.get("_بيع") or 0.0
+        return ((sold + a["الرسوم"] + a["دعم"]) / sold, vkk) if sold else None
+    base = a["إجمالي المبيعات"] - a["قيمة المرتجع"]
+    if base <= 0:
+        return None
+    return a["الصافي بعد الرسوم"] / base, (vkk if kind == "ty" else 1.0 + calc.AMZ_VAT)
 
 
 def _cn_img(m):
@@ -5471,7 +5553,7 @@ def _cn_img(m):
 
 
 def _cn_order_pdf(items, title_note=""):
-    """PDF طلبية الصين: صورة + كود + اسم + SKU + كمية + تكلفة. items = [{img,code,name,sku,qty,cost}]. بيرجع bytes."""
+    """PDF طلبية الصين: صورة + كود + كمية بس. items = [{img,code,qty}]. بيرجع bytes."""
     import io as _io
     import os as _os
     from reportlab.lib import colors
@@ -5522,30 +5604,74 @@ def _cn_order_pdf(items, title_note=""):
         except Exception:
             return ""
     buf = _io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=10 * mm, rightMargin=10 * mm, topMargin=12 * mm, bottomMargin=12 * mm)
-    head = ["#", "Image" if not ar else shape("الصورة"), "Code" if not ar else shape("الكود"), "Product" if not ar else shape("المنتج"),
-            "SKU", "Qty" if not ar else shape("الكمية"), "Unit cost" if not ar else shape("تكلفة الوحدة"), "Total" if not ar else shape("الإجمالي")]
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=12 * mm, rightMargin=12 * mm, topMargin=12 * mm, bottomMargin=12 * mm)
+    head = ["#", "Image" if not ar else shape("الصورة"), "Code" if not ar else shape("الكود"), "Qty" if not ar else shape("الكمية")]
     data = [[Paragraph(h, stl_h) for h in head]]
-    tq, tc = 0, 0.0
+    tq = 0
+    stl_b = ParagraphStyle("b", fontName=font, fontSize=11, leading=13)
     for n, it in enumerate(items, 1):
         q = int(it.get("qty") or 0)
-        c = it.get("cost")
-        tot = (float(c) * q) if c is not None else None
         tq += q
-        tc += tot or 0.0
-        data.append([str(n), _img(it.get("img")), Paragraph(str(it.get("code", "")), stl), Paragraph(shape(str(it.get("name", ""))[:90]), stl),
-                     Paragraph(str(it.get("sku", "")), stl), f"{q:,}",
-                     f"{float(c):,.2f}" if c is not None else "-", f"{tot:,.0f}" if tot is not None else "-"])
-    data.append(["", "", "", Paragraph("<b>Total</b>" if not ar else shape("الإجمالي"), stl), "", f"{tq:,}", "", f"{tc:,.0f}"])
-    t = Table(data, colWidths=[8 * mm, 22 * mm, 26 * mm, 56 * mm, 30 * mm, 14 * mm, 20 * mm, 18 * mm], repeatRows=1)
+        data.append([str(n), _img(it.get("img")), Paragraph(str(it.get("code", "")), stl_b), Paragraph(f"<b>{q:,}</b>", stl_b)])
+    data.append(["", "", Paragraph("<b>Total</b>" if not ar else shape("الإجمالي"), stl_b), Paragraph(f"<b>{tq:,}</b>", stl_b)])
+    t = Table(data, colWidths=[10 * mm, 30 * mm, 90 * mm, 40 * mm], repeatRows=1)
     t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#334155")), ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
-                           ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("FONTNAME", (0, 0), (-1, -1), font), ("FONTSIZE", (0, 0), (-1, -1), 8),
+                           ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("FONTNAME", (0, 0), (-1, -1), font), ("FONTSIZE", (0, 0), (-1, -1), 9),
                            ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor("#f8fafc")]),
                            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#e2e8f0"))]))
     ttl = shape("طلبية الصين") if ar else "China Order"
     story = [Paragraph(ttl, stl_t), Paragraph(datetime.now().strftime("%Y-%m-%d") + (("  |  " + shape(title_note)) if title_note else ""), stl), Spacer(1, 4 * mm), t]
     doc.build(story)
     return buf.getvalue()
+
+
+def _cn_order_xlsx(items, order_no=""):
+    """إكسيل طلبية الصين: صورة + كود + كمية بس. items = [{img,code,qty}]. بيرجع bytes."""
+    import io as _io
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image as XLImage
+    from openpyxl.styles import Font, Alignment, PatternFill
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "China Order"
+    ws.append(["طلبية رقم", order_no, ""])
+    ws.append(["الصورة", "الكود", "الكمية"])
+    for c in ws[2]:
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="334155")
+        c.alignment = Alignment(horizontal="center")
+    ws.column_dimensions["A"].width = 16
+    ws.column_dimensions["B"].width = 26
+    ws.column_dimensions["C"].width = 12
+    for n, it in enumerate(items, 3):
+        ws.append(["", str(it.get("code", "")), int(it.get("qty") or 0)])
+        ws.row_dimensions[n].height = 70
+        for col in "BC":
+            ws[f"{col}{n}"].alignment = Alignment(horizontal="center", vertical="center")
+        url = it.get("img")
+        if url:
+            try:
+                import requests
+                from PIL import Image as PILImage
+                r = requests.get(url, timeout=6)
+                r.raise_for_status()
+                im = PILImage.open(_io.BytesIO(r.content)).convert("RGB")
+                im.thumbnail((90, 90))
+                bf = _io.BytesIO()
+                im.save(bf, "PNG")
+                bf.seek(0)
+                xi = XLImage(bf)
+                xi.width, xi.height = im.size
+                ws.add_image(xi, f"A{n}")
+            except Exception:
+                pass
+    ws.append(["", "الإجمالي", sum(int(it.get("qty") or 0) for it in items)])
+    for c in ws[ws.max_row]:
+        c.font = Font(bold=True)
+        c.alignment = Alignment(horizontal="center")
+    bf = _io.BytesIO()
+    wb.save(bf)
+    return bf.getvalue()
 
 
 def render_china_orders_tab():
@@ -5557,172 +5683,293 @@ def render_china_orders_tab():
     return _frag()
 
 
+def _cn_item_img_link(kind, m, a):
+    if kind == "noon":
+        su = str((a or {}).get("SKU") or m.get("sku", "")).strip()
+        pu = str((a or {}).get("Partner SKU", "")).strip()
+        img = _cn_img(m)
+        try:
+            link = calc.build_noon_link(su) or calc.build_noon_link(pu) if su else None
+        except Exception:
+            link = None
+        return img, link
+    if kind == "ty":
+        bu = str((a or {}).get("Barcode") or m.get("sku", "")).strip().upper()
+        try:
+            tpm = get_ty_products() or {}
+        except Exception:
+            tpm = {}
+        return (tpm.get("img") or {}).get(bu) or None, (tpm.get("url") or {}).get(bu) or None
+    au = str((a or {}).get("ASIN") or m.get("sku", "")).strip()
+    try:
+        im = get_links_map_asin().get(au.upper(), "") or None
+    except Exception:
+        im = None
+    return im, (f"https://www.amazon.sa/dp/{au}" if au else None)
+
+
+def _cn_items_from_g(kind, g, lst):
+    """كل منتجات الربح والخسارة للمنصة دي بتظهر لوحدها. lst = اللي اتحفظ (سعر/كمية/مخفي). بيرجع (المنتجات الظاهرة، المخفية)."""
+    ov = {x["key"]: x for x in lst if _cn_plat_of(x) == kind}
+    plat = {"noon": "نون", "ty": "تريندول", "amz": "أمازون"}[kind]
+    name_col = "المنتج"
+    seen, out = {}, []
+    if g is not None and not g.empty:
+        for _, r in g.iterrows():
+            ks = [k for k in _cn_row_ids(kind, r) if k]
+            code = next((c for c in (_pl_code(k) for k in ks) if c), "")
+            rk = code or (ks[0] if ks else "")
+            if not rk or rk in seen:
+                continue
+            o = ov.get(rk, {})
+            m = {"key": rk, "code": code, "name": str(r.get(name_col, "") or o.get("name", ""))[:80], "plat": plat,
+                 "sku": ks[0], "price": o.get("price"), "qty": o.get("qty"), "hidden": bool(o.get("hidden")),
+                 "added": o.get("added", datetime.now().strftime("%Y-%m-%d"))}
+            seen[rk] = m
+            out.append(m)
+    for k, o in ov.items():                                   # منتجات محفوظة ملهاش مبيعات في الفترة دي
+        if k not in seen and (o.get("qty") or o.get("hidden")):
+            m = dict(o)
+            m.setdefault("plat", plat)
+            seen[k] = m
+            out.append(m)
+    return [m for m in out if not m.get("hidden")], [m for m in out if m.get("hidden")]
+
+
+def _cn_upsert(lst, m, **kw):
+    for x in lst:
+        if x.get("key") == m["key"] and _cn_plat_of(x) == _cn_plat_of(m):
+            x.update(kw)
+            return
+    n = {k: m.get(k) for k in ("key", "code", "name", "plat", "sku", "added")}
+    n.update(kw)
+    lst.append(n)
+
+
+_CN_LABEL = {"noon": "🟢 نون", "ty": "🟣 تريندول", "amz": "🟠 أمازون"}
+_CN_COLS = {
+    "noon": ["📷", "🔗", "الحالة", "الكود", "المنتج", "مبيع", "مرتجع", "صافي الكمية", "صافي المبيعات", "الرسوم", "دعم", "الصافي بعد الرسوم",
+             "تكلفة الوحدة", "إجمالي التكلفة", "التخزين", "الربح", "هامش %"],
+    "ty": ["📷", "🔗", "الحالة", "الكود", "المنتج", "مبيع", "مرتجع", "صافي الكمية", "إجمالي المبيعات", "قيمة المرتجع", "العمولة",
+           "الصافي بعد الرسوم", "تكلفة الوحدة", "إجمالي التكلفة", "الربح", "هامش %"],
+    "amz": ["📷", "🔗", "الحالة", "الكود", "المنتج", "مبيع", "مرتجع", "صافي الكمية", "إجمالي المبيعات", "قيمة المرتجع", "العمولة", "رسوم FBA",
+            "باقي الرسوم", "الصافي بعد الرسوم", "صافي المبيعات (بدون ضريبة)", "تكلفة الوحدة", "إجمالي التكلفة", "الربح", "هامش %"],
+}
+_CN_FEE_COLS = {"noon": ("الرسوم", "دعم", "التخزين"), "ty": ("قيمة المرتجع", "العمولة"), "amz": ("قيمة المرتجع", "العمولة", "رسوم FBA", "باقي الرسوم")}
+_CN_SALES_COL = {"noon": "صافي المبيعات", "ty": "إجمالي المبيعات", "amz": "إجمالي المبيعات"}
+_CN_P = "تكلفة تجريبية للوحدة"
+_CN_Q = "كمية الطلب"
+
+
 def _render_china_orders_impl():
-    """تاب «طلبيات الصين»: المنتجات اللي اخترتها من الربح والخسارة — بنفس تفاصيل الربحية + سعر تجريبي + كمية طلب + PDF."""
+    """تاب «طلبيات الصين»: نفس «ربحية المنتجات» لكل منصة (نون / تريندول / أمازون) للمنتجات اللي اخترتها + سعر تجريبي (عرض مؤقت)
+    + كمية طلب + PDF. التكلفة بتتحسب بتثبيت كل شهر زي ما في الربح والخسارة."""
     st.markdown("### 🚢 طلبيات الصين")
-    st.caption("المنتجات اللي نقلتها من «الربح والخسارة». لسه موجودة هناك. من هنا تشوف ربحية كل منتج، وتجرّب سعر، وتحدد كمية الطلب وتطلع PDF. "
-               "حالة الشحنات (في البحر / في المصنع…) تحت في «التفاصيل».")
+    st.caption("كل منتجات «الربح والخسارة» بتظهر هنا لوحدها (من غير نقل). من هنا تشوف ربحية كل منتج بنفس حسابها، وتجرّب تكلفة مؤقتة، "
+               "وتحدد كمية الطلب وتطلع PDF. المنتج اللي مش بتطلبه من الصين اخفيه، وتقدر ترجّعه. حالة الشحنات تحت في «التفاصيل».")
     lst = _cn_orders_load()
-    if not lst:
-        st.info("لسه مفيش منتجات. روح «حسابات المتاجر ← ربحية المنتجات»، اختار صفوف، ودوس «انقل لطلبيات الصين».")
-        return
     today = datetime.now().date()
-    # ── الفترة ──
+    pick = st.radio("المنصة", list(_CN_LABEL.values()), horizontal=True, key="cno_plat", label_visibility="collapsed")
+    kind = next(k for k, lab in _CN_LABEL.items() if pick.startswith(lab))
     c1, c2, c3 = st.columns([2, 1, 1])
-    per = c1.radio("فترة الربحية", ["آخر 30 يوم", "آخر 60 يوم", "آخر 90 يوم", "من أول السنة", "مخصص"], horizontal=True, key="cno_period", index=2)
-    vat_on = c2.checkbox("🧾 بدون ضريبة 15%", value=True, key="cno_vat", help="زي «ربحية المنتجات»: الأرقام ÷ 1.15.")
-    stor_on = c3.checkbox("🏬 اخصم التخزين", value=True, key="cno_stor")
+    _mlist = []
+    _cur = datetime(today.year, today.month, 1).date()
+    for _i in range(18):
+        _y, _mo = _cur.year, _cur.month - _i
+        while _mo <= 0:
+            _mo += 12
+            _y -= 1
+        _mlist.append(f"{_y}-{_mo:02d}")
+    per = c1.selectbox("📅 الشهر / الفترة", _mlist + ["آخر 90 يوم", "من أول السنة", "مخصص"], index=0, key="cno_period",
+                       help="اختار الشهر اللي عايز تشوف ربحيته (بتكلفته المثبّتة)، أو فترة تانية.")
+    vat_on = c2.checkbox("🧾 بدون ضريبة 15%", value=True, key="cno_vat", help="زي «ربحية المنتجات»: الأرقام ÷ 1.15 (أمازون دايمًا بدون ضريبة زي المحاسب).")
+    stor_on = c3.checkbox("🏬 اخصم التخزين (نون)", value=True, key="cno_stor")
     if per == "مخصص":
         dd1, dd2 = st.columns(2)
-        d_from = dd1.date_input("من", value=today - timedelta(days=90), key="cno_from")
+        d_from = dd1.date_input("من", value=today - timedelta(days=30), key="cno_from")
         d_to = dd2.date_input("إلى", value=today, key="cno_to")
+    elif per == "آخر 90 يوم":
+        d_from, d_to = today - timedelta(days=90), today
+    elif per == "من أول السنة":
+        d_from, d_to = datetime(today.year, 1, 1).date(), today
     else:
-        n = {"آخر 30 يوم": 30, "آخر 60 يوم": 60, "آخر 90 يوم": 90}.get(per)
-        d_from = (today - timedelta(days=n)) if n else datetime(today.year, 1, 1).date()
-        d_to = today
-    # ── الحساب (مرة لكل فترة/إعدادات) ──
-    sig = (str(d_from), str(d_to), bool(vat_on), bool(stor_on), st.session_state.get("acct_noon_ver", 0))
-    cache = st.session_state.get("_cno_prof")
-    if not cache or cache[0] != sig:
-        try:
-            with st.spinner("بحسب ربحية المنتجات…"):
-                g, vk = _cn_noon_profit_g(d_from, d_to, vat_on, stor_on)
-            cache = (sig, g, vk, None)
-        except Exception as e:
-            cache = (sig, pd.DataFrame(), 1.0, str(e)[:160])
-        st.session_state["_cno_prof"] = cache
-    _sg, g, vk, perr = cache
-    if perr:
-        st.warning(f"⚠️ مقدرتش أحسب الربحية: {perr}")
-    vkk = vk if (vk and vk > 1) else 1.0
-
-    rows, calc_rows = [], []
-    for m in lst:
-        ks = [k for k in (m.get("sku", ""), m.get("key", "")) if k]
-        noon = "نون" in str(m.get("plat", ""))
-        a = _cn_item_row(m, g) if noon else None
-        unit_cost = None
-        try:
-            unit_cost = _cn_p_cost(str(m.get("sku", "") or m.get("key", "")).strip().upper(), "")
-        except Exception:
-            pass
-        r = {"📷": _cn_img(m), "الحالة": "⚪", "الكود": m.get("code") or m.get("key"), "المنتج": m.get("name", ""), "المنصة": m.get("plat", "")}
-        if a:
-            nq = a.get("صافي الكمية", 0)
-            r.update({"الحالة": "⚠️" if a["تكلفة ناقصة"] else ("🟢" if a["الربح"] >= 0 else "🔴"), "مبيع": int(a["مبيع"]), "مرتجع": int(a["مرتجع"]),
-                      "صافي الكمية": int(nq), "صافي المبيعات": a["صافي المبيعات"], "الرسوم": a["الرسوم"], "دعم": a["دعم"],
-                      "الصافي بعد الرسوم": a["الصافي بعد الرسوم"],
-                      "تكلفة الوحدة": (a["إجمالي التكلفة"] / nq) if nq else (float(unit_cost) if unit_cost is not None else None),
-                      "إجمالي التكلفة": a["إجمالي التكلفة"], "التخزين": a["التخزين"], "الربح": a["الربح"],
-                      "هامش %": (a["الربح"] / a["صافي المبيعات"] * 100) if a["صافي المبيعات"] else 0.0})
-        else:
-            r.update({"تكلفة الوحدة": float(unit_cost) if unit_cost is not None else None})
-        r["سعر تجريبي (شامل الضريبة)"] = m.get("price") or None
-        r["كمية الطلب"] = int(m.get("qty") or 0)
-        rows.append(r)
-        calc_rows.append(a)
-    df = pd.DataFrame(rows)
-    num = ("صافي المبيعات", "الرسوم", "دعم", "الصافي بعد الرسوم", "إجمالي التكلفة", "التخزين", "الربح")
-    cfg = {c: st.column_config.NumberColumn(c, format="%.0f") for c in num}
-    cfg["تكلفة الوحدة"] = st.column_config.NumberColumn("تكلفة الوحدة", format="%.2f")
-    cfg["هامش %"] = st.column_config.NumberColumn("هامش %", format="%.1f")
-    cfg["📷"] = st.column_config.ImageColumn("📷", width="small")
-    cfg["سعر تجريبي (شامل الضريبة)"] = st.column_config.NumberColumn("سعر تجريبي (شامل الضريبة)", min_value=0.0, step=1.0, format="%.2f",
-                                                                      help="اكتب سعر بيع وبعدين دوس «🧮 احسب» تحت.")
-    cfg["كمية الطلب"] = st.column_config.NumberColumn("كمية الطلب", min_value=0, step=1, format="%d")
-    order = ["📷", "الحالة", "الكود", "المنتج", "المنصة", "مبيع", "مرتجع", "صافي الكمية", "صافي المبيعات", "الرسوم", "دعم", "الصافي بعد الرسوم",
-             "تكلفة الوحدة", "إجمالي التكلفة", "التخزين", "الربح", "هامش %", "سعر تجريبي (شامل الضريبة)", "كمية الطلب"]
-    for c in order:
-        if c not in df.columns:
-            df[c] = None
-    st.caption(f"📅 الربحية من {d_from} إلى {d_to}" + (" · بدون ضريبة" if vkk > 1 else " · شامل الضريبة") + " · 🟢 رابح · 🔴 خاسر · ⚠️ تكلفة ناقصة · ⚪ مفيش مبيعات/مش نون")
-    disabled = [c for c in order if c not in ("سعر تجريبي (شامل الضريبة)", "كمية الطلب")]
-    ed = st.data_editor(df[order], use_container_width=True, hide_index=True, column_config=cfg, disabled=disabled,
-                        key="cno_editor_" + str(abs(hash(tuple(m["key"] for m in lst))) % 10**8))
-    prices = [None if pd.isna(v) else float(v) for v in ed["سعر تجريبي (شامل الضريبة)"]]
-    qtys = [0 if pd.isna(v) else int(v) for v in ed["كمية الطلب"]]
-    b1, b2, b3 = st.columns(3)
-    if b1.button("💾 احفظ الأسعار والكميات", key="cno_save_go"):
-        for m, pv, qv in zip(lst, prices, qtys):
-            m["price"], m["qty"] = pv, qv
-        _cn_orders_save(lst)
-        st.success("✅ اتحفظت.")
-    # ── حساب بالسعر التجريبي ──
-    if b2.button("🧮 احسب الربح بالسعر اللي كتبته", key="cno_calc_go"):
-        out = []
-        for m, a, pv, qv, rr in zip(lst, calc_rows, prices, qtys, rows):
-            if pv is None or pv <= 0:
-                continue
-            nm = str(m.get("name", ""))[:60]
-            if not a or not a.get("مبيع") or not a.get("_بيع"):
-                out.append({"المنتج": nm, "سعرك": pv, "ملاحظة": "مفيش مبيعات في الفترة — مش قادر أقدّر الرسوم"})
-                continue
-            uc = rr.get("تكلفة الوحدة")
+        _y, _mo = int(per[:4]), int(per[5:7])
+        d_from = datetime(_y, _mo, 1).date()
+        _nx = datetime(_y + (_mo == 12), _mo % 12 + 1, 1).date()
+        d_to = min(_nx - timedelta(days=1), today)
+    rows, calc_rows, vkk, items, hid = [], [], 1.0, [], []
+    if True:
+        sig = (kind, str(d_from), str(d_to), bool(vat_on), bool(stor_on), st.session_state.get("acct_noon_ver", 0), bool(st.session_state.get("acct_cs_use", True)))
+        cache = st.session_state.get("_cno_prof", {}).get(kind)
+        if not cache or cache[0] != sig:
+            try:
+                with st.spinner("بحسب ربحية المنتجات…"):
+                    g, vk, note = _cn_profit_g(kind, d_from, d_to, vat_on, stor_on)
+                cache = (sig, g, vk, note)
+            except Exception as e:
+                cache = (sig, pd.DataFrame(), 1.0, f"مقدرتش أحسب الربحية: {str(e)[:160]}")
+            st.session_state.setdefault("_cno_prof", {})[kind] = cache
+        _sg, g, vk, note = cache
+        items, hid = _cn_items_from_g(kind, g, lst)
+        if note:
+            st.warning(f"⚠️ {note}")
+        vkk = vk if (vk and vk > 1) else 1.0
+        scn = bool(st.session_state.get("_cno_scn", {}).get(kind))
+        vals = st.session_state.get("_cno_vals", {})
+        for m in items:
+            a = _cn_item_row(m, g, kind)
+            pv0 = (vals.get(m["key"]) or (m.get("price"), m.get("qty")))
+            price, qty = pv0[0], pv0[1]
+            img, link = _cn_item_img_link(kind, m, a)
+            uc = None
+            if a:
+                nq = a.get("صافي الكمية", 0)
+                uc = (a["إجمالي التكلفة"] / nq) if nq else None
             if uc is None:
-                out.append({"المنتج": nm, "سعرك": pv, "ملاحظة": "تكلفة الوحدة غير مسجلة"})
-                continue
-            avg_in = a["_بيع"] * vkk / a["مبيع"]                       # متوسط سعر البيع الحالي (شامل الضريبة)
-            ratio = (a["الرسوم"] + a["دعم"]) / a["_بيع"]                # نسبة الرسوم صافي الدعم من المبيعات
-            pe = pv / vkk
-            net_u = pe * (1 + ratio)
-            prof_u = net_u - float(uc)
-            now_u = (a["الربح"] / a["صافي الكمية"]) if a["صافي الكمية"] else None
-            out.append({"النتيجة": "🟢" if prof_u >= 0 else "🔴", "المنتج": nm, "سعر البيع الحالي (متوسط)": avg_in, "سعرك": pv,
-                        "الصافي بعد الرسوم/قطعة": net_u, "تكلفة القطعة": float(uc), "الربح/قطعة بسعرك": prof_u,
-                        "هامش %": prof_u / pe * 100 if pe else 0.0, "الربح/قطعة حاليًا": now_u,
-                        "كمية الطلب": qv, "ربح كمية الطلب بسعرك": prof_u * qv if qv else None, "ملاحظة": ""})
-        st.session_state["_cno_whatif"] = out
-    wi = st.session_state.get("_cno_whatif")
-    if wi:
-        st.markdown("**🧮 النتيجة بالسعر اللي كتبته**")
-        wdf = pd.DataFrame(wi)
-        wcfg = {c: st.column_config.NumberColumn(c, format="%.2f") for c in wdf.columns if c not in ("النتيجة", "المنتج", "ملاحظة", "كمية الطلب")}
-        wcfg["هامش %"] = st.column_config.NumberColumn("هامش %", format="%.1f")
-        st.dataframe(wdf, use_container_width=True, hide_index=True, column_config=wcfg)
-        st.caption("التقدير: نسبة الرسوم (عمولة + شحن + دعم) من المبيعات في الفترة بتفضل ثابتة وبتتطبّق على السعر الجديد، والتكلفة ثابتة. "
-                   "رسوم الشحن ثابتة للقطعة في الواقع، فلو السعر بعيد عن الحالي كتير الرقم تقريبي. التخزين والإعلانات مش داخلين.")
-    # ── PDF الطلبية ──
-    if b3.button("📄 جهّز PDF الطلبية", key="cno_pdf_prep"):
-        items = []
-        for m, rr, qv in zip(lst, rows, qtys):
-            if qv and qv > 0:
-                items.append({"img": rr.get("📷"), "code": rr.get("الكود"), "name": m.get("name", ""), "sku": m.get("sku", ""), "qty": qv,
-                              "cost": rr.get("تكلفة الوحدة")})
-        if not items:
-            st.warning("اكتب كمية طلب لمنتج واحد على الأقل.")
+                try:
+                    uc = _cn_p_cost(str(m.get("sku", "") or m.get("key", "")).strip().upper(), "") if kind == "noon" else (
+                        _cn_t_cost(str(m.get("sku", "") or m.get("key", "")).strip().upper()) if kind == "ty" else _cn_a_cost(str(m.get("sku", "")).strip().upper(), str(m.get("key", "")).strip().upper()))
+                    uc = float(uc) if uc is not None else None
+                except Exception:
+                    uc = None
+            r = {"📷": img, "🔗": link, "الحالة": "⚪", "الكود": m.get("code") or m.get("key"), "المنتج": m.get("name", ""), "تكلفة الوحدة": uc}
+            if a:
+                r.update({c: a[c] for c in _CN_AGG[kind] if c in a and not c.startswith("_")})
+                r["مبيع"], r["مرتجع"], r["صافي الكمية"] = int(a["مبيع"]), int(a["مرتجع"]), int(a["صافي الكمية"])
+                sales_base = (a["صافي المبيعات"] if kind == "noon" else (a["إجمالي المبيعات"] - a["قيمة المرتجع"]) / (1.0 if kind == "ty" else (1.0 + calc.AMZ_VAT)))
+                r["الربح الفعلي"] = a["الربح"]
+                r["هامش %"] = (a["الربح"] / sales_base * 100) if sales_base else 0.0
+                r["الحالة"] = "⚠️" if a["تكلفة ناقصة"] else ("🟢" if a["الربح"] >= 0 else "🔴")
+                if scn and price and price > 0:                    # عرض مؤقت: نفس الأرقام بس بتكلفة الوحدة اللي كتبتها
+                    nq = a["صافي الكمية"]
+                    newcost = float(price) * nq
+                    r["إجمالي التكلفة"] = newcost
+                    r["تكلفة الوحدة"] = float(price)
+                    r["الربح"] = a["الربح"] + a["إجمالي التكلفة"] - newcost
+                    r["هامش %"] = (r["الربح"] / sales_base * 100) if sales_base else 0.0
+                    r["الحالة"] = "🧪🟢" if r["الربح"] >= 0 else "🧪🔴"
+            r[_CN_P] = price if price else None
+            r[_CN_Q] = int(qty or 0)
+            rows.append(r)
+            calc_rows.append(a)
+        df = pd.DataFrame(rows)
+        cols = _CN_COLS[kind] + ["الربح الفعلي", _CN_P, _CN_Q] if scn else _CN_COLS[kind] + [_CN_P, _CN_Q]
+        for c in cols:
+            if c not in df.columns:
+                df[c] = None
+        money = [c for c in cols if c in ("صافي المبيعات", "الرسوم", "دعم", "الصافي بعد الرسوم", "إجمالي التكلفة", "التخزين", "الربح", "الربح الفعلي", "إجمالي المبيعات",
+                                          "قيمة المرتجع", "العمولة", "رسوم FBA", "باقي الرسوم", "صافي المبيعات (بدون ضريبة)")]
+        cfg = {c: st.column_config.NumberColumn(c, format="%.0f") for c in money}
+        cfg["تكلفة الوحدة"] = st.column_config.NumberColumn("تكلفة الوحدة", format="%.2f")
+        cfg["هامش %"] = st.column_config.NumberColumn("هامش %", format="%.1f")
+        cfg["📷"] = st.column_config.ImageColumn("📷", width="small")
+        cfg["🔗"] = st.column_config.LinkColumn(" ", display_text="🔗", width="small")
+        cfg[_CN_P] = st.column_config.NumberColumn(_CN_P, min_value=0.0, step=1.0, format="%.2f", help="اكتب تكلفة الوحدة اللي عايز تجربها وبعدين دوس «🧪 اعرض الأرقام بالتكلفة دي». المبيعات والرسوم بتفضل زي ما هي.")
+        cfg[_CN_Q] = st.column_config.NumberColumn(_CN_Q, min_value=0, step=1, format="%d")
+        st.caption(f"📅 من {d_from} إلى {d_to}" + (" · بدون ضريبة" if vkk > 1 or kind == "amz" else " · شامل الضريبة")
+                   + " · التكلفة المثبّتة شهريًا (لو مفعّلة في «🧊 تثبيت التكلفة») · 🟢 رابح · 🔴 خاسر · ⚠️ تكلفة ناقصة · ⚪ مفيش مبيعات في الفترة · 🧪 بالتكلفة التجريبية")
+        if scn:
+            st.warning("🧪 عرض مؤقت: الأرقام دي محسوبة بتكلفة الوحدة التجريبية اللي كتبتها، مش أرقام فعلية. «الربح الفعلي» جنبها للمقارنة.")
+        disabled = [c for c in cols if c not in (_CN_P, _CN_Q)]
+        ed = st.data_editor(df[cols], use_container_width=True, hide_index=True, column_config=cfg, disabled=disabled,
+                            key=f"cno_ed_{kind}_{abs(hash(tuple(m['key'] for m in items))) % 10**8}")
+        vals = st.session_state.setdefault("_cno_vals", {})
+        for m, pv, qv in zip(items, ed[_CN_P], ed[_CN_Q]):
+            vals[m["key"]] = (None if pd.isna(pv) else float(pv), 0 if pd.isna(qv) else int(qv))
+        b1, b2, b3 = st.columns(3)
+        if not scn:
+            if b1.button("🧪 اعرض الأرقام بالتكلفة دي", key=f"cno_scn_on_{kind}", help="بيحسب الربح بتكلفة الوحدة اللي كتبتها — عرض مؤقت."):
+                st.session_state.setdefault("_cno_scn", {})[kind] = True
+                st.rerun(scope="fragment")
+        else:
+            if b1.button("↩️ رجّع الأرقام الفعلية", key=f"cno_scn_off_{kind}"):
+                st.session_state.setdefault("_cno_scn", {})[kind] = False
+                st.rerun(scope="fragment")
+        if b2.button("💾 احفظ الأسعار والكميات", key="cno_save_go"):
+            for m in items:
+                if m["key"] in vals:
+                    _cn_upsert(lst, m, price=vals[m["key"]][0], qty=vals[m["key"]][1])
+            _cn_orders_save(lst)
+            st.success("✅ اتحفظت.")
+        st.caption("التكلفة التجريبية: الربح الجديد = الصافي بعد الرسوم (من نفس الربح والخسارة) − (التكلفة التجريبية × صافي الكمية). المبيعات والرسوم زي ما هي، والتغيير عرض مؤقت بس.")
+        _lab = {f'{m.get("code") or m["key"]} · {str(m.get("name", ""))[:45]}': m for m in items}
+        with st.expander(f"🙈 إخفاء / إرجاع منتجات (مخفي: {len(hid)})"):
+            hs = st.multiselect("اختار منتجات مش بتطلبها من الصين عشان تتخفي", list(_lab), key=f"cno_hide_{kind}")
+            if st.button(f"🙈 اخفِ المحدد ({len(hs)})", key=f"cno_hide_go_{kind}", disabled=not hs):
+                for h in hs:
+                    _cn_upsert(lst, _lab[h], hidden=True)
+                _cn_orders_save(lst)
+                st.rerun()
+            if hid:
+                _hl = {f'{m.get("code") or m["key"]} · {str(m.get("name", ""))[:45]}': m for m in hid}
+                rs = st.multiselect("المخفية — اختار اللي عايز ترجّعه", list(_hl), key=f"cno_unhide_{kind}")
+                if st.button(f"↩️ رجّع المحدد ({len(rs)})", key=f"cno_unhide_go_{kind}", disabled=not rs):
+                    for h in rs:
+                        _cn_upsert(lst, _hl[h], hidden=False)
+                    _cn_orders_save(lst)
+                    st.rerun()
+    else:
+        st.info(f"مفيش منتجات {_CN_LABEL[kind]} في طلبيات الصين لسه.")
+    # ── PDF + إكسيل الطلبية (كل المنصات): صورة + كود + كمية، وليها رقم طلبية ──
+    vals = st.session_state.get("_cno_vals", {})
+    try:
+        _seq = int(load_settings().get("china_order_seq", "0") or 0)
+    except Exception:
+        _seq = 0
+    _auto = f"CN-{_seq + 1:04d}"
+    ono = st.text_input("🔢 رقم الطلبية", value=_auto, key=f"cno_ono_{_seq}", help="بيتولّد تلقائي وبيزيد مع كل طلبية، وتقدر تكتب رقم تاني.").strip()
+    if st.button("📄 جهّز PDF + إكسيل الطلبية (كل المنصات)", key="cno_pdf_prep"):
+        pitems = []
+        pool = {(_cn_plat_of(m), m["key"]): m for m in lst if not m.get("hidden")}
+        for m in items:
+            pool[(_cn_plat_of(m), m["key"])] = m
+        for m in pool.values():
+            qv = (vals.get(m["key"]) or (None, m.get("qty")))[1] or 0
+            if qv and int(qv) > 0:
+                img, _l = _cn_item_img_link(_cn_plat_of(m), m, None)
+                pitems.append({"img": img, "code": m.get("code") or m.get("key"), "qty": int(qv)})
+        if not pitems:
+            st.warning("اكتب كمية طلب لمنتج واحد على الأقل (في أي منصة).")
+        elif not ono:
+            st.warning("اكتب رقم الطلبية.")
         else:
             try:
-                with st.spinner("بجهّز الـ PDF…"):
-                    st.session_state["_cno_pdf"] = (_cn_order_pdf(items), len(items))
+                with st.spinner("بجهّز الـ PDF والإكسيل…"):
+                    st.session_state["_cno_pdf"] = (_cn_order_pdf(pitems, "No. " + ono), _cn_order_xlsx(pitems, ono), len(pitems), ono)
+                if ono == _auto:
+                    save_setting("china_order_seq", str(_seq + 1))
             except ImportError:
-                st.error("محتاج مكتبات PDF: شغّل  py -m pip install reportlab pillow arabic-reshaper python-bidi  وبعدين ريستارت للتطبيق.")
+                st.error("محتاج مكتبات PDF: شغّل  py -m pip install reportlab pillow arabic-reshaper python-bidi openpyxl  وبعدين ريستارت للتطبيق.")
             except Exception as e:
-                st.error(f"فشل عمل الـ PDF: {str(e)[:200]}")
+                st.error(f"فشل عمل الملفات: {str(e)[:200]}")
     _pp = st.session_state.get("_cno_pdf")
     if _pp:
-        st.download_button(f"⬇️ تحميل PDF الطلبية ({_pp[1]} منتج)", data=_pp[0], file_name=f"china_order_{file_timestamp()}.pdf",
-                           mime="application/pdf", key="cno_pdf_dl")
+        d1, d2 = st.columns(2)
+        _fn = "".join(ch for ch in _pp[3] if ch.isalnum() or ch in "-_") or "order"
+        d1.download_button(f"⬇️ PDF طلبية {_pp[3]} ({_pp[2]} منتج)", data=_pp[0], file_name=f"{_fn}.pdf", mime="application/pdf", key="cno_pdf_dl")
+        d2.download_button(f"⬇️ إكسيل طلبية {_pp[3]}", data=_pp[1], file_name=f"{_fn}.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="cno_xl_dl")
     # ── تفاصيل الشحنات تحت ──
-    st.markdown("**التفاصيل (حالة الشحنات)**")
-    for m, r in zip(lst, rows):
+    st.markdown("**التفاصيل (حالة الشحنات)** — المنتجات اللي ليها شحنات صين بس")
+    _shown = 0
+    for m in items:
         ks = [k for k in (m.get("sku", ""), m.get("key", "")) if k]
         ls = _pl_lines(ks)
+        if not ls:
+            continue
+        _shown += 1
         inc = [l for l in ls if l["_status"] == "incoming"]
         dated, undated = china_batches_for_lines(inc) if inc else ([], [])
         nxt = _china_fmt_date(dated[0]["date"], today) if dated else ("بدون تاريخ" if undated else "")
-        stat = _pl_china_short(ks) or ("مفيش شحنات" if not ls else "")
-        with st.expander(f"🏷️ {r['الكود']} · {str(r['المنتج'])[:60]} — {stat}"):
-            st.caption(f"قادم: {sum(l['_qty'] for l in inc):,} قطعة" + (f" · أقرب وصول للرياض: {nxt}" if nxt else "") + f" · اتضاف: {m.get('added', '')}")
-            if ls:
-                for k in ks:
-                    if china_lines_for_sku(k):
-                        render_china_for_sku(k)
-                        break
-            else:
-                st.info("مفيش شحنات صين مربوطة بالكود ده.")
-            if st.button("↩️ شيله من القائمة", key=f"cno_rm_{m['key']}"):
-                _cn_orders_save([x for x in lst if x["key"] != m["key"]])
-                st.rerun()
+        stat = _pl_china_short(ks) or ""
+        with st.expander(f"🏷️ {m.get('code') or m.get('key')} · {str(m.get('name', ''))[:60]} — {stat}"):
+            st.caption(f"قادم: {sum(l['_qty'] for l in inc):,} قطعة" + (f" · أقرب وصول للرياض: {nxt}" if nxt else ""))
+            for k in ks:
+                if china_lines_for_sku(k):
+                    render_china_for_sku(k)
+                    break
+    if not _shown:
+        st.caption("مفيش شحنات صين مربوطة بالمنتجات دي.")
 
 
 # ══ تثبيت التكلفة آخر كل شهر ══
