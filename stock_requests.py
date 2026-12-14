@@ -4997,14 +4997,67 @@ def _china_decision_html(inc, sku_up, row, today):
     _lbl = {"gap": "🔴 فجوة في البيع", "order_late": "🔴 كان لازم نطلب من الصين", "order_soon": "🟠 قرب موعد الطلب",
             "need_date": "🟠 مش قادر أحكم", "safe": "🟢 آمن", "no_rate": "ℹ️ مفيش سحب مسجل"}.get(dec["state"], "")
     try:
-        _exp = _china_explain_html(dec, dated, sum(u["qty"] for u in undated), cfg, today, stock, rate, src, _china_wh_lookup().get(sku_up) or {}, n_sku)
+        _exp = _china_explain_html(dec, dated, sum(u["qty"] for u in undated), cfg, today, stock, rate, src, _china_wh_lookup().get(sku_up) or {}, n_sku, lines=inc)
     except Exception as _e:
         print("china explain failed ->", _e)
         _exp = ""
     return items, _china_decision_boxes(dec, today) + _exp, _lbl
 
 
-def _china_explain_html(dec, dated, undated_qty, cfg, today, stock, rate, src, whr, n_sku):
+def _china_ship_where_html(lines, today):
+    """كل شحنة جاية: فين هي دلوقتي، وتاريخ وصولها للرياض جه منين (مكتوب في الشيت / وصول الميناء + 12 / تاريخ الطلبية + 110)."""
+    from html import escape as _esc
+    F = lambda d: _china_fmt_date(d, today)
+    rows, seen = [], {}
+    for l in lines or []:
+        if l.get("_status") != "incoming":
+            continue
+        d = l["_d"]
+        key = (l.get("_shipment_id") or "", l.get("container_no") or "", d.get("eta_dest") or "")
+        if key in seen:
+            seen[key]["q"] += l["_qty"]
+            continue
+        eta = _china_date(d.get("eta_dest"))
+        od = _china_date((l.get("_ship") or {}).get("order_date", ""))
+        pa = _china_date(d.get("port_arr"))
+        if not eta:
+            basis = "مفيش تاريخ وصول للرياض مكتوب، ومفيش تاريخ طلبية ولا وصول فعلي للميناء أحسب منهم — <b>مش داخلة في الحساب</b>."
+        elif not d.get("eta_dest_est"):
+            basis = f"تاريخ وصول الرياض <b>مكتوب في الشيت</b>: {F(eta)}."
+        elif d.get("eta_dest_basis") == "order" and od:
+            basis = f"تاريخ الطلبية {F(od)} + {calc.CHINA_ORDER_TO_RIYADH_DAYS} يوم (المدة من الطلب لحد الرياض) = <b>{F(eta)}</b> ≈ تقديري."
+        elif pa:
+            basis = f"وصلت الميناء فعليًا {F(pa)} + {calc.CHINA_RIYADH_LEAD_DAYS} يوم (تخليص ونقل للرياض) = <b>{F(eta)}</b> ≈ تقديري."
+        else:
+            basis = f"{F(eta)} ≈ تقديري."
+        etd, ep = _china_date(d.get("etd")), _china_date(d.get("eta_port"))
+        grp = _china_group(l["_idx"])
+        where = {"في المصنع": "🏭 لسه في المصنع", "في البحر": "🚢 في البحر", "ميناء/تخليص": "⚓ وصلت الميناء / في التخليص"}.get(grp, grp)
+        extra = []
+        if etd:
+            extra.append(f"سافرت {F(etd)}" if etd <= today else f"موعد الإبحار {F(etd)}")
+        if ep and not pa:
+            extra.append(f"وصول الميناء المتوقع {F(ep)}")
+        if pa:
+            extra.append(f"وصلت الميناء {F(pa)}")
+        r = {"q": l["_qty"], "sid": l.get("_shipment_id") or "—", "cno": l.get("container_no") or "", "where": where,
+             "stage": ("" if (l.get("_stage_eff") or "") in where else (l.get("_stage_eff") or "")), "extra": " · ".join(extra), "basis": basis}
+        seen[key] = r
+        rows.append(r)
+    if not rows:
+        return ""
+    o = ["<div style='margin-top:6px;'><b>🚢 الشحنات الجاية — فين كل واحدة وتاريخ وصولها جه منين:</b></div>"]
+    for r in rows[:8]:
+        o.append(f"<div style='margin:4px 0 4px 0;padding:6px 9px;border-radius:6px;background:#1e293b;'>"
+                 f"<b>{_esc(str(r['sid']))}</b>{(' · ' + _esc(str(r['cno']))) if r['cno'] else ''} — {r['q']:,} قطعة<br>"
+                 f"📍 {r['where']}{(' — ' + _esc(r['stage'])) if r['stage'] else ''}{(' (' + r['extra'] + ')') if r['extra'] else ''}<br>"
+                 f"📅 {r['basis']}</div>")
+    if len(rows) > 8:
+        o.append(f"<div>… و{len(rows) - 8} شحنة تانية.</div>")
+    return "".join(o)
+
+
+def _china_explain_html(dec, dated, undated_qty, cfg, today, stock, rate, src, whr, n_sku, lines=None):
     """شرح الحساب خطوة بخطوة (بيظهر جوه «📦 المخزون وموعد الطلب» لما تفتحه): من المخزون لحد الحالة (آمن / قرب / كان لازم نطلب)."""
     F = lambda d: _china_fmt_date(d, today)
     lead, safety, cover = cfg["china_lead_time_days"], cfg["china_reorder_safety_days"], cfg["china_cover_days"]
@@ -5031,6 +5084,7 @@ def _china_explain_html(dec, dated, undated_qty, cfg, today, stock, rate, src, w
         out.append("<div>4️⃣ <b>شحنات الصين الجاية:</b> مفيش شحنة ليها تاريخ وصول للرياض.</div>")
     if undated_qty:
         out.append(f"<div>⚠️ فيه {undated_qty:,} قطعة جاية من غير تاريخ وصول — مش داخلة في الحساب (اكتب تاريخ الوصول أو تاريخ الطلبية في شيت الصين).</div>")
+    out.append(_china_ship_where_html(lines, today))
     if st_ == "need_date":
         out.append(f"<div>5️⃣ <b>الحكم:</b> المخزون هيخلص قبل ما يعدّي مدة التوريد + هامش التنبيه ({lead} + {safety} يوم) ومفيش تاريخ وصول لأي شحنة، فمش قادر أحكم ولازم تاريخ.</div></div>")
         return "".join(out)
