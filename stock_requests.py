@@ -12935,23 +12935,77 @@ if st.session_state["nav_page"] == "tab_accts":
                         _kc(_r2[2], "🧾 مستحق من الكشوف" + (" (قبل الضريبة)" if _vk > 1 else " (شامل الضريبة)"), _mv(_k["earned"]), "in" if _k["earned"] >= 0 else "out",
                             sub=(f"شامل الضريبة: {_m(_k['earned'])}" if _vk > 1 else None))
                         _kc(_r2[3], "🏦 اتحوّل لبنكك (تحويلات بنكية)", _m(_k["paid"]), "in")
+                        _unp_cut = st.date_input("⏳ احسب «لسه ماتحوّلش» من الكشوف بعد تاريخ", value=datetime(2026, 6, 1).date(), key="acct_unp_cut",
+                                                 help="الكشوف الأقدم من التاريخ ده بياناتها ناقصة غالباً (دفعات قديمة مش نازلة في الدفتر)، فبتتعرض لوحدها بدل ما تتجمع مع الباقي.")
                         _r3 = st.columns(4)
                         _kc(_r3[0], "🔁 تحويل رصيد", _m(_k["transfers"]), "out", "جزء بيتخصم من قيمة كشف وبيتسوّى بتحويل رصيد بدل ما ينزل في البنك (اتأكدت من مطابقة الكشوف في عرض التسوية).")
                         try:
                             _rc, _orph = _noon_light_recon(tuple(_sel) if _sel else None, _nver) if _lok else calc.acct_noon_recon(_f)
+                            _old_n, _old_v = 0, 0.0
                             if "المتبقي" in _rc.columns:       # المتبقي = اللي لسه ماتسدّدش من كل كشف (بعد توزيع الدفعات والكشوف السالبة)
-                                _unp = _rc[_rc["المتبقي"].abs() > 1]
+                                _dstr = _rc["تاريخ الكشف"].astype(str)
+                                _unp = _rc[(_rc["المتبقي"].abs() > 1) & (_dstr >= str(_unp_cut))]
                                 _unp_v = float(_unp["المتبقي"].sum())
+                                _oldr = _rc[(_rc["المتبقي"].abs() > 1) & (_dstr < str(_unp_cut))]
+                                _old_n, _old_v = len(_oldr), float(_oldr["المتبقي"].sum())
                             else:
                                 _unp = _rc[_rc["الحالة"].str.contains("لسه")]
                                 _unp_v = float(_unp["قيمة الكشف"].sum())
                             _orph_v = float(_orph["المبلغ"].sum()) if (_orph is not None and not _orph.empty) else 0.0
                             _kc(_r3[1], f"⏳ لسه ماتحوّلش ({len(_unp)} كشف)", _m(_unp_v), "in" if _unp_v >= 0 else "out",
                                 "اللي لسه ماتسدّدش من الكشوف بعد توزيع الدفعات والتحويلات بالترتيب الزمني (الكشف السالب بيتخصم من اللي بعده). "
-                                f"دفعات ملهاش كشف في البيانات (كشوف أقدم من بداية السحب): {_orph_v:,.0f}. (بغض النظر عن فلتر التاريخ فوق)")
+                                f"دفعات ملهاش كشف في البيانات (كشوف أقدم من بداية السحب): {_orph_v:,.0f}. (بغض النظر عن فلتر التاريخ فوق) "
+                                f"المحسوب هنا كشوف من {_unp_cut} وبعدين. كشوف أقدم: {_old_n} كشف بمتبقي {_old_v:,.0f} — غالباً دفعاتها القديمة مش نازلة في الدفتر مش فلوس عند نون.",
+                                sub=(f"قبل {_unp_cut}: {_old_v:,.0f} (بيانات ناقصة غالباً)" if _old_n else None))
                         except Exception:
                             _rc, _orph = None, None
                         _kc(_r3[1], "⚖️ الرصيد (مستحق − بنك − تحويل رصيد)", _m(_k["balance"]), "in" if _k["balance"] >= 0 else "out")
+                        try:   # الربح بعد كل الرسوم على الشاشة الخارجية — نفس حساب «💹 ربحية المنتجات» بإعداداتها الافتراضية (التخزين مخصوم، من غير توزيع رجعي)
+                            if not _lok:
+                                raise RuntimeError("الملخص السريع مش شغال")
+                            _opk = (tuple(_sel) if _sel else (), str(_df_from), str(_df_to), float(_vk), _nver)
+                            if st.session_state.get("_noon_op_key") != _opk:
+                                _pp_o, _e_o, _a_o = _noon_light_profit(tuple(_sel) if _sel else None, _df_from, _df_to, _nver)
+
+                                def _op_cost(su, pu):
+                                    for _kx in (su, su.rsplit("-", 1)[0] if "-" in su else su, pu):
+                                        try:
+                                            _cv = resolve_unit_cost(_kx, None)
+                                        except Exception:
+                                            _cv = None
+                                        if _cv is not None:
+                                            return _cv
+                                    return None
+                                _pf_o = calc.acct_noon_profit_finish(_pp_o, _op_cost, None, _vk, True, _noon_pg_order_items)
+                                _val_o = None
+                                if _pf_o is not None and not _pf_o.empty:
+                                    _stor_un_o = 0.0
+                                    if hasattr(calc, "acct_noon_storage"):
+                                        try:
+                                            _sg_o, _st_o = calc.acct_noon_storage(_acct_load("Noon_Storage_API"), _sel, _df_from, _df_to, _vk)
+                                            if not (_st_o["net"] == 0 and _st_o["charge"] == 0):
+                                                _sm_o = _sg_o.set_index("SKU")["الصافي"]
+                                                _pf_o["التخزين"] = _pf_o["SKU"].astype(str).str.strip().str.upper().map(_sm_o).fillna(0.0)
+                                                _pf_o["الربح"] = _pf_o["الربح"] - _pf_o["التخزين"]
+                                                _stor_un_o = _st_o["net"] - float(_pf_o["التخزين"].sum())
+                                        except Exception as _e2:
+                                            print("outer profit storage failed ->", _e2)
+                                    _tl_o = float(_pf_o[~_pf_o["تكلفة ناقصة"]]["الربح"].sum())
+                                    _vv_o = _vk if _vk > 1 else 1.0
+                                    _out_o = _e_o / _vv_o - float(_pf_o["الصافي بعد الرسوم"].sum())
+                                    _val_o = (_tl_o + _out_o - _stor_un_o, int(_pf_o["تكلفة ناقصة"].sum()))
+                                st.session_state["_noon_op_key"] = _opk
+                                st.session_state["_noon_op_val"] = _val_o
+                            _val_o = st.session_state.get("_noon_op_val")
+                            if _val_o:
+                                _pv, _pm = _val_o
+                                _kc(_r3[2], ("✅ الربح بعد كل الرسوم" if _pv >= 0 else "🔻 الخسارة بعد كل الرسوم") + (" (قبل الضريبة)" if _vk > 1 else ""),
+                                    _m(_pv), "in" if _pv >= 0 else "out",
+                                    "صافي المبيعات − عمولة نون والرسوم + الدعم − تكلفة البضاعة − الإعلانات − التخزين. نفس رقم «💹 ربحية المنتجات» بإعداداته الافتراضية "
+                                    "(التخزين مخصوم، من غير توزيع رجعي). المنتجات اللي تكلفتها غير مسجلة مش محسوبة.",
+                                    sub=(f"⚠️ {_pm} منتج تكلفته ناقصة — مش محسوبين" if _pm else None))
+                        except Exception as _e:
+                            print("outer profit failed ->", _e)
                         _bal = _k["balance"]
                         st.caption((f"الرصيد = المستحق (شامل الضريبة {_k['earned']:,.0f}) − المدفوع = {_bal:,.0f} " if _vk > 1 else f"الرصيد = المستحق − المدفوع = {_bal:,.0f} ") +
                                    f"({'مدفوع أكتر من المستحق في الفترة دي — غالباً رصيد من قبل 1/10' if _bal < 0 else 'لسه مستحق لك'}). "
