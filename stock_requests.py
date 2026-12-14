@@ -5468,21 +5468,34 @@ def render_cost_freeze_box():
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def _noon_net_by_store(ver=0, since="2025-12-01"):
-    """صافي حركة الدفتر (شامل الضريبة) لكل متجر من تاريخ «since» (شامل) — من PostgreSQL مباشرة."""
+def _noon_net_by_store(ver=0, since="2026-01-01"):
+    """صافي حركة الدفتر (شامل الضريبة) لكل متجر من تاريخ «since» (شامل) — من PostgreSQL مباشرة.
+    + كشوف «دقائق» (Noon Minutes): عائداتها ورسومها مش في تقرير المعاملات، فبتتضاف من جدول noon_minutes_api (بتاريخ الكشف)."""
     c, r = _pg_q("SELECT store, SUM(NULLIF(btrim(total), '')::numeric) FROM sheet_copy.noon_finance_api "
                  "WHERE left(transaction_date::text, 10) >= %s GROUP BY store", (since,))
-    return {str(a): float(b or 0) for a, b in r}
+    out = {str(a): float(b or 0) for a, b in r}
+    try:
+        c2, r2 = _pg_q("SELECT store, SUM(NULLIF(btrim(fee_amount), '')::numeric) FROM sheet_copy.noon_minutes_api "
+                       "WHERE left(statement_date::text, 10) >= %s GROUP BY store", (since,))
+        for a, b in r2:
+            out[str(a)] = out.get(str(a), 0.0) + float(b or 0)
+    except Exception as e:
+        print("minutes net skipped ->", e)
+    return out
+
+# أرصدة «المجموع» (كل حسابات المتجر: نون + دقائق + FBN) في 31-12-2025 من بوابة نون — قيم افتراضية لحد ما تتغيّر من الخانة
+_OPEN_BAL_DEFAULT = {"noon14163": 1154562.22, "noon21164": 246420.83, "noon40627": 400969.18, "noon10104": 30172.86}
+_OPEN_DATE_DEFAULT = "2026-01-01"
 
 def render_noon_open_balance(sel, nver):
     """كارت «المستحق عند نون» = الرصيد الافتتاحي (من البوابة) + صافي حركة الدفتر. بيرجّع (قيمة, متاجر ناقصها رصيد افتتاحي)."""
     stt = load_settings()
-    since = str(stt.get("noon_open_bal_date", "") or "2025-12-01")
+    since = str(stt.get("noon_open_bal_date", "") or _OPEN_DATE_DEFAULT)
     net = _noon_net_by_store(nver, since)
     use = [x for x in (sel or sorted(net)) if x in net]
     tot, miss = 0.0, []
     for x in use:
-        ob = stt.get(f"noon_open_bal_{x}", "")
+        ob = stt.get(f"noon_open_bal_{x}", "") or _OPEN_BAL_DEFAULT.get(x, "")
         try:
             tot += float(str(ob).replace(",", "")) + net[x]
         except Exception:
@@ -5491,19 +5504,19 @@ def render_noon_open_balance(sel, nver):
 
 def render_noon_open_balance_inputs(net, stt):
     with st.expander("🏦 الرصيد الافتتاحي من بوابة نون (عشان كارت «المستحق عند نون» يطلع صح)", expanded=False):
-        st.caption("روح بوابة نون ← كشف الحساب (تفاصيل الحساب) ← اختار شهر **ديسمبر 2025** ← خد رقم **الرصيد الافتتاحي** لكل متجر (ده رصيدك يوم 1-12-2025)، واكتبه هنا. "
+        st.caption("روح بوابة نون ← كشف الحساب (تفاصيل الحساب) ← اختار عرض **المجموع** وشهر **ديسمبر 2025** ← خد رقم **الرصيد الختامي** لكل متجر (ده رصيدك يوم 1-1-2026)، واكتبه هنا. "
                    "الرصيد الافتتاحي + حركة الدفتر من التاريخ ده = اللي ليك عند نون دلوقتي. الأرقام شاملة الضريبة زي البوابة.")
-        _d0 = str(stt.get("noon_open_bal_date", "") or "2025-12-01")
-        _dv = st.text_input("تاريخ الرصيد الافتتاحي (يوم/شهر/سنة بالشكل ده: 2025-12-01)", value=_d0, key="acct_ob_date")
+        _d0 = str(stt.get("noon_open_bal_date", "") or _OPEN_DATE_DEFAULT)
+        _dv = st.text_input("تاريخ الرصيد الافتتاحي (بالشكل ده: 2026-01-01)", value=_d0, key="acct_ob_date")
         vals = {}
         for x in sorted(net):
             try:
-                cur = float(str(stt.get(f"noon_open_bal_{x}", "") or 0).replace(",", ""))
+                cur = float(str(stt.get(f"noon_open_bal_{x}", "") or _OPEN_BAL_DEFAULT.get(x, 0) or 0).replace(",", ""))
             except Exception:
                 cur = 0.0
             vals[x] = st.number_input(f"{x} — الرصيد الافتتاحي", value=cur, step=1000.0, format="%.2f", key=f"acct_ob_{x}")
         if st.button("💾 احفظ الأرصدة الافتتاحية", key="acct_ob_save_go"):
-            save_setting("noon_open_bal_date", (_dv or "2025-12-01").strip()[:10])
+            save_setting("noon_open_bal_date", (_dv or _OPEN_DATE_DEFAULT).strip()[:10])
             for x, v in vals.items():
                 save_setting(f"noon_open_bal_{x}", f"{v:.2f}")
             st.success("اتحفظت. حدّث الصفحة.")
