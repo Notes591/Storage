@@ -6775,7 +6775,7 @@ def render_china_tab():
                         errs.append(f"{w.title}: {str(e)[:60]}")
                 st.session_state["china_flash"] = f"✅ اتمسح {n_ok} تاب قديم." + (f" ⚠️ فشل {len(errs)}: " + " | ".join(errs[:3]) if errs else "")
                 st.rerun()
-    with st.expander("🗑️ مسح كل تابات Google Sheet عدا الصين (البيانات كلها على PostgreSQL)"):
+    with st.expander("🗑️ مسح كل تابات Google Sheet عدا الصين والصور (البيانات كلها على PostgreSQL)"):
         _real = getattr(ss, "real", None)
         if _real is None:
             st.info("النظام مش شغال بوضع PostgreSQL هنا، فالزرار ده متوقف عشان مايمسحش بيانات حقيقية.")
@@ -6785,12 +6785,16 @@ def render_china_tab():
             except Exception as e:
                 _rw = []
                 st.warning(f"مقدرتش أقرأ تابات الشيت: {str(e)[:120]}")
-            _rdel = [w for w in _rw if not str(w.title).strip().lower().startswith("china")]
+            _keepw = lambda t: (str(t).strip().lower().startswith("china") or any(x in str(t).lower() for x in ("link", "image", "img", "صور")))
+            _rdel = [w for w in _rw if not _keepw(w.title)]
+            _rkeep = [str(w.title) for w in _rw if _keepw(w.title) and not str(w.title).strip().lower().startswith("china")]
             _cells = sum(int(getattr(w, "row_count", 0) or 0) * int(getattr(w, "col_count", 0) or 0) for w in _rdel)
             if not _rdel:
                 st.info("مفيش تابات غير الصين في Google Sheet. نضيف ✅")
             else:
-                st.caption(f"هيتمسح {len(_rdel)} تاب من Google Sheet (حوالي {_cells:,} خلية). تابات الصين (China وChina_backup…) مش بتتلمس، وبيانات PostgreSQL مش بتتلمس.")
+                st.caption(f"هيتمسح {len(_rdel)} تاب من Google Sheet (حوالي {_cells:,} خلية). تابات الصين (China…) وتابات الصور مش بتتلمس، وبيانات PostgreSQL مش بتتلمس.")
+                if _rkeep:
+                    st.caption("🖼️ تابات الصور اللي هتفضل: " + "، ".join(_rkeep))
                 st.caption("التابات: " + "، ".join(str(w.title) for w in _rdel[:25]) + (" …" if len(_rdel) > 25 else ""))
                 _ok2 = st.checkbox("أيوه متأكد، امسح كل التابات دي من Google Sheet (مفيش رجوع)", key="gs_wipe_ok")
                 if st.button(f"🗑️ امسح {len(_rdel)} تاب", key="gs_wipe_go", disabled=not _ok2):
