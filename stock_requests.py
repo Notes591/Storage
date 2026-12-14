@@ -5315,8 +5315,7 @@ def render_pl_table(df, cols, cfg, plat, keys_fn, key, name_col="المنتج"):
 
 def _render_pl_table_impl(df, cols, cfg, plat, keys_fn, key, name_col="المنتج"):
     """جدول الربح والخسارة + عمود التكويد وحالة الصين. دوس على صف (أو أكتر) تشوف شحنات الصين بتاعته، وتقدر تنقله لتاب «طلبيات الصين» (بيفضل موجود هنا)."""
-    moved = {m["key"] for m in _cn_orders_load() if m.get("hidden")}
-    codes, shorts, flags, rkeys = [], [], [], []
+    codes, shorts, rkeys = [], [], []
     for _, r in df.iterrows():
         ks = []
         for k in keys_fn(r):
@@ -5327,16 +5326,14 @@ def _render_pl_table_impl(df, cols, cfg, plat, keys_fn, key, name_col="المن�
         rk = code or (ks[0] if ks else "")
         codes.append(code)
         shorts.append(_pl_china_short(ks))
-        flags.append("🙈 مخفي من طلبيات الصين" if rk and rk in moved else "")
         rkeys.append(rk)
-    d = df.assign(**{"🏷️ كود": codes, "🚢 الصين": shorts, "📌": flags}).reset_index(drop=True)
+    d = df.assign(**{"🏷️ كود": codes, "🚢 الصين": shorts}).reset_index(drop=True)
     show = list(cols)
     at = show.index(name_col) + 1 if name_col in show else len(show)
-    show[at:at] = ["🏷️ كود", "🚢 الصين", "📌"]
+    show[at:at] = ["🏷️ كود", "🚢 الصين"]
     cfg = dict(cfg)
     cfg["🏷️ كود"] = st.column_config.TextColumn("🏷️ كود")
     cfg["🚢 الصين"] = st.column_config.TextColumn("🚢 الصين")
-    cfg["📌"] = st.column_config.TextColumn("📌")
     sel = []
     try:
         ev = st.dataframe(d[show], use_container_width=True, hide_index=True, column_config=cfg,
@@ -5345,7 +5342,7 @@ def _render_pl_table_impl(df, cols, cfg, plat, keys_fn, key, name_col="المن�
     except Exception:
         st.dataframe(d[show], use_container_width=True, hide_index=True, column_config=cfg)
     if not sel:
-        st.caption("👆 دوس على صف (أو أكتر) تشوف شحنات الصين بتاعة الكود (في المصنع ولا في البحر ولا فين)، وتقدر تخفيه من تاب «🚢 طلبيات الصين».")
+        st.caption("👆 دوس على صف (أو أكتر) تشوف شحنات الصين بتاعة الكود (في المصنع ولا في البحر ولا فين)، ")
         return d
     st.markdown(f"**المحدد: {len(sel)} منتج**")
     for i in sel[:8]:
@@ -5364,27 +5361,6 @@ def _render_pl_table_impl(df, cols, cfg, plat, keys_fn, key, name_col="المن�
                         break
     if len(sel) > 8:
         st.caption(f"اتعرض أول 8 بس من {len(sel)}.")
-    _b1, _b2 = st.columns(2)
-    if _b1.button(f"🙈 اخفِ المحدد ({len(sel)}) من طلبيات الصين", key=key + "_mv_go"):
-        cur = _cn_orders_load()
-        for i in sel:
-            if rkeys[i]:
-                r = d.iloc[i]
-                _cn_upsert(cur, {"key": rkeys[i], "code": codes[i], "name": str(r.get(name_col, ""))[:80], "plat": plat,
-                                 "sku": next((k for k in (str(x or "").strip().upper() for x in keys_fn(r)) if k), ""),
-                                 "added": datetime.now().strftime("%Y-%m-%d")}, hidden=True)
-        _cn_orders_save(cur)
-        st.success("اتخفى من طلبيات الصين (لسه موجود هنا).")
-        st.rerun()
-    if _b2.button(f"↩️ رجّع المحدد ({len(sel)}) لطلبيات الصين", key=key + "_rm_go"):
-        rm = {rkeys[i] for i in sel}
-        cur = _cn_orders_load()
-        for x in cur:
-            if x["key"] in rm:
-                x["hidden"] = False
-        _cn_orders_save(cur)
-        st.success("اتعاد ظهوره في طلبيات الصين.")
-        st.rerun()
     return d
 
 
@@ -5759,14 +5735,15 @@ _CN_FEE_COLS = {"noon": ("الرسوم", "دعم", "التخزين"), "ty": ("ق
 _CN_SALES_COL = {"noon": "صافي المبيعات", "ty": "إجمالي المبيعات", "amz": "إجمالي المبيعات"}
 _CN_P = "تكلفة تجريبية للوحدة"
 _CN_Q = "كمية الطلب"
+_CN_R = "نتيجة التجربة"
 
 
 def _render_china_orders_impl():
     """تاب «طلبيات الصين»: نفس «ربحية المنتجات» لكل منصة (نون / تريندول / أمازون) للمنتجات اللي اخترتها + سعر تجريبي (عرض مؤقت)
     + كمية طلب + PDF. التكلفة بتتحسب بتثبيت كل شهر زي ما في الربح والخسارة."""
     st.markdown("### 🚢 طلبيات الصين")
-    st.caption("كل منتجات «الربح والخسارة» بتظهر هنا لوحدها (من غير نقل). من هنا تشوف ربحية كل منتج بنفس حسابها، وتجرّب تكلفة مؤقتة، "
-               "وتحدد كمية الطلب وتطلع PDF. المنتج اللي مش بتطلبه من الصين اخفيه، وتقدر ترجّعه. حالة الشحنات تحت في «التفاصيل».")
+    st.caption("كل منتجات «الربح والخسارة» بتظهر هنا لوحدها (من غير نقل). من هنا تشوف ربحية كل منتج بنفس حسابها، وتجرّب تكلفة وحدة، "
+               "وتحدد كمية الطلب وتطلع PDF. علّم 🙈 على اللي مش بتطلبه من الصين، وعلّم 🚢 تشوف شحنات الكود.")
     lst = _cn_orders_load()
     today = datetime.now().date()
     pick = st.radio("المنصة", list(_CN_LABEL.values()), horizontal=True, key="cno_plat", label_visibility="collapsed")
@@ -5817,7 +5794,6 @@ def _render_china_orders_impl():
         if note:
             st.warning(f"⚠️ {note}")
         vkk = vk if (vk and vk > 1) else 1.0
-        scn = bool(st.session_state.get("_cno_scn2", {}).get(kind))
         vals = st.session_state.get("_cno_vals2", {})
         for m in items:
             a = _cn_item_row(m, g, kind)
@@ -5835,82 +5811,97 @@ def _render_china_orders_impl():
                     uc = float(uc) if uc is not None else None
                 except Exception:
                     uc = None
-            r = {"📷": img, "🔗": link, "الحالة": "⚪", "الكود": m.get("code") or m.get("key"), "المنتج": m.get("name", ""), "تكلفة الوحدة": uc}
+            r = {"📷": img, "🔗": link, "الحالة": "⚪", "الكود": m.get("code") or m.get("key"), "المنتج": m.get("name", ""), "تكلفة الوحدة": uc,
+                 "🚢": False, "🙈": False, _CN_R: ""}
             if a:
                 r.update({c: a[c] for c in _CN_AGG[kind] if c in a and not c.startswith("_")})
                 r["مبيع"], r["مرتجع"], r["صافي الكمية"] = int(a["مبيع"]), int(a["مرتجع"]), int(a["صافي الكمية"])
                 sales_base = (a["صافي المبيعات"] if kind == "noon" else (a["إجمالي المبيعات"] - a["قيمة المرتجع"]) / (1.0 if kind == "ty" else (1.0 + calc.AMZ_VAT)))
-                r["الربح الفعلي"] = a["الربح"]
                 r["هامش %"] = (a["الربح"] / sales_base * 100) if sales_base else 0.0
                 r["الحالة"] = "⚠️" if a["تكلفة ناقصة"] else ("🟢" if a["الربح"] >= 0 else "🔴")
-                if scn and price and price > 0:                    # عرض مؤقت: نفس الأرقام بس بتكلفة الوحدة اللي كتبتها
-                    nq = a["صافي الكمية"]
-                    newcost = float(price) * nq
-                    r["إجمالي التكلفة"] = newcost
-                    r["تكلفة الوحدة"] = float(price)
-                    r["الربح"] = a["الربح"] + a["إجمالي التكلفة"] - newcost
-                    r["هامش %"] = (r["الربح"] / sales_base * 100) if sales_base else 0.0
-                    r["الحالة"] = "🧪🟢" if r["الربح"] >= 0 else "🧪🔴"
+                if price and price > 0:                    # نتيجة السكيو ده بس بالتكلفة التجريبية — الجدول نفسه بيفضل بأرقامه الفعلية
+                    np_ = a["الربح"] + a["إجمالي التكلفة"] - float(price) * a["صافي الكمية"]
+                    mg = (np_ / sales_base * 100) if sales_base else 0.0
+                    r[_CN_R] = (f"🟢 ربح {np_:,.0f} ({mg:.1f}%)" if np_ >= 0 else f"🔴 خسارة {abs(np_):,.0f} ({mg:.1f}%)")
+            elif price and price > 0:
+                r[_CN_R] = "⚪ مفيش مبيعات في الفترة"
             r[_CN_P] = price if price else None
             r[_CN_Q] = int(qty or 0)
             rows.append(r)
             calc_rows.append(a)
         df = pd.DataFrame(rows)
-        cols = _CN_COLS[kind] + ["الربح الفعلي", _CN_P, _CN_Q] if scn else _CN_COLS[kind] + [_CN_P, _CN_Q]
+        base = [c for c in _CN_COLS[kind] if c not in ("📷", "🔗", "الحالة", "الكود", "المنتج")]
+        cols = ["📷", "🚢", "🙈", "الحالة", "الكود", "المنتج", _CN_P, _CN_R, _CN_Q] + base + ["🔗"]
         for c in cols:
             if c not in df.columns:
                 df[c] = None
-        money = [c for c in cols if c in ("صافي المبيعات", "الرسوم", "دعم", "الصافي بعد الرسوم", "إجمالي التكلفة", "التخزين", "الربح", "الربح الفعلي", "إجمالي المبيعات",
+        money = [c for c in cols if c in ("صافي المبيعات", "الرسوم", "دعم", "الصافي بعد الرسوم", "إجمالي التكلفة", "التخزين", "الربح", "إجمالي المبيعات",
                                           "قيمة المرتجع", "العمولة", "رسوم FBA", "باقي الرسوم", "صافي المبيعات (بدون ضريبة)")]
         cfg = {c: st.column_config.NumberColumn(c, format="%.0f") for c in money}
         cfg["تكلفة الوحدة"] = st.column_config.NumberColumn("تكلفة الوحدة", format="%.2f")
         cfg["هامش %"] = st.column_config.NumberColumn("هامش %", format="%.1f")
         cfg["📷"] = st.column_config.ImageColumn("📷", width="small")
         cfg["🔗"] = st.column_config.LinkColumn(" ", display_text="🔗", width="small")
-        cfg[_CN_P] = st.column_config.NumberColumn(_CN_P, min_value=0.0, step=1.0, format="%.2f", help="اكتب تكلفة الوحدة اللي عايز تجربها وبعدين دوس «🧪 اعرض الأرقام بالتكلفة دي». المبيعات والرسوم بتفضل زي ما هي.")
-        cfg[_CN_Q] = st.column_config.NumberColumn(_CN_Q, min_value=0, step=1, format="%d")
+        cfg["🚢"] = st.column_config.CheckboxColumn("🚢", help="علّم عشان تشوف حالة شحنات الصين للكود ده تحت الجدول.", width="small")
+        cfg["🙈"] = st.column_config.CheckboxColumn("🙈", help="علّم لو المنتج ده مش بتطلبه من الصين — بيتشال من هنا بس (لسه موجود في الربح والخسارة).", width="small")
+        cfg[_CN_P] = st.column_config.NumberColumn(_CN_P, min_value=0.0, step=1.0, format="%.2f", width="medium",
+                                                   help="اكتب تكلفة الوحدة اللي عايز تجربها — النتيجة بتظهر جنبها على طول، وأرقام الجدول بتفضل فعلية.")
+        cfg[_CN_R] = st.column_config.TextColumn(_CN_R, width="medium")
+        cfg[_CN_Q] = st.column_config.NumberColumn(_CN_Q, min_value=0, step=1, format="%d", width="small")
         st.caption(f"📅 من {d_from} إلى {d_to}" + (" · بدون ضريبة" if vkk > 1 or kind == "amz" else " · شامل الضريبة")
-                   + " · التكلفة المثبّتة شهريًا (لو مفعّلة في «🧊 تثبيت التكلفة») · 🟢 رابح · 🔴 خاسر · ⚠️ تكلفة ناقصة · ⚪ مفيش مبيعات في الفترة · 🧪 بالتكلفة التجريبية")
-        if scn:
-            st.warning("🧪 عرض مؤقت: الأرقام دي محسوبة بتكلفة الوحدة التجريبية اللي كتبتها، مش أرقام فعلية. «الربح الفعلي» جنبها للمقارنة.")
-        disabled = [c for c in cols if c not in (_CN_P, _CN_Q)]
+                   + " · التكلفة المثبّتة شهريًا (لو مفعّلة في «🧊 تثبيت التكلفة») · 🟢 رابح · 🔴 خاسر · ⚠️ تكلفة ناقصة · ⚪ مفيش مبيعات في الفترة")
+        disabled = [c for c in cols if c not in (_CN_P, _CN_Q, "🚢", "🙈")]
         ed = st.data_editor(df[cols], use_container_width=True, hide_index=True, column_config=cfg, disabled=disabled,
                             key=f"cno_ed_{kind}_{abs(hash(tuple(m['key'] for m in items))) % 10**8}")
         vals = st.session_state.setdefault("_cno_vals2", {})
-        for m, pv, qv in zip(items, ed[_CN_P], ed[_CN_Q]):
+        hide_now, ship_sel = [], []
+        for m, pv, qv, hv, sv in zip(items, ed[_CN_P], ed[_CN_Q], ed["🙈"], ed["🚢"]):
             vals[m["key"]] = (None if pd.isna(pv) else float(pv), 0 if pd.isna(qv) else int(qv))
-        b1, b2, b3 = st.columns(3)
-        if not scn:
-            if b1.button("🧪 اعرض الأرقام بالتكلفة دي", key=f"cno_scn_on_{kind}", help="بيحسب الربح بتكلفة الوحدة اللي كتبتها — عرض مؤقت."):
-                st.session_state.setdefault("_cno_scn2", {})[kind] = True
-                st.rerun(scope="fragment")
-        else:
-            if b1.button("↩️ رجّع الأرقام الفعلية", key=f"cno_scn_off_{kind}"):
-                st.session_state.setdefault("_cno_scn2", {})[kind] = False
-                st.rerun(scope="fragment")
-        if b2.button("💾 احفظ الأسعار والكميات", key="cno_save_go"):
+            if bool(hv) and not pd.isna(hv):
+                hide_now.append(m)
+            elif bool(sv) and not pd.isna(sv):
+                ship_sel.append(m)
+        if hide_now:                                               # علّم 🙈 → يتشال من هنا فورًا
+            for m in hide_now:
+                _cn_upsert(lst, m, hidden=True, price=vals[m["key"]][0], qty=vals[m["key"]][1])
+            _cn_orders_save(lst)
+            st.rerun(scope="fragment")
+        if st.button("💾 احفظ التكاليف التجريبية والكميات", key="cno_save_go",
+                     help="بيحفظ التكلفة التجريبية وكمية الطلب اللي كتبتها عشان تلاقيها لما ترجع تفتح الصفحة تاني. مش بيغيّر أي تكلفة فعلية في الربح والخسارة."):
             for m in items:
                 if m["key"] in vals:
                     _cn_upsert(lst, m, price=vals[m["key"]][0], qty=vals[m["key"]][1])
             _cn_orders_save(lst)
             st.success("✅ اتحفظت.")
-        st.caption("التكلفة التجريبية: الربح الجديد = الصافي بعد الرسوم (من نفس الربح والخسارة) − (التكلفة التجريبية × صافي الكمية). المبيعات والرسوم زي ما هي، والتغيير عرض مؤقت بس.")
-        _lab = {f'{m.get("code") or m["key"]} · {str(m.get("name", ""))[:45]}': m for m in items}
-        with st.expander(f"🙈 إخفاء / إرجاع منتجات (مخفي: {len(hid)})"):
-            hs = st.multiselect("اختار منتجات مش بتطلبها من الصين عشان تتخفي", list(_lab), key=f"cno_hide_{kind}")
-            if st.button(f"🙈 اخفِ المحدد ({len(hs)})", key=f"cno_hide_go_{kind}", disabled=not hs):
-                for h in hs:
-                    _cn_upsert(lst, _lab[h], hidden=True)
-                _cn_orders_save(lst)
-                st.rerun()
-            if hid:
+        if hid:
+            with st.expander(f"↩️ منتجات مخفية ({len(hid)}) — لو عايز ترجّع حاجة"):
                 _hl = {f'{m.get("code") or m["key"]} · {str(m.get("name", ""))[:45]}': m for m in hid}
-                rs = st.multiselect("المخفية — اختار اللي عايز ترجّعه", list(_hl), key=f"cno_unhide_{kind}")
+                rs = st.multiselect("اختار اللي عايز ترجّعه", list(_hl), key=f"cno_unhide_{kind}")
                 if st.button(f"↩️ رجّع المحدد ({len(rs)})", key=f"cno_unhide_go_{kind}", disabled=not rs):
                     for h in rs:
                         _cn_upsert(lst, _hl[h], hidden=False)
                     _cn_orders_save(lst)
-                    st.rerun()
+                    st.rerun(scope="fragment")
+        # ── حالة شحنات الصين: للأكواد اللي علّمتها 🚢 بس ──
+        if ship_sel:
+            st.markdown("**🚢 حالة الشحنات للأكواد المعلّمة**")
+            for m in ship_sel[:6]:
+                ks = [k for k in (m.get("sku", ""), m.get("key", "")) if k]
+                ls = _pl_lines(ks)
+                inc = [l for l in ls if l["_status"] == "incoming"]
+                dated, undated = china_batches_for_lines(inc) if inc else ([], [])
+                nxt = _china_fmt_date(dated[0]["date"], today) if dated else ("بدون تاريخ" if undated else "")
+                with st.expander(f"🏷️ {m.get('code') or m.get('key')} · {str(m.get('name', ''))[:60]} — {_pl_china_short(ks) or 'مفيش شحنات'}", expanded=True):
+                    if not ls:
+                        st.info("مفيش شحنات صين مربوطة بالكود ده.")
+                    else:
+                        st.caption(f"قادم: {sum(l['_qty'] for l in inc):,} قطعة" + (f" · أقرب وصول للرياض: {nxt}" if nxt else ""))
+                        for k in ks:
+                            if china_lines_for_sku(k):
+                                render_china_for_sku(k)
+                                break
+            if len(ship_sel) > 6:
+                st.caption(f"اتعرض أول 6 بس من {len(ship_sel)}.")
     else:
         st.info(f"مفيش منتجات {_CN_LABEL[kind]} في طلبيات الصين لسه.")
     # ── PDF + إكسيل الطلبية (كل المنصات): صورة + كود + كمية، وليها رقم طلبية ──
@@ -5952,27 +5943,6 @@ def _render_china_orders_impl():
         d1.download_button(f"⬇️ PDF طلبية {_pp[3]} ({_pp[2]} منتج)", data=_pp[0], file_name=f"{_fn}.pdf", mime="application/pdf", key="cno_pdf_dl")
         d2.download_button(f"⬇️ إكسيل طلبية {_pp[3]}", data=_pp[1], file_name=f"{_fn}.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="cno_xl_dl")
-    # ── تفاصيل الشحنات تحت ──
-    st.markdown("**التفاصيل (حالة الشحنات)** — المنتجات اللي ليها شحنات صين بس")
-    _shown = 0
-    for m in items:
-        ks = [k for k in (m.get("sku", ""), m.get("key", "")) if k]
-        ls = _pl_lines(ks)
-        if not ls:
-            continue
-        _shown += 1
-        inc = [l for l in ls if l["_status"] == "incoming"]
-        dated, undated = china_batches_for_lines(inc) if inc else ([], [])
-        nxt = _china_fmt_date(dated[0]["date"], today) if dated else ("بدون تاريخ" if undated else "")
-        stat = _pl_china_short(ks) or ""
-        with st.expander(f"🏷️ {m.get('code') or m.get('key')} · {str(m.get('name', ''))[:60]} — {stat}"):
-            st.caption(f"قادم: {sum(l['_qty'] for l in inc):,} قطعة" + (f" · أقرب وصول للرياض: {nxt}" if nxt else ""))
-            for k in ks:
-                if china_lines_for_sku(k):
-                    render_china_for_sku(k)
-                    break
-    if not _shown:
-        st.caption("مفيش شحنات صين مربوطة بالمنتجات دي.")
 
 
 # ══ تثبيت التكلفة آخر كل شهر ══
