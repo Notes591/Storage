@@ -4391,11 +4391,22 @@ def _china_retry(fn, *args, **kwargs):
 
 def _china_write_image_formulas(ws):
     """معادلات الصف الواحد (مش ARRAYFORMULA): صورة المنتج + «المطلوب دلوقتي» (رابط للخلية)."""
+    # أمان: لو ترتيب أعمدة الشيت الفعلي (صف 2) مش مطابق للكود (مثلًا لسه ما اتضافش «تاريخ الطلبية») مانكتبش معادلات —
+    # لأن مكان العمود في الكود مش هو مكانه في الشيت، وكتابتها كانت بتمسح بيانات (زي رقم الشحنة) وتكتب فوقها.
+    try:
+        _real_keys = [str(c).strip() for c in ws.row_values(2)]
+    except Exception:
+        _real_keys = []
+    _real_keys = [k for k in _real_keys if k]
+    if _real_keys != list(CHINA_FLAT_KEYS):
+        return False
     for key, mk in (("product_image", lambda r: _china_image_formula(r)), ("next_action", lambda r: _china_next_action_row(r, ws.id))):
         ic = _china_col_letter(CHINA_FLAT_KEYS.index(key) + 1)
         for r0 in range(4, CHINA_FLAT_MAX_ROWS + 1, 250):          # على دفعات عشان حجم الطلب يفضل صغير
             r1 = min(r0 + 249, CHINA_FLAT_MAX_ROWS)
             _china_retry(ws.update, values=[[mk(r)] for r in range(r0, r1 + 1)], range_name=f"{ic}{r0}:{ic}{r1}", value_input_option="USER_ENTERED")
+    return True
+
 
 def _china_format_flat(ws):
     """بيكتب العناوين والمعادلات وينسّق الشيت (ألوان/تثبيت/قوايم/تلوين ذكي) — مرة واحدة عند الإنشاء الأول."""
@@ -4580,7 +4591,9 @@ def get_china_flat_ws():
         ni = CHINA_FLAT_KEYS.index("next_action") + 1
         cur = ws.cell(4, ni, value_render_option="FORMULA").value or ""
         if f"gid={ws.id}&" not in str(cur):
-            _china_write_image_formulas(ws)
+            if _china_write_image_formulas(ws) is False:
+                _lay_fail = True
+                st.warning("⚠️ ترتيب أعمدة شيت China مش مطابق للتطبيق (غالبًا ناقص عمود «تاريخ الطلبية») — ما كتبتش أي معادلات عشان ما أبوّظش البيانات. دوس «➕ أضف عمود تاريخ الطلبية» تحت.")
     except Exception as e:
         st.warning(f"⚠️ مقدرتش أتأكد من معادلات الصورة/المطلوب دلوقتي: {e}")
     else:
@@ -6811,6 +6824,13 @@ def render_china_tab():
         st.warning("⚠️ عمود «تاريخ الطلبية» لسه مش موجود في شيت China.")
         if st.button("➕ أضف عمود «تاريخ الطلبية | Order Date | 下单日期» أول الشيت", key="china_add_orderdate"):
             try:
+                _exp = [k for k in CHINA_FLAT_KEYS if k != "order_date"]
+                _cur_keys = [k for k in _k2 if k]
+                if _cur_keys != _exp:
+                    _diff = [(a, b) for a, b in zip(_cur_keys, _exp) if a != b][:1]
+                    st.error("ما أضفتش العمود: ترتيب الأعمدة الحالي في الشيت مش هو المتوقع، وإضافة عمود ممكن تزحزح البيانات. "
+                             f"أول اختلاف (الشيت ← المتوقع): {_diff[0] if _diff else (len(_cur_keys), len(_exp))}. ابعتلي الصورة دي.")
+                    st.stop()
                 _sid = _cfw.id
                 _lab = calc._CF_LABELS_OVERRIDE.get("order_date", "Order Date")
                 _mr = int(getattr(_cfw, "row_count", 3000) or 3000)
