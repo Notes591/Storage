@@ -4570,11 +4570,21 @@ def get_china_flat_ws():
                 _china_write_flat(tmp, old_rows)
             _bk = f"China_backup_{time.strftime('%Y%m%d_%H%M')}"
             ws.update_title(_bk)
-            try:
-                tmp.update_title(CHINA_FLAT_TAB)
-            except Exception:
-                ws.update_title(CHINA_FLAT_TAB)    # لو التسمية فشلت نرجّع الأصلي مكانه عشان ما نفقدش شيت China
-                raise
+            _err = None
+            for _try in range(4):                   # جوجل أحيانًا بيتأخر في تسجيل الاسم القديم الجديد — نعيد المحاولة
+                try:
+                    time.sleep(1.5 * (_try + 1))
+                    tmp.update_title(CHINA_FLAT_TAB)
+                    _err = None
+                    break
+                except Exception as _e:
+                    _err = _e
+            if _err is not None:
+                try:
+                    ws.update_title(CHINA_FLAT_TAB)    # لو التسمية فشلت نرجّع الأصلي مكانه عشان ما نفقدش شيت China
+                except Exception:
+                    pass
+                raise _err
             ws = tmp
             _lay_fail = False
             st.session_state["china_flash"] = (f"✅ اتحدّث ترتيب أعمدة شيت China (رقم الشحنة ورقم الحاوية بعد الصورة وبقوا في الجزء المتثبت) ونقل {len(old_rows)} صف. "
