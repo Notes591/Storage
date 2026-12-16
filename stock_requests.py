@@ -2498,6 +2498,27 @@ GROUP BY btrim(skus)
     return {str(a): float(b or 0.0) for a, b in r}
 
 
+def _noon_statement_lines(ref):
+    """كل صفوف دفتر نون (Noon_Finance_API) لكشف/دفعة واحدة (Reference Nr) بنفس أعمدة الدفتر — للتحميل Excel."""
+    c, r = _pg_q("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", ("Noon_Finance_API",))
+    if not r:
+        return pd.DataFrame()
+    table, headers, cols = r[0]
+    hdr = [str(h).strip() for h in headers]
+    col = dict(zip(hdr, cols))
+    if "Reference Nr" not in col:
+        return pd.DataFrame()
+    num = set(calc.ACCT_FIN_NUM)
+    sel = []
+    for h in hdr:
+        if h in num:
+            sel.append('sheet_copy.acct_num("%s") AS "%s"' % (col[h], col[h]))
+        else:
+            sel.append('COALESCE("%s", \'\') AS "%s"' % (col[h], col[h]))
+    c2, rows = _pg_q("SELECT " + ", ".join(sel) + ' FROM sheet_copy."%s" WHERE btrim("%s") = %%s ORDER BY _row' % (table, col["Reference Nr"]), (ref.strip(),))
+    return pd.DataFrame(rows, columns=hdr)
+
+
 def _noon_pg_order_items(miss):
     """أصناف أوردرات رسومها وصلت من غير صنف في الدفتر — بنجيبها من Noon_Orders_API (للأوردرات الناقصة بس)."""
     if not miss:
@@ -15272,6 +15293,21 @@ if st.session_state["nav_page"] == "tab_accts":
                             _pm = _S["payments"]
                             if not _pm.empty:
                                 st.dataframe(_pm, use_container_width=True, hide_index=True, column_config=_acct_fmt(_pm))
+                            st.markdown("**⬇️ تحميل كشف / دفعة (Excel)**")
+                            _refs = []
+                            for _d_ in (_stm, _pm):
+                                if _d_ is not None and not _d_.empty and "Reference Nr" in _d_.columns:
+                                    _refs += [str(x).strip() for x in _d_["Reference Nr"].tolist() if str(x).strip()]
+                            _refs = list(dict.fromkeys(_refs))
+                            _rc1, _rc2 = st.columns(2)
+                            _r_pick = _rc1.selectbox("اختار كشف/دفعة", [""] + _refs, key="acct_noon_ref_pick") if _refs else ""
+                            _r_txt = _rc2.text_input("أو اكتب الرقم (زي PS-10104-SA20261130)", key="acct_noon_ref_txt")
+                            _r_ref = (_r_txt or _r_pick or "").strip()
+                            if _r_ref:
+                                _lazy_excel("acct_noon_ref_dl_" + re.sub(r"[^A-Za-z0-9]", "_", _r_ref),
+                                            lambda: _noon_statement_lines(_r_ref), f"noon_statement_{re.sub(r'[^A-Za-z0-9_-]', '_', _r_ref)}.xlsx",
+                                            label=f"⬇️ تحميل {_r_ref} (Excel)")
+                                st.caption("بيطلّع كل صفوف الدفتر اللي رقم الكشف بتاعها = الرقم ده، بنفس أعمدة الدفتر (شاملة الضريبة). لو الملف طلع فاضي يبقى الرقم مش في الدفتر.")
                         elif _sub.startswith("📦"):
                             _sk = _S["skus"]
                             _q = st.text_input("🔍 بحث SKU", key="acct_noon_skuq")
