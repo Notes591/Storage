@@ -2477,6 +2477,27 @@ def _noon_light_profit(stores, d_from, d_to, ver=0):
     return (g, o_tot, o_sub, im), earn_tot, ads_tot
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def _noon_retro_by_sku(stores, d_from, d_to, by_order_date=False, ver=0):
+    """«التعديل الرجعي» لكل SKU = دعم الأوردر (Order Subsidies, شامل الضريبة) على أسطر order_update اللي مفيهاش تغيير في سعر المنتج (Net Proceeds = 0).
+    ده نفس تعريف التطبيق للتعديل الرجعي. بيتخصم من عمود «دعم» في العرض بس، فالمجموع ما بيتغيّرش. by_order_date=True: التاريخ = تاريخ الأوردر الأصلي (زي خيار التوزيع)."""
+    cte = NOON_FIN_CTE_X
+    if by_order_date:
+        _old = "CASE WHEN transaction_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' THEN left(transaction_date, 10)::date END AS d,"
+        _new = ("CASE WHEN transaction_type = 'order_update' AND abs(" + _nt("net_proceeds") + ") <= 0.01 AND order_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' "
+                "THEN left(order_date, 10)::date WHEN transaction_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}' THEN left(transaction_date, 10)::date END AS d,")
+        if _old in cte:
+            cte = cte.replace(_old, _new, 1)
+    sql = cte + """
+SELECT btrim(skus) AS sku, SUM(subsidy) AS retro
+FROM f
+WHERE tt = 'order_update' AND abs(net) <= 0.01 AND btrim(item) <> '' AND btrim(skus) <> '' AND d >= %(d_from)s AND d <= %(d_to)s
+GROUP BY btrim(skus)
+"""
+    c, r = _pg_q(sql, {"stores": list(stores) if stores else None, "d_from": d_from, "d_to": d_to})
+    return {str(a): float(b or 0.0) for a, b in r}
+
+
 def _noon_pg_order_items(miss):
     """أصناف أوردرات رسومها وصلت من غير صنف في الدفتر — بنجيبها من Noon_Orders_API (للأوردرات الناقصة بس)."""
     if not miss:
@@ -4646,6 +4667,13 @@ def china_seed_once(ws):
 
 def _china_write_flat(ws, flat_rows):
     """بيكتب أعمدة الإدخال بس من صف 4 (أعمدة المعادلات والصورة بتفضل زي ما هي)."""
+    # أمان: الكتابة هنا بتمشي على أماكن الأعمدة المتوقعة — لو صف 2 في الشيت مختلف مانكتبش (عشان ما نكتب فوق أعمدة غلط)
+    try:
+        _rk = [k for k in (str(c).strip() for c in ws.row_values(2)) if k]
+    except Exception:
+        _rk = list(CHINA_FLAT_KEYS)
+    if _rk != list(CHINA_FLAT_KEYS):
+        raise RuntimeError("ترتيب أعمدة شيت China الفعلي مش مطابق للتطبيق (غالبًا ناقص «تاريخ الطلبية») — ما كتبتش حاجة. أضف العمود الأول.")
     flat_rows = china_flat_prepare(flat_rows)
     n = len(flat_rows)
     if ws.row_count < n + CHINA_FLAT_HDR_ROWS + 50:
@@ -15053,6 +15081,15 @@ if st.session_state["nav_page"] == "tab_accts":
                                 elif _only.startswith("⚠️"):
                                     _sh = _pf[_pf["تكلفة ناقصة"]]
 
+                                try:       # «دعم» بيتقسم لعمودين: دعم نون (العادي) + تعديل رجعي — المجموع زي ما هو
+                                    _rt = _noon_retro_by_sku(tuple(_sel) if _sel else None, _df_from, _df_to, bool(_re_on), _nver)
+                                except Exception as _e:
+                                    print("noon retro split failed ->", _e)
+                                    _rt = {}
+                                _vv_r = _vat_p if (_vat_p and _vat_p > 1) else 1.0
+                                _rtv = _sh["SKU"].astype(str).str.strip().map(_rt).fillna(0.0) / _vv_r
+                                _sh = _sh.assign(**{"تعديل رجعي": _rtv, "دعم": _sh["دعم"] - _rtv})
+
                                 _lm = get_links_map() or {}
 
                                 def _p_img(su, pu):
@@ -15071,9 +15108,11 @@ if st.session_state["nav_page"] == "tab_accts":
                                     "الحالة": ["⚠️" if m else ("🟢" if v >= 0 else "🔴") for v, m in zip(_sh["الربح"], _sh["تكلفة ناقصة"])],
                                     "📷": [_p_img(str(a).strip().upper(), str(b).strip().upper()) for a, b in zip(_sh["SKU"], _sh["Partner SKU"])],
                                     "🔗": [_p_link(str(a).strip(), str(b).strip()) for a, b in zip(_sh["SKU"], _sh["Partner SKU"])]})
-                                _cols = ["📷", "🔗", "الحالة", "المنتج", "SKU", "مبيع", "مرتجع", "صافي الكمية", "صافي المبيعات", "الرسوم", "دعم",
+                                _cols = ["📷", "🔗", "الحالة", "المنتج", "SKU", "مبيع", "مرتجع", "صافي الكمية", "صافي المبيعات", "الرسوم", "دعم", "تعديل رجعي",
                                          "الصافي بعد الرسوم", "تكلفة الوحدة", "إجمالي التكلفة"] + (["الإعلانات"] if _use_ads else []) + (["التخزين"] if "التخزين" in _pf.columns else []) + ["الربح", "هامش %"]
-                                _cfg = {c: st.column_config.NumberColumn(c, format="%.0f") for c in ("صافي المبيعات", "الرسوم", "دعم", "الصافي بعد الرسوم", "إجمالي التكلفة", "الإعلانات", "التخزين", "الربح")}
+                                _cfg = {c: st.column_config.NumberColumn(c, format="%.0f") for c in ("صافي المبيعات", "الرسوم", "دعم", "تعديل رجعي", "الصافي بعد الرسوم", "إجمالي التكلفة", "الإعلانات", "التخزين", "الربح")}
+                                _cfg["دعم"] = st.column_config.NumberColumn("دعم نون", format="%.0f", help="الدعم العادي على الأوردرات (من غير التعديلات الرجعية)")
+                                _cfg["تعديل رجعي"] = st.column_config.NumberColumn("تعديل رجعي", format="%.0f", help="دعم الأوردر على أسطر تعديل (order_update) مفيهاش تغيير في سعر المنتج — نون عدّلت أوردرات قديمة. السالب = نون سحبت. «دعم» + «تعديل رجعي» = الدعم القديم بالظبط.")
                                 _cfg["تكلفة الوحدة"] = st.column_config.NumberColumn("تكلفة الوحدة", format="%.2f")
                                 _cfg["هامش %"] = st.column_config.NumberColumn("هامش %", format="%.1f")
                                 _cfg["📷"] = st.column_config.ImageColumn("📷")
