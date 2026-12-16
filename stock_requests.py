@@ -15304,10 +15304,18 @@ if st.session_state["nav_page"] == "tab_accts":
                             _r_txt = _rc2.text_input("أو اكتب الرقم (زي PS-10104-SA20261130)", key="acct_noon_ref_txt")
                             _r_ref = (_r_txt or _r_pick or "").strip()
                             if _r_ref:
-                                _lazy_excel("acct_noon_ref_dl_" + re.sub(r"[^A-Za-z0-9]", "_", _r_ref),
-                                            lambda: _noon_statement_lines(_r_ref), f"noon_statement_{re.sub(r'[^A-Za-z0-9_-]', '_', _r_ref)}.xlsx",
-                                            label=f"⬇️ تحميل {_r_ref} (Excel)")
-                                st.caption("بيطلّع كل صفوف الدفتر اللي رقم الكشف بتاعها = الرقم ده، بنفس أعمدة الدفتر (شاملة الضريبة). لو الملف طلع فاضي يبقى الرقم مش في الدفتر.")
+                                if st.button("📥 جهّز ملف Excel للكشف", key="acct_noon_ref_prep"):
+                                    with st.spinner("بجهّز الملف..."):
+                                        _dfr = _noon_statement_lines(_r_ref)
+                                        st.session_state["acct_noon_ref_data"] = {"ref": _r_ref, "n": len(_dfr), "xl": to_excel(_dfr)}
+                                _rd = st.session_state.get("acct_noon_ref_data")
+                                if _rd and _rd.get("ref") == _r_ref:
+                                    st.download_button(f"⬇️ تحميل {_r_ref} ({_rd['n']:,} صف)", data=_rd["xl"],
+                                                       file_name="noon_statement_" + re.sub(r"[^A-Za-z0-9_-]", "_", _r_ref) + ".xlsx",
+                                                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_noon_ref_dlbtn")
+                                    if not _rd["n"]:
+                                        st.warning("الرقم ده مش موجود في دفتر نون (Noon_Finance_API).")
+                                st.caption("بيطلّع كل صفوف الدفتر اللي رقم الكشف بتاعها = الرقم ده، بنفس أعمدة الدفتر (شاملة الضريبة).")
                         elif _sub.startswith("📦"):
                             _sk = _S["skus"]
                             _q = st.text_input("🔍 بحث SKU", key="acct_noon_skuq")
