@@ -16787,7 +16787,7 @@ PRODUCT_COLS = [
     "SKU", "اسم المنتج", "البراند", "القسم", "التقييم", "عدد التقييمات",
     "ترتيب/شارات", "صاحب البوكس", "كود صاحب البوكس", "سعر البوكس",
     "السعر قبل الخصم", "نسبة الخصم %", "البوكس FBN", "مخزون البوكس", "التوصيل",
-    "عدد البائعين", "الضمان", "الإرجاع", "تقييم البائع", "عدد تقييمات البائع", "متجرنا موجود", "متاجرنا على المنتج", "سعرنا", "ترتيبنا",
+    "عدد البائعين", "الكوبونات", "الضمان", "الإرجاع", "تقييم البائع", "عدد تقييمات البائع", "متجرنا موجود", "متاجرنا على المنتج", "سعرنا", "ترتيبنا",
     "إحنا البوكس", "أقل سعر", "أقل بائع", "كود أقل بائع", "الفرق عن أقل سعر",
     "الرابط", "الصورة", "الحالة",
 ]
@@ -16796,7 +16796,7 @@ COMP_COLS = [
     "البراند", "بائع المنافس", "كود بائع المنافس", "سعر المنافس",
     "الفرق (المنافس - إحنا)", "أرخص من مين", "أقل بائع عند المنافس",
     "كود أقل بائع عند المنافس", "أقل سعر عند المنافس", "متاجرنا على منتج المنافس",
-    "التقييم", "عدد التقييمات", "عدد البائعين", "FBN", "المخزون", "ترتيب/شارات", "الضمان", "الإرجاع", "تقييم البائع",
+    "التقييم", "عدد التقييمات", "عدد البائعين", "FBN", "المخزون", "ترتيب/شارات", "الكوبونات", "الضمان", "الإرجاع", "تقييم البائع",
     "الرابط", "الصورة", "الحالة",
 ]
 OFFER_COLS = [
@@ -17172,6 +17172,20 @@ def _find_keys(obj, path="", out=None, depth=0):
                 _find_keys(v, path + "[" + str(i) + "]", out, depth + 1)
     return out
 
+def _coupons_text(b):
+    out = []
+    for t in (b.get("discount_tags") or []):
+        code = t.get("discount_code_display_text") or t.get("discount_tag_code") or ""
+        out.append(" — ".join(x for x in (str(t.get("discount_tag_title") or ""), str(code).replace("CODE: ", "")) if x))
+    if not out and b.get("discount_tag_title"):
+        out.append(str(b.get("discount_tag_title")))
+    if b.get("foupon_message"):
+        out.append("بائع: " + strip_html(b.get("foupon_message")))
+    for it in ((b.get("payment_offers") or {}).get("items") or []):
+        if it.get("name") == "cobrand":
+            out.append(re.sub(r"\s+", " ", strip_html(it.get("message")).replace("Know more", "")).strip()[:70])
+    return " | ".join(x for x in out if x)
+
 def final_price(offer):
     sale = to_num(offer.get("sale_price"))
     return sale if sale else to_num(offer.get("price"))
@@ -17272,6 +17286,7 @@ def parse_product(sku_in, data, our_set, market_path):
                 [str(n.get("text")) for n in (buybox.get("nudges") or []) if n.get("text")]
                 + ([str((buybox.get("deal_tag") or {}).get("text"))] if (buybox.get("deal_tag") or {}).get("text") else [])
             ),
+            "الكوبونات": _coupons_text(buybox),
             "الضمان": buybox.get("warranty") or "",
             "الإرجاع": (buybox.get("return_policy") or {}).get("text") or "",
             "تقييم البائع": (buybox.get("partner_ratings_sellerlab") or {}).get("partner_rating", ""),
@@ -17359,6 +17374,7 @@ def build_comp_row(our_sku, our_row, comp_sku, comp_row):
         "FBN": comp_row.get("البوكس FBN", ""),
         "المخزون": comp_row.get("مخزون البوكس", ""),
         "ترتيب/شارات": comp_row.get("ترتيب/شارات", ""),
+        "الكوبونات": comp_row.get("الكوبونات", ""),
         "الضمان": comp_row.get("الضمان", ""),
         "الإرجاع": comp_row.get("الإرجاع", ""),
         "تقييم البائع": comp_row.get("تقييم البائع", ""),
