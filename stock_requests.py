@@ -12384,6 +12384,14 @@ def _cmp_alerts_body():
 
 
 
+def _cmp_pin(col_cls, label, **kw):
+    """عمود مثبّت (ما بيتحركش مع السكرول الأفقي) — لو نسخة Streamlit قديمة يرجع عمود عادي."""
+    try:
+        return col_cls(label, pinned=True, **kw)
+    except TypeError:
+        return col_cls(label, **kw)
+
+
 def render_competitors_page():
     st.subheader("🔎 المنافسين | Competitors")
     st.caption("البيانات من بوت «منافسين نون» في البلات فورم (Neon). الأسعار من صفحات noon.com العامة — سعر البوكس عند المنافس مقابل سعرنا.")
@@ -12477,7 +12485,8 @@ def _cmp_page_body():
                 v[_c] = v[_c].fillna("")
         st.dataframe(_cmp_style_rows(v, "الموقف", {"🔴 المنافس أرخص": RED, "🟢 إحنا أرخص": GREEN, "⚪ نفس السعر": GREY}),
                      use_container_width=True, hide_index=True,
-                     column_config={"صورة": st.column_config.ImageColumn("صورة", width="small"),
+                     column_config={"صورة": _cmp_pin(st.column_config.ImageColumn, "صورة", width="small"),
+                                    "SKU": _cmp_pin(st.column_config.TextColumn, "SKU"),
                                     "رابط منتجنا": st.column_config.LinkColumn("رابط منتجنا", display_text="افتح ↗"),
                                     "وسيط أسعار المنافسين": st.column_config.NumberColumn(format="%.2f"),
                                     "رابط 1": st.column_config.LinkColumn("رابط منافس 1 (الأرخص)", display_text="افتح ↗"),
@@ -12521,7 +12530,7 @@ def _cmp_page_body():
         st.caption(f"المعروض {len(v)} من {len(df)}")
         st.dataframe(_cmp_style_rows(v[cols], "أرخص من مين", {"المنافس أرخص": RED, "إحنا أرخص": GREEN, "نفس السعر": GREY}),
                      use_container_width=True, hide_index=True,
-                     column_config={"الصورة": st.column_config.ImageColumn("صورة المنافس", width="small"),
+                     column_config={"الصورة": _cmp_pin(st.column_config.ImageColumn, "صورة المنافس", width="small"),
                                     "سعرنا": st.column_config.NumberColumn(format="%.2f"), "سعر المنافس": st.column_config.NumberColumn(format="%.2f"),
                                     "الفرق %": st.column_config.NumberColumn(format="%.1f%%")})
         dl_btn(v[cols], "competitors_all", key="cmp_dl_all")
