@@ -12143,24 +12143,43 @@ def _cmp_stars_html(rating, count):
     return f"<span style='color:{col};font-weight:700;' dir='ltr'>{_h.escape(t)}</span>"
 
 
+def _cmp_nudge_short(part):
+    """(أيقونة+نص قصير, لون الشارة): الترتيب 🏆#4، ينفد ⏳، Deal 🏷، Mega Deal 💥، أقل سعر 📉، مبيع حديثاً 🔥."""
+    low = part.lower().strip()
+    m = re.match(r"#\s*(\d+)\s+in\s+(.+)", part.strip(), re.I)
+    if m:
+        return f"🏆#{m.group(1)}", "g"
+    if "sold recently" in low or re.search(r"\d+\s*\+?\s*sold", low):
+        return "🔥" + re.sub(r"\s*sold recently.*", "", part, flags=re.I).strip(), "o"
+    if "selling out" in low:
+        return "⏳ينفد", "y"
+    if "mega deal" in low:
+        return "💥Mega", "y"
+    if low == "deal" or low.endswith(" deal"):
+        return "🏷Deal", "y"
+    if "lowest price" in low:
+        return "📉أقل سعر", "y"
+    if "best seller" in low:
+        return "🏆BS", "g"
+    return "🟨" + part.strip()[:12], "y"
+
+
 def _cmp_nudges_html(text):
-    """شارات نون (مثل stream.py): 🔥 للمبيعات الأخيرة، 🏆 للتصنيف/الأكثر مبيعاً، 🟨 لباقي الشارات."""
+    """شارات مصغّرة (الاسم الكامل عند تمرير الماوس)."""
     import html as _h
+    cols = {"g": ("#bbf7d0", "#052e16"), "o": ("#ffcc80", "#000"), "y": ("#fff3cd", "#000")}
     out = []
     for part in [x.strip() for x in str(text or "").split("|") if x.strip() and x.strip() != "-"]:
-        low = part.lower()
-        if "sold recently" in low or re.search(r"\d+\s*\+?\s*sold", low):
-            out.append(f"<span style='background:#ffcc80;color:#000;border-radius:6px;padding:1px 7px;font-size:11px;font-weight:700;margin:1px;display:inline-block;'>🔥 {_h.escape(part)}</span>")
-        elif "best seller" in low or re.search(r"#\s*\d+", low):
-            out.append(f"<span style='background:#bbf7d0;color:#052e16;border-radius:6px;padding:1px 7px;font-size:11px;font-weight:700;margin:1px;display:inline-block;'>🏆 {_h.escape(part)}</span>")
-        else:
-            out.append(f"<span style='background:#fff3cd;color:#000;border-radius:6px;padding:1px 7px;font-size:11px;font-weight:700;margin:1px;display:inline-block;'>🟨 {_h.escape(part)}</span>")
+        short, c = _cmp_nudge_short(part)
+        bg, fg = cols[c]
+        out.append(f"<span title='{_h.escape(part)}' style='background:{bg};color:{fg};border-radius:6px;padding:0 5px;font-size:11px;font-weight:700;margin:1px;display:inline-block;white-space:nowrap;'>{_h.escape(short)}</span>")
     return "".join(out)
 
 
 def _cmp_nudges_txt(text):
+    """نص مصغّر للجداول: 🏆#4 ⏳ينفد 🏷Deal 💥Mega"""
     parts = [x.strip() for x in str(text or "").split("|") if x.strip() and x.strip() != "-"]
-    return " | ".join(("🔥 " if ("sold" in x.lower()) else ("🏆 " if ("best seller" in x.lower() or "#" in x) else "🟨 ")) + x for x in parts)
+    return " ".join(_cmp_nudge_short(x)[0] for x in parts)
 
 
 def _cmp_priority(df):
@@ -12635,6 +12654,133 @@ def _cmp_reviews_view(df):
         st.caption("المعروض أول 40 صنفاً — استخدم البحث أو الفلتر لتضييق القائمة.")
 
 
+def _cmp_insights_table(df, thr_sales, min_gap, min_up):
+    """جدول القرارات المقترحة: صف لكل صنف تبعنا مع القرار وسببه والسعر المقترح."""
+    sales = _cmp_sales30()
+    pinfo = _cmp_prod_info()
+    rv = _cmp_reviews()
+    recent = {}
+    try:
+        ch = _cmp_changes(3)
+        if not ch.empty:
+            ch = ch[(ch["النوع"] == "منافس") & (ch["الحقل"] == "سعر البوكس") & ch["الفرق"].notna() & (ch["الفرق"] < 0)]
+            for _, c in ch.iterrows():
+                recent[calc.noon_track_key(c["SKU"])] = c["%"]
+    except Exception:
+        pass
+    out = []
+    for sku, g in df.groupby("SKU تبعنا", sort=False):
+        g = g[g["سعر المنافس"].notna()]
+        if g.empty:
+            continue
+        k = calc.noon_track_key(sku)
+        r = g.sort_values("سعر المنافس").iloc[0]
+        mine = r.get("سعرنا")
+        if mine is None or mine != mine or not mine:
+            continue
+        cp = float(r["سعر المنافس"])
+        gap = round((cp - mine) / mine * 100, 1)
+        sl = int(sales.get(k, 0) or 0)
+        oi = pinfo.get(k) or {}
+        orat, crat = oi.get("r"), r.get("التقييم")
+        cn = r.get("عدد التقييمات")
+        ok_ = lambda v: v is not None and v == v and float(v) > 0
+        weak = (ok_(orat) and ok_(crat) and float(crat) <= float(orat) - 0.5) or (ok_(cn) and float(cn) < 20)
+        negs = sum(1 for t in (rv.get(k) or ([], None))[0] if _rv_is_neg(t))
+        cheaper_n = int((g["سعر المنافس"] < mine).sum())
+        if abs(gap) > 60:
+            act, why, sug = "⚠️ راجع المطابقة", f"الفرق {gap:+g}٪ كبير جداً — قد يكون منتج مختلف", None
+        elif gap <= -min_gap and weak:
+            act, why, sug = "🛡 ثبّت السعر", f"المنافس أرخص {abs(gap):g}٪ لكن تقييمه أضعف أو عدد تقييماته قليل", None
+        elif gap <= -min_gap and sl >= thr_sales:
+            act, why, sug = "🔻 خفّض السعر (أولوية)", f"الأكثر مبيعاً ({sl}) والمنافس أرخص {abs(gap):g}٪ بتقييم مقارب", round(cp * 0.99, 2)
+        elif gap <= -min_gap:
+            act, why, sug = "🔻 فكّر في التخفيض", f"المنافس أرخص {abs(gap):g}٪ ومبيعاتنا قليلة ({sl})", round(cp * 0.99, 2)
+        elif gap >= min_up and cheaper_n == 0:
+            act, why, sug = "🔺 ارفع السعر", f"نحن أرخص من كل المنافسين بـ {gap:g}٪", round(cp * 0.98, 2)
+        else:
+            act, why, sug = "✅ مستقر", "الفرق ضمن الحدود", None
+        if k in recent and act.startswith(("✅", "🔻")):
+            why += f" • 📉 المنافس خفّض مؤخراً ({recent[k]:g}٪)"
+        if negs >= 2:
+            why += f" • ⚠️ عندنا {negs} ملاحظات سلبية في الريفيو"
+        out.append({"SKU": str(sku), "المنتج": str(r.get("اسم منتجنا") or "")[:60], "القرار": act, "السبب": why,
+                    "سعرنا": float(mine), "أرخص منافس": r.get("بائع المنافس") or "—", "سعره": cp, "الفرق %": gap,
+                    "السعر المقترح": sug, "مبيع 30 يوم": sl, "منافسين أرخص": cheaper_n,
+                    "تقييمنا": _cmp_stars_txt(orat, oi.get("n")), "تقييم المنافس": _cmp_stars_txt(crat, cn)})
+    res = pd.DataFrame(out)
+    if res.empty:
+        return res
+    order = {"⚠️": 0, "🔻 خفّض": 1, "🛡": 2, "🔻 فكّر": 3, "🔺": 4, "✅": 5}
+    res["_o"] = res["القرار"].map(lambda a: next((v for kk, v in order.items() if a.startswith(kk)), 9))
+    res = res.sort_values(["_o", "مبيع 30 يوم"], ascending=[True, False]).drop(columns="_o").reset_index(drop=True)
+    return res
+
+
+def _cmp_insights_view(df):
+    st.caption("قرارات مقترحة تلقائياً من الأسعار والتقييمات والمبيعات. لا تتضمن التكلفة والهامش — راجع الربحية قبل تغيير أي سعر.")
+    with st.expander("⚙️ ضبط الحدود", expanded=False):
+        a1, a2, a3 = st.columns(3)
+        with a1:
+            thr = st.number_input("حد «الأكثر مبيعاً» (وحدات/30 يوم)", 1, 1000, 5, key="cmp_in_thr")
+        with a2:
+            mg = st.slider("أقل فرق % لاعتبار المنافس أرخص", 1, 30, 5, key="cmp_in_mg")
+        with a3:
+            mu = st.slider("أقل فرق % لاقتراح رفع السعر", 1, 50, 8, key="cmp_in_mu")
+    t = _cmp_insights_table(df, thr, mg, mu)
+    if t.empty:
+        st.info("لا توجد بيانات كافية للتحليل بعد.")
+        return
+    cnt = t["القرار"].value_counts()
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("🔻 خفّض (أولوية)", int(cnt.get("🔻 خفّض السعر (أولوية)", 0)))
+    k2.metric("🛡 ثبّت السعر", int(cnt.get("🛡 ثبّت السعر", 0)))
+    k3.metric("🔺 ارفع السعر", int(cnt.get("🔺 ارفع السعر", 0)))
+    k4.metric("⚠️ راجع المطابقة", int(cnt.get("⚠️ راجع المطابقة", 0)))
+    k5.metric("✅ مستقر", int(cnt.get("✅ مستقر", 0)))
+    risk = t[t["الفرق %"] <= -mg]
+    at_stake = float((risk["مبيع 30 يوم"] * risk["سعرنا"]).sum()) if not risk.empty else 0.0
+    gain = t[t["القرار"] == "🔺 ارفع السعر"]
+    gain_v = float(((gain["السعر المقترح"] - gain["سعرنا"]).clip(lower=0) * gain["مبيع 30 يوم"]).sum()) if not gain.empty else 0.0
+    m1, m2 = st.columns(2)
+    m1.metric("💰 مبيعات 30 يوم في أصناف المنافس أرخص فيها", f"{at_stake:,.0f}")
+    m2.metric("📈 إضافة تقريبية لو رُفعت الأسعار المقترحة", f"{gain_v:,.0f}", help="= (السعر المقترح − سعرنا) × مبيع 30 يوم، بافتراض ثبات الكمية")
+
+    st.markdown("### 🎯 القرارات المقترحة")
+    pick = st.multiselect("القرار", list(cnt.index), default=[a for a in cnt.index if not a.startswith("✅")], key="cmp_in_pick")
+    v = t[t["القرار"].isin(pick)] if pick else t
+    imgs = _cmp_images(df)
+    v = v.copy()
+    v.insert(0, "صورة", v["SKU"].map(lambda x: imgs.get(calc.noon_track_key(x))))
+    try:
+        st.dataframe(v, use_container_width=True, hide_index=True,
+                     column_config={"صورة": _cmp_pin(st.column_config.ImageColumn, "صورة", width="small"),
+                                    "السعر المقترح": st.column_config.NumberColumn(format="%.2f"),
+                                    "سعره": st.column_config.NumberColumn(format="%.2f"),
+                                    "سعرنا": st.column_config.NumberColumn(format="%.2f")})
+    except Exception:
+        st.dataframe(v, use_container_width=True, hide_index=True)
+    dl_btn(v.drop(columns=["صورة"]), "competitors_decisions", key="cmp_in_dl")
+
+    st.markdown("### 🏴 أخطر المنافسين (الأرخص منا في أكتر أصناف)")
+    thr_rows = t[t["الفرق %"] <= -mg]
+    if thr_rows.empty:
+        st.success("لا يوجد منافس أرخص منا بالحد المحدد.")
+    else:
+        sv = thr_rows.groupby("أرخص منافس").agg(أصناف=("SKU", "count"), متوسط_الفرق=("الفرق %", "mean"),
+                                               مبيعات_معرضة=("مبيع 30 يوم", "sum")).reset_index()
+        sv["متوسط_الفرق"] = sv["متوسط_الفرق"].round(1)
+        sv = sv.sort_values(["مبيعات_معرضة", "أصناف"], ascending=False).head(15)
+        sv.columns = ["المنافس", "عدد أصنافنا المهدّدة", "متوسط الفرق %", "مبيعاتنا المعرّضة (30 يوم)"]
+        st.dataframe(sv, use_container_width=True, hide_index=True)
+
+    st.markdown("### 📊 توزيع الفروق السعرية")
+    bins = [-1000, -30, -15, -5, 5, 15, 30, 1000]
+    labels = ["المنافس أرخص > 30٪", "15–30٪ أرخص", "5–15٪ أرخص", "قريب (±5٪)", "نحن أرخص 5–15٪", "نحن أرخص 15–30٪", "نحن أرخص > 30٪"]
+    dist = pd.cut(t["الفرق %"], bins=bins, labels=labels).value_counts().reindex(labels).fillna(0).astype(int)
+    st.bar_chart(dist, height=240)
+
+
 def _cmp_pin(col_cls, label, **kw):
     """عمود مثبّت (ما بيتحركش مع السكرول الأفقي) — لو نسخة Streamlit قديمة يرجع عمود عادي."""
     try:
@@ -12686,11 +12832,14 @@ def _cmp_page_body():
         st.caption(f"🕒 آخر تحديث للنتائج: {stamp}")
     _cmp_alerts_body()
     st.divider()
-    view = st.radio("العرض", ["🚨 الأولويات", "⚔️ كل المقارنات", "📈 سجل تغيّر الأسعار", "⭐ الريفيو", "🔍 تفاصيل صنف"], horizontal=True,
+    view = st.radio("العرض", ["🧠 تحليلات وقرارات", "🚨 الأولويات", "⚔️ كل المقارنات", "📈 سجل تغيّر الأسعار", "⭐ الريفيو", "🔍 تفاصيل صنف"], horizontal=True,
                     key="cmp_view", label_visibility="collapsed")
     RED, GREEN, GREY = "rgba(239,68,68,.22)", "rgba(34,197,94,.20)", "rgba(148,163,184,.12)"
 
-    if view == "🚨 الأولويات":
+    if view == "🧠 تحليلات وقرارات":
+        _cmp_insights_view(df)
+
+    elif view == "🚨 الأولويات":
         pr = _cmp_priority(df)
         if pr.empty:
             st.info("لا توجد أسعار منافسين صالحة للمقارنة حالياً.")
@@ -12734,10 +12883,13 @@ def _cmp_page_body():
         for _c in ("رابط 1", "رابط 2", "رابط 3"):
             if _c in v.columns:
                 v[_c] = v[_c].fillna("")
+        st.caption("🏆#4 = ترتيب في القسم • ⏳ ينفد بسرعة • 🏷 Deal • 💥 Mega Deal • 📉 أقل سعر في 30 يوم • 🔥 مباع حديثاً")
         st.dataframe(_cmp_style_rows(v, "الموقف", {"🔴 المنافس أقل سعراً": RED, "🟢 سعرنا أقل": GREEN, "⚪ نفس السعر": GREY}),
                      use_container_width=True, hide_index=True,
                      column_config={"صورة": _cmp_pin(st.column_config.ImageColumn, "صورة", width="small"),
                                     "SKU": _cmp_pin(st.column_config.TextColumn, "SKU"),
+                                    "شارات منتجنا": st.column_config.TextColumn("شارات منتجنا", width="small"),
+                                    "شارات المنافس": st.column_config.TextColumn("شارات المنافس", width="small"),
                                     "رابط منتجنا": st.column_config.LinkColumn("رابط منتجنا", display_text="افتح ↗"),
                                     "وسيط أسعار المنافسين": st.column_config.NumberColumn(format="%.2f"),
                                     "رابط 1": st.column_config.LinkColumn("رابط منافس 1 (الأرخص)", display_text="افتح ↗"),
@@ -12778,7 +12930,11 @@ def _cmp_page_body():
         v = v.sort_values(["مبيع 30 يوم", "الفرق %"], ascending=[False, True], na_position="last")
         cols = [c for c in ["الصورة", "SKU تبعنا", "اسم منتجنا", "مبيع 30 يوم", "سعرنا", "SKU المنافس", "بائع المنافس", "سعر المنافس",
                             "الفرق (المنافس - إحنا)", "الفرق %", "أرخص من مين", "التقييم", "عدد التقييمات", "ترتيب/شارات", "تقييم البائع", "الكوبونات", "الضمان", "الإرجاع", "FBN", "الحالة", "آخر تحديث"] if c in v.columns]
+        v = v.copy()
+        if "ترتيب/شارات" in v.columns:
+            v["ترتيب/شارات"] = v["ترتيب/شارات"].map(_cmp_nudges_txt)
         st.caption(f"المعروض {len(v)} من {len(df)}")
+        st.caption("🏆#4 = ترتيب في القسم • ⏳ ينفد بسرعة • 🏷 Deal • 💥 Mega Deal • 📉 أقل سعر في 30 يوم • 🔥 مباع حديثاً")
         st.dataframe(_cmp_style_rows(v[cols], "أرخص من مين", {"المنافس أرخص": RED, "إحنا أرخص": GREEN, "نفس السعر": GREY}),
                      use_container_width=True, hide_index=True,
                      column_config={"الصورة": _cmp_pin(st.column_config.ImageColumn, "صورة المنافس", width="small"),
