@@ -12401,22 +12401,100 @@ def _cmp_reviews():
     return out
 
 
+_RV_NEG = re.compile(r"\b(however|but|though|although|while (?:most|many|some)|some (?:users|noted|reported|found|felt|mention)|several (?:users|noted|reported)|a few|raising (?:concerns|questions)|concern|complain|issue|problem|fail|break|broke|weak|flimsy|fragile|cheap|poor|noisy|loud|overheat|leak|crack|smell|odou?r|noise|difficult|hard to|not (?:work|durable|sturdy|perform|fit)|inconsistent|defect|damage|slow|too small|too short|lack|disappoint|mixed|burning|smoke|stopped|stop working)\b", re.I)
+_RV_THEMES = [
+    ("المحرك والسخونة", r"motor|overheat|burn|smoke|heat|engine"),
+    ("مكسور أو تالف أو معيب", r"broken|broke|break|damag|crack|defect|faulty|dent|scratch|shatter|malfunction|dead on arrival"),
+    ("جودة التصنيع والمتانة", r"plastic|build|durab|flimsy|fragile|cheap|quality|material|sturdy|lightweight"),
+    ("الضوضاء", r"nois|loud"),
+    ("التحكم والسرعات", r"speed|control|button|switch|setting|dial"),
+    ("التسريب", r"leak"),
+    ("الحجم والسعة والوزن", r"size|small|capacity|bulky|heavy|compact|short|long"),
+    ("التركيب والتجميع", r"assembl|install|setup|instruction"),
+    ("التغليف وحالة المنتج عند الاستلام", r"packag|arrived|delivery|used|open"),
+    ("ضعف الأداء", r"weak|slow|fail|ineffective|perform|power|stopped|stop working|not work"),
+    ("الرائحة", r"smell|odou?r"),
+    ("البطارية والشحن", r"battery|charg"),
+]
+
+
+def _rv_is_neg(t):
+    return bool(_RV_NEG.search(str(t)))
+
+
+def _rv_themes(t):
+    out = [lab for lab, rx in _RV_THEMES if re.search(rx, str(t), re.I)]
+    return out or ["أخرى"]
+
+
+@st.cache_data(ttl=7 * 86400, show_spinner=False)
+def _rv_ar(text):
+    """ترجمة آلية للعربية (لو مكتبة deep-translator متاحة)، وإلا None."""
+    try:
+        from deep_translator import GoogleTranslator
+        return GoogleTranslator(source="en", target="ar").translate(str(text)) or None
+    except Exception:
+        return None
+
+
 def _cmp_reviews_view(df):
     import html as _h
     rv = _cmp_reviews()
     if not rv:
         st.info("لا يوجد ملخص ريفيو بعد — يُجلب تلقائياً في نهاية أول تشغيل للبوت بالنسخة الجديدة من البلات فورم.")
         return
-    st.caption("ملخص نون بالذكاء الاصطناعي لتقييمات العملاء (بالإنجليزية كما تعرضه نون). يُحدَّث مرة كل 24 ساعة.")
-    who = st.radio("العرض", ["منتجاتنا", "المنافسون"], horizontal=True, key="cmp_rv_who")
-    q = st.text_input("بحث (SKU / منتج / بائع)", key="cmp_rv_q").strip().lower()
     imgs = _cmp_images(df)
     sales = _cmp_sales30()
+    try:
+        import deep_translator  # noqa: F401
+        _can_ar = True
+    except Exception:
+        _can_ar = False
+
+    # ---- أكثر الشكاوى تكراراً في منتجاتنا
+    ours = []
+    for sku, g in df.groupby("SKU تبعنا"):
+        k = calc.noon_track_key(sku)
+        pts = (rv.get(k) or ([], None))[0]
+        ours.append((k, str(sku), str(g["اسم منتجنا"].iloc[0] or ""), pts, sales.get(k, 0)))
+    theme_map = {}
+    for k, sku, nm, pts, sl in ours:
+        for t in pts:
+            if _rv_is_neg(t):
+                for th in _rv_themes(t):
+                    theme_map.setdefault(th, {})[k] = (sku, nm, sl)
+    st.markdown("### ⚠️ أكثر الشكاوى تكراراً في منتجاتنا")
+    if theme_map:
+        tb = []
+        for th, d in sorted(theme_map.items(), key=lambda x: -len(x[1])):
+            top = sorted(d.values(), key=lambda x: -(x[2] or 0))[:3]
+            tb.append({"الشكوى": th, "عدد منتجاتنا": len(d),
+                       "أمثلة (الأكثر مبيعاً)": " | ".join(f"{x[0]}" for x in top)})
+        st.dataframe(pd.DataFrame(tb), use_container_width=True, hide_index=True)
+        st.caption("التصنيف تلقائي بالكلمات المفتاحية من ملخص نون، فهو تقريبي. اختر شكوى من القائمة تحت لعرض المنتجات المتأثرة.")
+    else:
+        st.success("لا توجد شكاوى ظاهرة في ملخصات منتجاتنا الحالية.")
+
+    st.divider()
+    c1, c2, c3 = st.columns([2, 2, 2])
+    with c1:
+        who = st.radio("العرض", ["منتجاتنا", "المنافسون"], horizontal=True, key="cmp_rv_who")
+    with c2:
+        order = st.radio("الترتيب", ["⚠️ الأكثر سلبيات", "🔥 الأكثر مبيعاً"], horizontal=True, key="cmp_rv_ord")
+    with c3:
+        th_sel = st.selectbox("شكوى معيّنة", ["الكل"] + [t for t, _ in sorted(theme_map.items(), key=lambda x: -len(x[1]))] if theme_map else ["الكل"], key="cmp_rv_th")
+    q = st.text_input("بحث (SKU / منتج / بائع)", key="cmp_rv_q").strip().lower()
+    o1, o2 = st.columns(2)
+    with o1:
+        use_ar = st.checkbox("🌐 ترجمة الملخص للعربية", value=_can_ar, key="cmp_rv_ar", disabled=not _can_ar)
+    with o2:
+        only = st.checkbox("إظهار الأصناف التي لها ملخص فقط", value=True, key="cmp_rv_only")
+    if not _can_ar:
+        st.caption("الترجمة للعربية تحتاج إضافة `deep-translator` إلى ملف requirements.txt ثم إعادة تشغيل الموقع. حالياً يظهر الملخص بالإنجليزية.")
+
     rows = []
     if who == "منتجاتنا":
-        for sku, g in df.groupby("SKU تبعنا"):
-            k = calc.noon_track_key(sku)
-            rows.append((k, str(sku), str(g["اسم منتجنا"].iloc[0] or ""), "", sales.get(k, 0)))
+        rows = [(k, sku, nm, "", sl) for k, sku, nm, pts, sl in ours]
     else:
         for sku, g in df.groupby("SKU المنافس"):
             k = calc.noon_track_key(sku)
@@ -12424,27 +12502,53 @@ def _cmp_reviews_view(df):
             rows.append((k, str(sku), str(r0.get("اسم منتج المنافس") or ""), str(r0.get("بائع المنافس") or ""), 0))
     if q:
         rows = [r for r in rows if q in (r[1] + " " + r[2] + " " + r[3]).lower()]
-    rows.sort(key=lambda r: (-(r[4] or 0), r[1]))
-    only = st.checkbox("إظهار الأصناف التي لها ملخص فقط", value=True, key="cmp_rv_only")
+    if th_sel != "الكل":
+        rows = [r for r in rows if any(_rv_is_neg(t) and th_sel in _rv_themes(t) for t in (rv.get(r[0]) or ([], None))[0])]
+    negc = lambda r: sum(1 for t in (rv.get(r[0]) or ([], None))[0] if _rv_is_neg(t))
+    if order.startswith("⚠️"):
+        rows.sort(key=lambda r: (-negc(r), -(r[4] or 0), r[1]))
+    else:
+        rows.sort(key=lambda r: (-(r[4] or 0), -negc(r), r[1]))
     n = 0
-    for k, sku, name, seller, sl in rows[:60]:
+    for k, sku, name, seller, sl in rows[:40]:
         pts = (rv.get(k) or ([], None))[0]
         if only and not pts:
             continue
         n += 1
+        nn = negc((k, sku, name, seller, sl))
         im = imgs.get(k)
         img_html = f'<img src="{_h.escape(im)}" style="width:64px;height:64px;object-fit:cover;border-radius:8px;margin-left:12px;">' if im else ""
-        li = "".join(f"<li style='margin:2px 0;'>{_h.escape(x)}</li>" for x in pts) or "<li style='color:#94a3b8;'>لا يوجد ملخص لهذا الصنف</li>"
+        pos_i, neg_i = [], []
+        for t in pts:
+            neg = _rv_is_neg(t)
+            ar = _rv_ar(t) if use_ar else None
+            main = _h.escape(ar if ar else t)
+            direction = "rtl" if ar else "ltr"
+            sub_en = f"<div dir='ltr' style='font-size:11px;color:#64748b;text-align:left;'>{_h.escape(t)}</div>" if ar else ""
+            tags = ""
+            if neg:
+                tags = " ".join(f"<span style='background:#7f1d1d;color:#fecaca;border-radius:6px;padding:0 6px;font-size:11px;'>{_h.escape(x)}</span>" for x in _rv_themes(t))
+            (neg_i if neg else pos_i).append(
+                f"<li dir='{direction}' style='margin:6px 0;color:{'#fca5a5' if neg else '#bbf7d0'};list-style:none;'>{main} {tags}{sub_en}</li>")
+        li = ""
+        if pos_i:
+            li += "<div style='font-size:12px;color:#4ade80;margin-top:6px;'>✅ الإيجابيات</div><ul style='padding:0;margin:2px 0;'>" + "".join(pos_i) + "</ul>"
+        if neg_i:
+            li += "<div style='font-size:12px;color:#f87171;margin-top:6px;'>⚠️ السلبيات</div><ul style='padding:0;margin:2px 0;'>" + "".join(neg_i) + "</ul>"
+        if not li:
+            li = "<div style='color:#94a3b8;'>لا يوجد ملخص لهذا الصنف</div>"
         sub = f" • {_h.escape(seller)}" if seller else (f" • مبيع 30 يوم: {sl}" if sl else "")
+        badge = f"<span style='background:#7f1d1d;color:#fecaca;border-radius:8px;padding:1px 8px;font-size:12px;margin-right:8px;'>⚠️ {nn} ملاحظة سلبية</span>" if nn else ""
         st.markdown(
-            f'<div style="background:#0f172a;border:1px solid #334155;border-radius:12px;padding:10px 14px;margin:8px 0;direction:rtl;color:#e2e8f0;">'
-            f'<div style="display:flex;align-items:center;">{img_html}<div><b>{_h.escape(name[:90])}</b>'
-            f'<div style="font-size:12px;color:#94a3b8;" dir="ltr">{_h.escape(sku)}{sub}</div></div></div>'
-            f'<ul dir="ltr" style="text-align:left;font-size:13px;margin:8px 0 0 0;">{li}</ul></div>', unsafe_allow_html=True)
+            f'<div style="background:#0f172a;border:1px solid {"#7f1d1d" if nn >= 2 else "#334155"};border-radius:12px;padding:10px 14px;margin:8px 0;direction:rtl;color:#e2e8f0;">'
+            f'<div style="display:flex;align-items:center;">{img_html}<div><b dir="ltr" style="display:block;text-align:left;">{_h.escape(name[:90])}</b>'
+            f'<div style="font-size:12px;color:#94a3b8;" dir="ltr">{_h.escape(sku)}{sub}{badge}</div></div></div>'
+            f'<div style="font-size:12px;color:#fbbf24;margin-top:8px;">⭐ ملخص التقييمات من نون (بالذكاء الاصطناعي)</div>'
+            f'{li}</div>', unsafe_allow_html=True)
     if n == 0:
         st.info("لا توجد أصناف مطابقة.")
-    elif len(rows) > 60:
-        st.caption("المعروض أول 60 صنفاً — استخدم البحث لتضييق القائمة.")
+    elif len(rows) > 40:
+        st.caption("المعروض أول 40 صنفاً — استخدم البحث أو الفلتر لتضييق القائمة.")
 
 
 def _cmp_pin(col_cls, label, **kw):
