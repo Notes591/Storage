@@ -12315,7 +12315,7 @@ def _cmp_alerts_body():
 
 
 if getattr(st, "fragment", None):
-    _cmp_alerts_body = st.fragment(run_every=60)(_cmp_alerts_body)    # تحديث تلقائي كل دقيقة من غير ما الصفحة كلها تتحمّل
+    _cmp_alerts_body = st.fragment(run_every=20)(_cmp_alerts_body)    # تحديث تلقائي كل 20 ثانية من غير ما الصفحة كلها تتحمّل
 
 
 def render_competitors_page():

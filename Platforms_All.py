@@ -428,7 +428,9 @@ def build_chain_ui(parent, root):
              ("noonacct", "3) 🏦 حسابات نون (مالية + أوردرات → الشيت)"),
              ("tyapi", "4) 🟣 Trendyol API (أوردرات + منتجات + مالية خام)"),
              ("tyacct", "5) 🏦 حسابات تريندول (مالية → الشيت)"),
-             ("amzacct", "6) 🏦 حسابات أمازون (مالية + شحنات + مخزون → الشيت)")]
+             ("amztac", "6) 📗 تكويد أمازون (TacweedAmazon من ملف الإكسيل — من غير متصفح)"),
+             ("amzacct", "7) 🏦 حسابات أمازون (مالية + شحنات + مخزون → الشيت)"),
+             ("nttrack", "8) 🟢 منافسين نون (سحب صفحات نون العامة في الخلفية → Neon)")]
     var = {k: tk.BooleanVar(value=True) for k, _ in steps}
     auto = tk.BooleanVar(value=False)
     times = tk.StringVar(value="07:00")
@@ -526,6 +528,32 @@ def build_chain_ui(parent, root):
                     pass
                 root.after(2000, _cm_sync)
             root.after(2000, _cm_sync)
+        if k == "noonacct":
+            rrow = tk.Frame(card, bg=CARD)
+            rrow.pack(fill="x", pady=(0, 3))
+            rpv = tk.BooleanVar(value=True)
+            tk.Checkbutton(rrow, text="        ↳ 🧾 سحب تقرير المبيعات — الحالة والمرتجعات (Noon_SalesReport_API)", variable=rpv, bg=CARD, fg=TEXT,
+                           selectcolor=ENTRY_BG, activebackground=CARD, activeforeground=TEXT, font=("Segoe UI", 10),
+                           command=lambda: _rp_pick()).pack(side="left")
+
+            def _rp_pick():
+                inst = INSTS.get("noonacct")
+                if inst is not None and hasattr(inst, "salesrep"):
+                    inst.salesrep.set(bool(rpv.get()))
+                    try:
+                        inst.save_settings()
+                    except Exception:
+                        pass
+
+            def _rp_sync():
+                try:
+                    inst = INSTS.get("noonacct")
+                    if inst is not None and hasattr(inst, "salesrep") and bool(rpv.get()) != bool(inst.salesrep.get()):
+                        rpv.set(bool(inst.salesrep.get()))
+                except Exception:
+                    pass
+                root.after(2000, _rp_sync)
+            root.after(2000, _rp_sync)
 
     srow = tk.Frame(wrap, bg=BG)
     srow.pack(fill="x", pady=10)
@@ -631,6 +659,39 @@ def build_chain_ui(parent, root):
             time.sleep(1)
         return True
 
+    def step_amz_tacweed():
+        """تحديث TacweedAmazon بس (قراءة ملف الإكسيل → الشيت → Neon). مفيش كروم ولا تسجيل دخول."""
+        m = MODS.get("amazon")
+        if m is None or not hasattr(m, "sync_tacweed_amazon"):
+            say("⚠️ تكويد أمازون: بوت أمازون مش محمّل — اتخطّى")
+            return False
+        r = m.sync_tacweed_amazon(m.load_settings(), _LogSink("amazon"))
+        ok = r is not False          # الدالة بترجّع False عند الفشل بس؛ None/True = اتحدّث (كان بيظهر "اتخطّى" غلط)
+        say("📗 تكويد أمازون: " + ("اتحدّث" if ok else "ماتحدّثش — شوف سجل Amazon"))
+        return ok
+
+    def step_nt_track():
+        """منافسين نون: في الخلفية (من غير ما كروم يظهر) ← النتائج على Neon بس.
+        بيشتغل بعد Noon في نفس المجموعة، وقفل كروم المشترك بيخليه يستنى دوره."""
+        a = INSTS.get("nttrack")
+        if a is None:
+            say("⚠️ منافسين نون: التاب مش محمّل — اتخطّى")
+            return False
+
+        def _prep():
+            try:
+                pass                          # المتصفح مخفي/ظاهر بحسب إعداد التاب (بيتحوّل لظاهر لوحده لو المخفي فشل)
+                a.push.set(True)              # رفع النتائج للشيت (ومنه لـ Neon)
+            except Exception:
+                pass
+        done = threading.Event()
+        root.after(0, lambda: (_prep(), done.set()))
+        done.wait(10)
+        ok = wait_app("nttrack", "منافسين نون", lambda: a.go(auto=True))
+        if not ok:
+            say("ℹ️ منافسين نون: شوف سجل التاب — لو القايمة فاضية ضيف أصناف من تاب «الأصناف والمنافسين»")
+        return ok
+
     def step_noon():
         m = MODS["noon"]
         try:
@@ -666,7 +727,7 @@ def build_chain_ui(parent, root):
                     continue
                 st_txt, mins = results[k]
                 out.append(f"\n{t}\n  الحالة: {st_txt} ({mins:.1f} دقيقة)")
-                lines = [(ts, ln) for ts, kk, ln in LOG_HIST if kk == k and ts >= t_start]
+                lines = [(ts, ln) for ts, kk, ln in LOG_HIST if kk == ({"amztac": "amazon"}.get(k, k)) and ts >= t_start]
                 lines = [(ts, ln) for ts, ln in lines if not ln.startswith("[السلسلة]")]
                 errs, seen = [], set()
                 for ts, ln in lines:
@@ -709,6 +770,10 @@ def build_chain_ui(parent, root):
             try:
                 if k == "noon":
                     ok = step_noon()
+                elif k == "amztac":
+                    ok = step_amz_tacweed()
+                elif k == "nttrack":
+                    ok = step_nt_track()
                 elif k == "noonapi":
                     ok = wait_app("noonapi", "Noon API", lambda: INSTS["noonapi"].go(auto=True))
                 elif k == "noonacct":
@@ -729,7 +794,7 @@ def build_chain_ui(parent, root):
                 say(f"❌ {t}: {type(e).__name__}: {str(e)[:200]} — هكمّل للي بعده")
 
         # المنصات بتشتغل بالتوازي. جوه المنصة الواحدة الترتيب ثابت: Noon API قبل حسابات نون (بتاخد أوردراتها)، وTrendyol API قبل حسابات تريندول
-        GROUPS = [["noon"], ["noonapi", "noonacct"], ["tyapi", "tyacct"], ["amzacct"]]
+        GROUPS = [["noon", "nttrack"], ["noonapi", "noonacct"], ["tyapi", "tyacct"], ["amztac", "amzacct"]]
         tt = dict(steps)
 
         def run_group(keys):
@@ -1265,6 +1330,33 @@ def dismiss_google_one_tap(driver):
         pass
 
 
+def dismiss_profile_prompt(driver, log=None):
+    """لو نون طلعت صفحة/نافذة «أكمل ملفك الشخصي» (الاسم المعروف + الهاتف) → يدوس «ليس الآن» ويكمّل.
+    لو مظهرتش → مفيش أي حاجة بتحصل (بيرجع False وخلاص)."""
+    try:
+        clicked = driver.execute_script("""
+            var body = (document.body && document.body.innerText) || "";
+            if (body.indexOf("أكمل ملفك الشخصي") < 0 && body.toLowerCase().indexOf("complete your profile") < 0) return false;
+            var cands = document.querySelectorAll("a, button, span, div, p");
+            for (var i = 0; i < cands.length; i++) {
+                var t = (cands[i].innerText || "").trim();
+                if (t === "ليس الآن" || t === "ليس الان" || t.toLowerCase() === "not now" || t.toLowerCase() === "skip") {
+                    cands[i].click();
+                    return true;
+                }
+            }
+            return false;
+        """)
+        if clicked:
+            if log:
+                log_write(log, "↪ ظهرت «أكمل ملفك الشخصي» — دست «ليس الآن» وكمّلت\n")
+            time.sleep(1.5)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 # ================= OTP من الجيميل (Headless عبر IMAP) =================
 def _extract_otp_code(html_raw, plain_text):
     """
@@ -1309,6 +1401,7 @@ def fetch_otp_from_gmail_imap(gmail_email, gmail_app_password, log, wait_before=
     App Password بيتعمل من: myaccount.google.com/apppasswords
     (لازم يكون مفعّل عندك "تحقق بخطوتين / 2-Step Verification" الأول عشان الخيار ده يظهر).
     """
+    gmail_app_password = (gmail_app_password or "").replace(" ", "").strip()   # جوجل بيديها بمسافات (abcd efgh …) — بنشيلها
     if not gmail_email or not gmail_app_password:
         log_write(log, "⚠️ مفيش إيميل/App Password للجيميل محفوظين في الإعدادات\n")
         return None
@@ -1413,6 +1506,7 @@ def _safe_get(driver, url, log, description="", retries=2):
     for attempt in range(1, retries + 1):
         try:
             driver.get(url)
+            dismiss_profile_prompt(driver, log)
             return True
         except Exception as e:
             last_err = e
@@ -1428,6 +1522,7 @@ def _wait_noon_login_success(driver, timeout=20):
     """يستنى لحد ما نطلع من صفحة اللوجين فعلاً (يعني الدخول نجح)، أو يخلص الوقت."""
     deadline = time.time() + timeout
     while time.time() < deadline:
+        dismiss_profile_prompt(driver)
         if _noon_logged_in(driver):
             return True
         time.sleep(1)
@@ -5006,8 +5101,17 @@ def _gsheet_append_in_batches(ws, rows, log, batch_size=1000):
         if last is not None:
             raise RuntimeError(f"فشلت كتابة الدفعة {i + 1}–{i + len(chunk)}: {str(last)[:300]}")
         log_write(log, f"   ⬆️ {min(i + batch_size, len(rows))}/{len(rows)} صف\n")
-    got = len(ws.col_values(1)) - (start - 1)
-    if got < len(rows):
+    # التحقق بعدّ أكتر عمود معبّي — عمود 1 ممكن يبقى فاضي في صفوف كتير (زي ASIN في TacweedAmazon) فكان بيطلع 0 غلط
+    _ncol = max((len(r) for r in rows), default=1)
+    _cnt = [0] * _ncol
+    for _r in rows:
+        for _j, _v in enumerate(_r):
+            if str(_v).strip() != "":
+                _cnt[_j] += 1
+    _cc = max(range(_ncol), key=lambda j: _cnt[j])
+    _last = max((i + 1 for i, _r in enumerate(rows) if _cc < len(_r) and str(_r[_cc]).strip() != ""), default=0)
+    got = len(ws.col_values(_cc + 1)) - (start - 1)
+    if got < _last:
         raise RuntimeError(f"بعد الرفع لقيت {got} صف بس من {len(rows)} في الشيت")
 
 
@@ -6638,8 +6742,17 @@ def _gsheet_append_in_batches(ws, rows, log, batch_size=1000, vio="USER_ENTERED"
         if last is not None:
             raise RuntimeError(f"فشلت كتابة الدفعة {i + 1}–{i + len(chunk)}: {str(last)[:300]}")
         log_write(log, f"   ⬆️ {min(i + batch_size, len(rows))}/{len(rows)} صف\n")
-    got = len(ws.col_values(1)) - (start - 1)
-    if got < len(rows):
+    # التحقق بعدّ أكتر عمود معبّي — عمود 1 ممكن يبقى فاضي في صفوف كتير (زي ASIN في TacweedAmazon) فكان بيطلع 0 غلط
+    _ncol = max((len(r) for r in rows), default=1)
+    _cnt = [0] * _ncol
+    for _r in rows:
+        for _j, _v in enumerate(_r):
+            if str(_v).strip() != "":
+                _cnt[_j] += 1
+    _cc = max(range(_ncol), key=lambda j: _cnt[j])
+    _last = max((i + 1 for i, _r in enumerate(rows) if _cc < len(_r) and str(_r[_cc]).strip() != ""), default=0)
+    got = len(ws.col_values(_cc + 1)) - (start - 1)
+    if got < _last:
         raise RuntimeError(f"بعد الرفع لقيت {got} صف بس من {len(rows)} في الشيت")
 
 
@@ -10350,6 +10463,7 @@ def pg_push(tab, cols, values, key_cols, log):
             c = None
             return pg_write_tab(tab, cols, values, log)
         ohdr, ocols = [str(h) for h in m[0]], list(m[1])
+        miss_key = [k for k in key_cols if k not in ohdr]      # عمود مفتاح جديد لسه مش في الجدول (تغيير شكل المفتاح)
         used = set(ocols)
         for h in headers:
             if h not in ohdr:
@@ -10358,6 +10472,17 @@ def pg_push(tab, cols, values, key_cols, log):
                 ohdr.append(h)
                 ocols.append(cn)
         cmap = dict(zip(ohdr, ocols))
+        if miss_key:
+            # الصفوف القديمة مالهاش قيمة في عمود المفتاح الجديد، فمش هتتطابق مع الجديدة وهتتكرر. فبنمسح القديم (لمتاجر الدفعة دي بس)
+            # والجديد بيتكتب بدله في نفس الـ transaction.
+            _sc = headers.index("Store") if "Store" in headers else None
+            _stores = sorted({str(r[_sc]).strip() for r in values}) if _sc is not None else None
+            _mk = cmap[miss_key[0]]
+            if _stores:
+                cur.execute(f'DELETE FROM {PG_SCHEMA}."{table}" WHERE btrim(COALESCE("{cmap["Store"]}", \'\')) = ANY(%s) AND COALESCE(btrim("{_mk}"), \'\') = \'\'', (_stores,))
+            else:
+                cur.execute(f'DELETE FROM {PG_SCHEMA}."{table}" WHERE COALESCE(btrim("{_mk}"), \'\') = \'\'')
+            log(f"🔁 {tab}: شكل المفتاح اتغيّر — اتمسح {cur.rowcount:,} صف قديم وهيتكتبوا من جديد بالمفتاح الجديد")
         ncols = [cmap[h] for h in headers]
         cur.execute("CREATE TEMP TABLE _pgn (" + ", ".join(f'"{x}" TEXT' for x in ncols) + ", _n BIGSERIAL) ON COMMIT DROP")
         buf = _io.StringIO()
@@ -11192,6 +11317,9 @@ GSHEET_CREDS_DIR = r"\\WIN-181U7G4HFM5\Share For Markting\NOONIMG\Copy"
 GSHEET_NAME = "Complaints"
 GSHEET_SCOPE = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
 TAB_FIN, TAB_ORD = "Noon_Finance_API", "Noon_Orders_API"
+TAB_MIN = "Noon_Minutes_API"                              # كشوف «دقائق» (عقد NOONINSTANT) — عائداتها ورسومها مش بتيجي في تقرير المعاملات
+MIN_CODE = "noon_financeweb_statementdetailreportminutes"
+MIN_KEY = ("statement_nr", "order_nr", "item_nr", "fee_name", "item_status")
 PERSONAL = ("name", "phone", "mobile", "email", "address", "customer", "city", "area", "street", "zip", "building", "landmark", "recipient")
 ORD_DROP = ("partner_name",)  # أعمدة مش محتاجينها
 FIN_KEY = ("Reference Nr", "Order Nr", "Item Nr", "Transaction Type")
@@ -11206,8 +11334,27 @@ def is_personal(col):
     return any(w in c for w in PERSONAL)
 
 
+_FIN_NOORD = ("", "N/A", "NA", "NAN", "-", "NULL", "NONE")
+
+
+def _fin_amt(v):
+    try:
+        return "%.2f" % float(str(v).replace(",", "").strip())
+    except Exception:
+        return str(v or "").strip()
+
+
 def fin_key(r):
-    return "|".join(str(r.get(k, "") or "").strip() for k in FIN_KEY)
+    """مفتاح صف المالية. الصفوف اللي ملهاش أوردر (دفعات / رسوم الكشف / تحويلات الرصيد) كان مفتاحها متشابه فكانت بتمسح بعض لو
+    في نفس اليوم أكتر من صف — فدلوقتي مفتاحها بيشمل كمان العنوان والتاريخ والمبلغ. صفوف الأوردرات مفتاحها زي ما هو (بتتحدّث مكانها)."""
+    base = "|".join(str(r.get(k, "") or "").strip() for k in FIN_KEY)
+    on = str(r.get("Order Nr", "") or "").strip().upper()
+    ty = str(r.get("Transaction Type", "") or "").strip()
+    if on in _FIN_NOORD or ty in ("payment", "statement_fee", "balance_transfer"):
+        _tt = ",".join(sorted(x.strip() for x in str(r.get("Title", "") or "").split(",") if x.strip()))   # ترتيب كلمات العنوان بيتغيّر بين السحبات — بنرتّبها عشان نفس الكشف ما يتكررش
+        base += "|" + "|".join([_tt, str(r.get("Transaction Date", "") or "").strip(),
+                                _fin_amt(r.get("Total", ""))])
+    return base
 
 
 def ord_key(r):
@@ -11314,6 +11461,48 @@ def update_finance(st, d_from, d_to, log, stop, step=STEP_DAYS, rows_in=None):
         cols.append("_first_seen")
     write_ledger(path, list(old.values()), cols)
     log(f"[{st.name}] 💰 المالية: {new} جديد، {upd} اتحدّث، الإجمالي {len(old)} صف، أجزاء فاشلة {len(failed)}")
+    return new, upd, failed
+
+
+def min_key(r):
+    return "|".join(str(r.get(k, "") or "").strip() for k in MIN_KEY)
+
+
+def update_minutes(st, d_from, d_to, log, stop, step=STEP_DAYS):
+    """كشوف «دقائق» (Noon Minutes): تقرير تفاصيل الكشف — عائدات ورسوم كل أوردر. بيتحدّث بالمفتاح ومش بيمسح. أي فشل هنا مابيوقّفش المالية."""
+    import re as _re
+    path = os.path.join(LEDGER_DIR, st.name, "minutes.csv")
+    old, cols = load_dict(path, min_key)
+    _m = _re.search(r"(\d+)", str(st.key.get("project_code", "")))
+    pid = int(_m.group(1)) if _m else ""
+    rows, failed = [], []
+    for a, b in date_chunks(d_from, d_to, step):
+        if stop.is_set() or getattr(st, "_rl_out", False):
+            failed.append((a, b))
+            continue
+        r = run_export(st, MIN_CODE, {"id_partner": pid, "statement_nr": "", "from_date": a.isoformat(), "to_date": b.isoformat()}, log, stop)
+        if r is None:
+            failed.append((a, b))
+            continue
+        rows += r
+    new = upd = 0
+    for r in rows:
+        k = min_key(r)
+        if k in old:
+            if any(str(old[k].get(c, "")) != str(r.get(c, "")) for c in r.keys()):
+                upd += 1
+            old[k].update(r)
+        else:
+            r = dict(r)
+            r["_first_seen"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+            old[k] = r
+            new += 1
+    if rows or old:
+        cols = merge_cols(cols, list(old.values()))
+        if "_first_seen" not in cols:
+            cols.append("_first_seen")
+        write_ledger(path, list(old.values()), cols)
+    log(f"[{st.name}] 🛵 دقائق: {new} جديد، {upd} اتحدّث، الإجمالي {len(old)} صف، أجزاء فاشلة {len(failed)}")
     return new, upd, failed
 
 
@@ -11520,7 +11709,7 @@ def update_storage(st, months, country, log, stop):
     return got, failed, empty
 
 
-def pg_replace_months(tab, headers, values, pairs, log):
+def pg_replace_months(tab, headers, values, pairs, log, month_col="service_month"):
     """بيبدّل صفوف (المتجر + الشهر) جوه PostgreSQL نفسها ويسيب باقي الشهور — من غير ما يحمّل التاب في الذاكرة."""
     import io as _io, csv as _csv
     headers = [str(h).strip() for h in headers]
@@ -11547,7 +11736,7 @@ def pg_replace_months(tab, headers, values, pairs, log):
                 ohdr.append(h)
                 ocols.append(cn)
         cmap = dict(zip(ohdr, ocols))
-        sc, mc = cmap["Store"], cmap["service_month"]
+        sc, mc = cmap["Store"], cmap[month_col]
         removed = 0
         for sn, mth in pairs:
             cur.execute(f'DELETE FROM {PG_SCHEMA}."{table}" WHERE btrim("{sc}")=%s AND left(btrim("{mc}"), 7)=%s', (sn, mth))
@@ -11612,6 +11801,284 @@ def push_storage(data, log):
     else:
         _su_swap(ss, ws, STORAGE_TAB, STORAGE_HEADERS, allrows, log, "RAW")
     log(f"✅ رسوم التخزين اتكتبت في تاب {STORAGE_TAB} ({len(new)} جديد · {len(kept)} قديم محفوظ)")
+
+
+# ═══════════════════════ تقرير المبيعات (Sales Report) من بوابة التقارير — فيه حالة الأوردر (CIR = مرتجع…) — جدول Noon_SalesReport_API
+SALES_TAB = "Noon_SalesReport_API"
+SALES_BASE = "https://reports.noon.partners/_vs/mp/mp-inventory-health-api-sales-dashboard/export/"
+SALES_COLS = ["id_partner", "src_country", "store_country_code", "dest_country", "bayan_nr", "item_nr", "partner_sku", "sku", "status",
+              "offer_price", "gmv_lcy", "currency_code", "brand_code", "family", "fulfillment_model", "order_timestamp",
+              "shipment_timestamp", "delivered_timestamp"]
+SALES_HEADERS = ["Store"] + SALES_COLS + ["order_month"]
+
+
+def sales_pg_counts():
+    """{متجر: {شهر: عدد صفوف}} من جدول Noon_SalesReport_API في PostgreSQL. أي فشل = فاضي."""
+    try:
+        if pg_flag_load() == "sheet":
+            return {}
+        c = pg_conn()
+        try:
+            cur = c.cursor()
+            table = _pg_snake(SALES_TAB, set())
+            cur.execute(f"SELECT headers, col_names FROM {PG_SCHEMA}._meta WHERE table_name=%s", (table,))
+            m = cur.fetchone()
+            if not m:
+                return {}
+            cmap = dict(zip([str(h) for h in m[0]], m[1]))
+            sc, mc = cmap.get("Store"), cmap.get("order_month")
+            if not sc or not mc:
+                return {}
+            cur.execute(f'SELECT btrim("{sc}"), left(btrim("{mc}"), 7), count(*) FROM {PG_SCHEMA}."{table}" GROUP BY 1, 2')
+            out = {}
+            for s, ym, n in cur.fetchall():
+                out.setdefault(s, {})[ym] = int(n)
+            return out
+        finally:
+            c.close()
+    except Exception:
+        return {}
+
+
+def note_sales_nodata(name, months, today):
+    """شهور نون رجّعت مبيعاتها فاضية: نفتكرها عشان ما نعيدش سحبها."""
+    ok = [k for k in months if _storage_closed(k, today)]
+    if ok:
+        stt = load_state()
+        e = stt.get(name, {})
+        e["nodata_sales"] = sorted(set(e.get("nodata_sales") or []) | set(ok))
+        stt[name] = e
+        save_state(stt)
+    return ok
+
+
+def _sales_headers(st):
+    import re as _re
+    pid = _re.sub(r"\D", "", str(st.key.get("project_code", "")))
+    return {"x-project": "PRJ" + pid, "x-lang": "ar", "origin": "https://reports.noon.partners",
+            "referer": f"https://reports.noon.partners/ar/sales/?project=PRJ{pid}",
+            "accept": "application/json, text/plain, */*", "content-type": "application/json"}
+
+
+def _sales_post(st, path, body, log):
+    """POST لبوابة التقارير بنفس جلسة الـ API. بيرجع الرد أو None."""
+    with st.lock:
+        if st.sess is None:
+            st.sess = login(st, log)
+        s = st.sess
+    if s is None:
+        return None
+    try:
+        return s.post(SALES_BASE + path, json=body, headers=_sales_headers(st), timeout=60)
+    except Exception as e:
+        log(f"[{st.name}] ⚠️ تقرير المبيعات {path}: {type(e).__name__}")
+        return None
+
+
+def _sales_find(o, pred):
+    """أول dict جوه الرد (أي عمق) فيه المفتاح المطلوب."""
+    if isinstance(o, dict):
+        if pred(o):
+            return o
+        for v in o.values():
+            r = _sales_find(v, pred)
+            if r is not None:
+                return r
+    elif isinstance(o, list):
+        for v in o:
+            r = _sales_find(v, pred)
+            if r is not None:
+                return r
+    return None
+
+
+def _sales_url(o):
+    if isinstance(o, str):
+        return o if o.startswith("http") else None
+    if isinstance(o, dict):
+        for v in o.values():
+            r = _sales_url(v)
+            if r:
+                return r
+    elif isinstance(o, list):
+        for v in o:
+            r = _sales_url(v)
+            if r:
+                return r
+    return None
+
+
+def _sales_bodies(d1, d2, country="sa"):
+    a, b = d1.isoformat(), d2.isoformat()
+    return [{"country_code": country.upper(), "export_config": {"from_date": a, "to_date": b, "filters": {}}}]
+
+
+def run_sales_export(st, d1, d2, log, stop, max_wait=60, country="sa", only=None):
+    """يطلب تقرير المبيعات للفترة d1→d2، يستنى، وينزّل الـ CSV. يرجع قايمة صفوف dict (فاضية لو مفيش) أو None لو فشل."""
+    import csv as _csv, io as _io
+    _throttle(st, stop)
+    last = _sales_post(st, "latest", {}, log)
+    before = None
+    try:
+        e0 = _sales_find(last.json(), lambda x: "id_exports" in x) if last is not None and last.status_code == 200 else None
+        before = e0.get("id_exports") if e0 else None
+    except Exception:
+        pass
+    sent = None
+    for _bi, body in enumerate(_sales_bodies(d1, d2, country)):
+        if only is not None and _bi != only:
+            continue
+        r = _sales_post(st, "generate", body, log)
+        if r is None:
+            return None
+        if r.status_code == 200:
+            sent = body
+            break
+        log(f"[{st.name}] ⚠️ مبيعات generate {r.status_code}: {(r.text or '')[:200]}")
+        if r.status_code in (401, 403):
+            log(f"[{st.name}] ❌ بوابة التقارير رفضت جلسة الـ API (مصادقة) — التقرير ده محتاج دخول بوابة")
+            return None
+    if sent is None:
+        return None
+    log(f"[{st.name}] ⏳ تقرير المبيعات {d1} → {d2} اتطلب")
+    for i in range(max_wait):
+        if stop.is_set():
+            return None
+        time.sleep(5)
+        r = _sales_post(st, "latest", sent, log)
+        if r is None or r.status_code != 200:
+            continue
+        try:
+            j = r.json()
+        except Exception:
+            continue
+        e = _sales_find(j, lambda x: "id_exports" in x)
+        if not e or (before is not None and e.get("id_exports") == before):
+            continue
+        stt = str(e.get("id_status", e.get("status", ""))).lower()
+        if any(w in stt for w in ("fail", "error", "cancel")):
+            log(f"[{st.name}] ❌ تقرير المبيعات فشل عند نون: {stt}")
+            return None
+        url = _sales_url(e)
+        if url and (stt in ("2", "success", "done", "completed") or "success" in stt):
+            try:
+                import requests as _rq
+                g = _rq.get(url, timeout=180)
+                if g.status_code != 200:
+                    log(f"[{st.name}] ❌ تنزيل ملف المبيعات {g.status_code}")
+                    return None
+                txt = g.content.decode("utf-8-sig", errors="replace")
+                return [dict(x) for x in _csv.DictReader(_io.StringIO(txt))]
+            except Exception as ex:
+                log(f"[{st.name}] ❌ تنزيل ملف المبيعات: {type(ex).__name__}: {str(ex)[:120]}")
+                return None
+    log(f"[{st.name}] ⌛ تقرير المبيعات لسه ما خلصش عند نون")
+    return None
+
+
+def run_sales_checked(st, d1, d2, log, stop, country="sa"):
+    """بيجرّب أشكال الطلب لحد ما الصفوف الراجعة تطابق الفترة المطلوبة فعلًا (نون بتتجاهل الحقول الغلط وترجّع المدى الافتراضي)."""
+    first = None
+    n = len(_sales_bodies(d1, d2, country))
+    good = globals().get("_SALES_OK_IDX")
+    order = ([good] if good is not None else []) + [i for i in range(n) if i != good]
+    for i in order:
+        if stop.is_set():
+            return None
+        rows = run_sales_export(st, d1, d2, log, stop, country=country, only=i)
+        if rows is None:
+            continue
+        if not rows:
+            return rows
+        ds = sorted(x for x in ((r.get("order_timestamp") or "")[:10] for r in rows) if len(x) == 10)
+        if first is None:
+            first = rows
+        if ds and ds[0] <= (d1 + dt.timedelta(days=10)).isoformat() and ds[-1] >= (d2 - dt.timedelta(days=10)).isoformat():
+            globals()["_SALES_OK_IDX"] = i
+            log(f"[{st.name}] ✅ شكل الطلب رقم {i} هو اللي بيحدد الفترة صح")
+            return rows
+        log(f"[{st.name}] ⚠️ الصفوف الراجعة من {ds[0] if ds else '-'} إلى {ds[-1] if ds else '-'} ومش مطابقة للفترة {d1} → {d2} — هجرّب شكل طلب تاني")
+    if first is not None:
+        log(f"[{st.name}] ⚠️ مفيش شكل طلب طابق الفترة — خدت أول نتيجة. ابعتلي الـ Payload بتاع generate من المتصفح")
+    return first
+
+
+def update_sales(st, months, log, stop, country="sa"):
+    """يسحب مبيعات كل شهر في months (الشهر كله، والحالي لحد النهارده). يرجع ({شهر: صفوف}, فشلت, فاضية)."""
+    import calendar
+    today = dt.date.today()
+    got, failed, empty = {}, [], []
+    if len(months) > 1 and not stop.is_set():      # نون بتقبل 6 شهور بالكتير في الطلب الواحد — نقسّم كل 6 شهور في طلب
+        ms_all = sorted(months)
+        rest = []
+        for i in range(0, len(ms_all), 6):
+            ms = ms_all[i:i + 6]
+            if stop.is_set():
+                rest += ms
+                continue
+            y2, m2 = int(ms[-1][:4]), int(ms[-1][5:7])
+            rows = run_sales_checked(st, dt.date(int(ms[0][:4]), int(ms[0][5:7]), 1),
+                                     min(dt.date(y2, m2, calendar.monthrange(y2, m2)[1]), today), log, stop, country=country)
+            if rows is None:
+                log(f"[{st.name}] ⚠️ طلب {ms[0]} → {ms[-1]} فشل — هسحب شهر شهر")
+                rest += ms
+                continue
+            by = {}
+            for r in rows:
+                r = dict(r)
+                r["Store"] = st.name
+                r["order_month"] = _st_ym(r.get("order_timestamp", "")) or ""
+                if r["order_month"] in ms:
+                    by.setdefault(r["order_month"], []).append(r)
+            for mth in ms:
+                if by.get(mth):
+                    got[mth] = by[mth]
+                    log(f"[{st.name}] 🧾 مبيعات {mth}: {len(by[mth])} صف")
+                else:
+                    empty.append(mth)
+        months = rest
+        if not months:
+            return got, failed, empty
+    for mth in months:
+        if stop.is_set() or getattr(st, "_rl_out", False):
+            failed.append(mth)
+            continue
+        y, m = int(mth[:4]), int(mth[5:7])
+        d1 = dt.date(y, m, 1)
+        d2 = min(dt.date(y, m, calendar.monthrange(y, m)[1]), today)
+        rows = run_sales_checked(st, d1, d2, log, stop, country=country)
+        if rows is None:
+            failed.append(mth)
+            continue
+        if not rows:
+            empty.append(mth)
+            log(f"[{st.name}] ➖ مبيعات {mth}: نون مرجّعتش حاجة للشهر ده")
+            continue
+        out = []
+        for r in rows:
+            r = dict(r)
+            r["Store"] = st.name
+            r["order_month"] = _st_ym(r.get("order_timestamp", "")) or mth
+            out.append(r)
+        got[mth] = out
+        log(f"[{st.name}] 🧾 مبيعات {mth}: {len(out)} صف")
+    return got, failed, empty
+
+
+def push_sales(data, log):
+    """data = {متجر: {شهر: [صفوف]}} → يبدّل (المتجر+الشهر) في جدول Noon_SalesReport_API في PostgreSQL ويسيب باقي الشهور."""
+    pairs = [(sn, m) for sn, ms in data.items() for m in ms]
+    if not pairs:
+        return
+    new = [[str(r.get(h, "")) for h in SALES_HEADERS] for ms in data.values() for rs in ms.values() for r in rs]
+    try:
+        pg_replace_months(SALES_TAB, SALES_HEADERS, new, pairs, log, month_col="order_month")
+    except Exception as e:
+        log(f"❌ كتابة المبيعات في PostgreSQL فشلت: {type(e).__name__}: {str(e)[:150]}")
+
+
+def missing_sales(sales, today, floor, nodata):
+    return missing_storage(sales, today, floor, nodata)
 
 
 def _sto_cell(k, cur, today, sto, nd_s):
@@ -11729,7 +12196,7 @@ def floor_month(stores_stats):
     return min(ms) if ms else None
 
 
-def coverage_lines(name, fst, ost, s, today, floor=None, sto=None):
+def coverage_lines(name, fst, ost, s, today, floor=None, sto=None, sales=None):
     """سطور نافذة التغطية لمتجر واحد: حالة كل شهر بكلام واضح + المطلوب سحبه (فترات جاهزة تنسخها)."""
     import calendar
     fm, fc, fmin, fmax = fst
@@ -11741,7 +12208,10 @@ def coverage_lines(name, fst, ost, s, today, floor=None, sto=None):
     nd_o = set(s.get("nodata_orders") or [])
     nd_s = set(s.get("nodata_storage") or [])
     sto = sto or {}
+    sales = sales or {}
+    nd_r = set(s.get("nodata_sales") or [])
     sto_missing = []
+    sal_missing = []
     if floor and (not months or floor < months[0]):
         months = [floor] + months
     if not months:
@@ -11749,7 +12219,7 @@ def coverage_lines(name, fst, ost, s, today, floor=None, sto=None):
         return L
     L.append(f"المالية من {fmin or '-'} لحد {fmax or '-'}   |   الأوردرات من {omin or '-'} لحد {omax or '-'}")
     L.append("")
-    L.append(f"   {'الشهر':<9}{'مالية':>9}{'أوردرات':>10}{'تخزين':>8}   الحالة")
+    L.append(f"   {'الشهر':<9}{'مالية':>9}{'أوردرات':>10}{'تخزين':>8}{'مبيعات':>8}   الحالة")
     cur = f"{today.year}-{today.month:02d}"
     y, m = int(months[0][:4]), int(months[0][5:7])
     ye, me = max((int(months[-1][:4]), int(months[-1][5:7])), (today.year, today.month))   # لحد الشهر الحالي حتى لو المتجر لسه فاضي
@@ -11773,7 +12243,10 @@ def coverage_lines(name, fst, ost, s, today, floor=None, sto=None):
         _sc, _sm = _sto_cell(k, cur, today, sto, nd_s)
         if _sm:
             sto_missing.append(k)
-        L.append(f"   {k:<9}{f_:>9,}{o_:>10,}{_sc:>8}   {st_}")
+        _rc, _rm = _sto_cell(k, cur, today, sales, nd_r)
+        if _rm:
+            sal_missing.append(k)
+        L.append(f"   {k:<9}{f_:>9,}{o_:>10,}{_sc:>8}{_rc:>8}   {st_}")
         m += 1
         if m > 12:
             y, m = y + 1, 1
@@ -11801,6 +12274,10 @@ def coverage_lines(name, fst, ost, s, today, floor=None, sto=None):
         L.append("🏬 تخزين ناقص: " + "، ".join(sto_missing) + "   (اضغط «🧩 سحب الناقص بس» أو «🏬 سحب التخزين بس»)")
     else:
         L.append("🏬 التخزين: كل الشهور المقفولة موجودة أو نون مرجّعتش ليها (➖).")
+    if sal_missing:
+        L.append("🧾 مبيعات ناقصة: " + "، ".join(sal_missing) + "   (اضغط «🧩 سحب الناقص بس» أو «🧾 سحب المبيعات بس»)")
+    else:
+        L.append("🧾 المبيعات: كل الشهور المقفولة موجودة أو نون مرجّعتش ليها (➖).")
     L.append("")
     return L
 
@@ -11882,13 +12359,28 @@ def range_hint(sa, sb):
     return "\n".join(msg)
 
 
+SKIP_ORDERS = False      # «مالية بس»: ما يسحبش الأوردرات (بيتظبط من مربع في الواجهة)
+MIN_ONLY = False         # «دقائق بس»: يسحب كشوف دقائق بس (من غير مالية ولا أوردرات)
+
+
 def run_store(st, mode, start, log, stop, step=STEP_DAYS, end=None, back=None, only=None):
     """mode: 'full' (من start) أو 'daily' (آخر فترة أمان). التحديث اليومي لو مفيش بيانات قبل كده بيتحوّل لكامل."""
     st._rl_out = False
+    if MIN_ONLY:            # «🛵 دقائق بس»: من غير مالية ولا أوردرات، ومن غير ما يلمس حالة التحديث اليومي
+        _t = dt.date.today()
+        if end is not None:
+            a_, b_ = start, end
+        else:
+            a_, b_ = (start if mode == "full" else max(start, _t - dt.timedelta(days=FIN_LOOKBACK))), _t
+        log(f"[{st.name}] 🛵 دقائق بس: من {a_} إلى {b_}")
+        update_minutes(st, a_, b_, log, stop, step)
+        return {}
     if end is not None:     # سحب فترة محددة (إضافة): بيكتب بالمفتاح ومش بيلمس حالة التحديث اليومي ولا تاريخ البداية
         res = {}
         for kind, upd_fn in (("finance", update_finance), ("orders", update_orders)):
             if only and kind not in only:
+                continue
+            if kind == "orders" and SKIP_ORDERS:
                 continue
             if getattr(st, "_rl_out", False):
                 log(f"[{st.name}] ⏭️ {kind}: اتخطّى — نون رفضت (Ratelimit)، اسحب الفترة تاني بعد شوية")
@@ -11900,12 +12392,21 @@ def run_store(st, mode, start, log, stop, step=STEP_DAYS, end=None, back=None, o
             if failed:
                 log(f"[{st.name}] ⚠️ {kind}: {len(failed)} جزء فشل ({', '.join(x[0].isoformat() for x in failed)}) — اسحب الفترة تاني لاستكمالها")
             res[kind] = (n, c, len(failed))
+        if (not only or "finance" in only) and not stop.is_set():
+            try:
+                update_minutes(st, start, end, log, stop, step)
+            except Exception as e:
+                log(f"[{st.name}] ⚠️ دقائق: {type(e).__name__}: {e}")
         return res
     today = dt.date.today()
     state = load_state()
     s = state.get(st.name, {})
     res = {}
+    _fin_a = None
     for kind, code_fn, lb, upd_fn in (("finance", None, FIN_LOOKBACK, update_finance), ("orders", None, ORD_LOOKBACK, update_orders)):
+        if kind == "orders" and SKIP_ORDERS:
+            log(f"[{st.name}] ⏭️ الأوردرات: اتخطّت (مالية بس)")
+            continue
         if getattr(st, "_rl_out", False):
             log(f"[{st.name}] ⏭️ {kind}: اتخطّى — نون رفضت (Ratelimit)، هيتكمّل في التحديث الجاي")
             continue
@@ -11924,6 +12425,8 @@ def run_store(st, mode, start, log, stop, step=STEP_DAYS, end=None, back=None, o
             except Exception:
                 pass
         log(f"[{st.name}] ▶️ {kind}: من {a} إلى {today}")
+        if kind == "finance":
+            _fin_a = a
         n, c, failed = upd_fn(st, a, today, log, stop, step)
         s[kind + "_pending"] = [x[0].isoformat() for x in failed]
         if not failed and not stop.is_set():
@@ -11935,6 +12438,11 @@ def run_store(st, mode, start, log, stop, step=STEP_DAYS, end=None, back=None, o
         res[kind] = (n, c, len(failed))
         state[st.name] = s
         save_state(state)
+    if _fin_a is not None and not stop.is_set():
+        try:
+            update_minutes(st, _fin_a, today, log, stop, step)
+        except Exception as e:
+            log(f"[{st.name}] ⚠️ دقائق: {type(e).__name__}: {e}")
     return res
 
 
@@ -12161,6 +12669,7 @@ def pg_push(tab, cols, values, key_cols, log):
             c = None
             return pg_write_tab(tab, cols, values, log)
         ohdr, ocols = [str(h) for h in m[0]], list(m[1])
+        miss_key = [k for k in key_cols if k not in ohdr]      # عمود مفتاح جديد لسه مش في الجدول (تغيير شكل المفتاح)
         used = set(ocols)
         for h in headers:
             if h not in ohdr:
@@ -12169,6 +12678,17 @@ def pg_push(tab, cols, values, key_cols, log):
                 ohdr.append(h)
                 ocols.append(cn)
         cmap = dict(zip(ohdr, ocols))
+        if miss_key:
+            # الصفوف القديمة مالهاش قيمة في عمود المفتاح الجديد، فمش هتتطابق مع الجديدة وهتتكرر. فبنمسح القديم (لمتاجر الدفعة دي بس)
+            # والجديد بيتكتب بدله في نفس الـ transaction.
+            _sc = headers.index("Store") if "Store" in headers else None
+            _stores = sorted({str(r[_sc]).strip() for r in values}) if _sc is not None else None
+            _mk = cmap[miss_key[0]]
+            if _stores:
+                cur.execute(f'DELETE FROM {PG_SCHEMA}."{table}" WHERE btrim(COALESCE("{cmap["Store"]}", \'\')) = ANY(%s) AND COALESCE(btrim("{_mk}"), \'\') = \'\'', (_stores,))
+            else:
+                cur.execute(f'DELETE FROM {PG_SCHEMA}."{table}" WHERE COALESCE(btrim("{_mk}"), \'\') = \'\'')
+            log(f"🔁 {tab}: شكل المفتاح اتغيّر — اتمسح {cur.rowcount:,} صف قديم وهيتكتبوا من جديد بالمفتاح الجديد")
         ncols = [cmap[h] for h in headers]
         cur.execute("CREATE TEMP TABLE _pgn (" + ", ".join(f'"{x}" TEXT' for x in ncols) + ", _n BIGSERIAL) ON COMMIT DROP")
         buf = _io.StringIO()
@@ -12382,7 +12902,9 @@ def push_sheet(store_names, log):
     if not ms:
         raise RuntimeError(f"مفيش ملف اعتماد Google في {GSHEET_CREDS_DIR}")
     ss = gspread.authorize(ServiceAccountCredentials.from_json_keyfile_name(ms[0], GSHEET_SCOPE)).open(GSHEET_NAME)
-    for tab, fname in ((TAB_FIN, "finance.csv"), (TAB_ORD, "orders.csv")):
+    for tab, fname in ((TAB_FIN, "finance.csv"), (TAB_ORD, "orders.csv"), (TAB_MIN, "minutes.csv")):
+        if MIN_ONLY and tab != TAB_MIN:       # «دقائق بس»: نكتب جدول دقائق لوحده (الباقي ما اتغيّرش)
+            continue
         allrows, cols = [], ["Store"]
         for sn in store_names:
             rd, c = read_ledger(os.path.join(LEDGER_DIR, sn, fname))
@@ -12391,7 +12913,11 @@ def push_sheet(store_names, log):
                     cols.append(c1)
             for r in rd:
                 r["Store"] = sn
+                if tab == TAB_FIN:
+                    r["_rk"] = fin_key(r)     # مفتاح الصف في الشيت (نص ثابت، من غير مشاكل تنسيق الأرقام)
                 allrows.append(r)
+        if tab == TAB_FIN and "_rk" not in cols:
+            cols.append("_rk")
         if not allrows:
             continue
         values = []
@@ -12406,7 +12932,7 @@ def push_sheet(store_names, log):
                         pass
                 row.append(v)
             values.append(row)
-        sheet_upsert(ss, tab, cols, values, (("Store",) + FIN_KEY) if tab == TAB_FIN else ("Store", "item_nr", "order_nr", "sku"), log)
+        sheet_upsert(ss, tab, cols, values, ("Store", "_rk") if tab == TAB_FIN else (("Store",) + MIN_KEY if tab == TAB_MIN else ("Store", "item_nr", "order_nr", "sku")), log)
 
 
 # ═══════════════════════ الواجهة / التشغيل التلقائي ═══════════════════════
@@ -12431,6 +12957,13 @@ def auto_main():
             st = Store(p)
             names.append(st.name)
             run_store(st, "daily", DEFAULT_START, log, stop)
+            try:
+                _t = dt.date.today()
+                _g, _f, _e = update_sales(st, months_between((_t.replace(day=1) - dt.timedelta(days=1)).replace(day=1), _t), log, stop)
+                if _g:
+                    push_sales({st.name: _g}, log)
+            except Exception as e:
+                log(f"❌ {st.name} مبيعات: {type(e).__name__}: {e}")
         except Exception as e:
             log(f"❌ {os.path.basename(p)}: {type(e).__name__}: {e}")
     if "--sheet" in sys.argv and names:
@@ -12463,7 +12996,15 @@ class App(tk.Frame):
         self.dfrom = tk.StringVar(value=DEFAULT_START.isoformat())
         ttk.Entry(top, textvariable=self.dfrom, width=14).grid(row=1, column=1, sticky="w", padx=6)
         self.sheet = tk.BooleanVar(value=False)
-        ttk.Checkbutton(top, text="اكتب كمان في Google Sheet (Noon_Finance_API / Noon_Orders_API)", variable=self.sheet).grid(row=2, column=1, sticky="w")
+        ttk.Checkbutton(top, text="اكتب في آخر السحب (الشيت أو PostgreSQL حسب القائمة في تاب Noon API — لو PostgreSQL فقط مش لازم تعلّم هنا)", variable=self.sheet).grid(row=2, column=1, sticky="w")
+        self.fin_only = tk.BooleanVar(value=False)
+        _fr = ttk.Frame(top)
+        _fr.grid(row=2, column=2, sticky="w")
+        ttk.Checkbutton(_fr, text="💰 مالية بس (من غير أوردرات — أسرع)", variable=self.fin_only,
+                        command=lambda: globals().__setitem__("SKIP_ORDERS", bool(self.fin_only.get()))).pack(side="left")
+        self.min_only = tk.BooleanVar(value=False)
+        ttk.Checkbutton(_fr, text="🛵 دقائق بس", variable=self.min_only,
+                        command=lambda: globals().__setitem__("MIN_ONLY", bool(self.min_only.get()))).pack(side="left", padx=12)
         self.auto = tk.BooleanVar(value=False)
         self.times = tk.StringVar(value="")
         ttk.Checkbutton(top, text="⏰ تحديث يومي تلقائي في المواعيد دي (HH:MM مفصولة بفاصلة):", variable=self.auto, command=self.save_settings).grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
@@ -12507,9 +13048,14 @@ class App(tk.Frame):
         ttk.Entry(stf, textvariable=self.country, width=5).pack(side="left", padx=4)
         self._sto_btn = ttk.Button(stf, text="🏬 سحب التخزين بس (الشهور المختارة تحت)", command=self.pull_storage_only)
         self._sto_btn.pack(side="left", padx=8)
+        self.salesrep = tk.BooleanVar(value=True)
+        ttk.Checkbutton(stf, text="🧾 ضمّ تقرير المبيعات (الحالة/المرتجعات)", variable=self.salesrep,
+                        command=self.save_settings).pack(side="left", padx=(8, 0))
+        self._sal_btn = ttk.Button(stf, text="🧾 سحب المبيعات بس", command=self.pull_sales_only)
+        self._sal_btn.pack(side="left", padx=8)
         bar = ttk.Frame(self)
         bar.pack(fill="x", padx=10)
-        self.btns = [self._sto_btn]
+        self.btns = [self._sto_btn, self._sal_btn]
         for txt, mode in (("🔄 تحديث يومي (آخر فترة)", "daily"), ("📥 سحب كامل من تاريخ البداية", "full"), ("📅 سحب الفترة (من ← إلى)", "range")):
             b = ttk.Button(bar, text=txt, command=lambda m=mode: self.go(m))
             b.pack(side="left", padx=4, pady=6)
@@ -12566,6 +13112,7 @@ class App(tk.Frame):
             s = json.load(open(SETTINGS_FILE, encoding="utf-8"))
             self.sheet.set(bool(s.get("sheet", False)))
             self.storage.set(bool(s.get("storage", True)))
+            self.salesrep.set(bool(s.get("salesrep", True)))
             if s.get("country"):
                 self.country.set(str(s["country"]))
             self.times.set(str(s.get("times", "")))
@@ -12578,7 +13125,7 @@ class App(tk.Frame):
     def save_settings(self):
         try:
             json.dump({"sheet": bool(self.sheet.get()), "times": self.times.get(), "auto": bool(self.auto.get()), "dfrom": self.dfrom.get(),
-                       "storage": bool(self.storage.get()), "country": self.country.get().strip() or "sa"},
+                       "storage": bool(self.storage.get()), "salesrep": bool(self.salesrep.get()), "country": self.country.get().strip() or "sa"},
                       open(SETTINGS_FILE, "w", encoding="utf-8"), ensure_ascii=False)
         except Exception:
             pass
@@ -12672,9 +13219,11 @@ class App(tk.Frame):
         self.running = True
         for b in self.btns:
             b.state(["disabled"])
-        want_sheet = self.sheet.get() if sheet is None else bool(sheet)
+        want_sheet = (self.sheet.get() or pg_flag_load() != "sheet") if sheet is None else bool(sheet)
         want_sto = bool(self.storage.get()) and mode == "range" and end is not None
         sto_data = {}
+        sal_data = {}
+        want_sal = bool(self.salesrep.get())
         stores = list(self.stores)
         if not auto:
             _sel = [stores[i] for i in self.lb.curselection() if i < len(stores)]
@@ -12698,12 +13247,25 @@ class App(tk.Frame):
                             self._storage_job(st, months_between(start, end), sto_data)
                         except Exception as e:
                             self.log(f"❌ [{st.name}] تخزين: {type(e).__name__}: {e}")
+                    if want_sal and not self.stop.is_set():
+                        try:
+                            if mode == "range" and end is not None:
+                                _sm = months_between(start, end)
+                            else:
+                                _t = dt.date.today()
+                                _sm = months_between((_t.replace(day=1) - dt.timedelta(days=1)).replace(day=1), _t)
+                            self._sales_job(st, _sm, sal_data)
+                        except Exception as e:
+                            self.log(f"❌ [{st.name}] مبيعات: {type(e).__name__}: {e}")
                 if want_sheet and not self.stop.is_set():
                     self.log("⬆️ كتابة الشيت...")
                     push_sheet([s.name for s in stores], self.log)
                 if want_sheet and sto_data and not self.stop.is_set():
                     self.log("⬆️ كتابة رسوم التخزين...")
                     push_storage(sto_data, self.log)
+                if sal_data and not self.stop.is_set():
+                    self.log("⬆️ كتابة المبيعات...")
+                    push_sales(sal_data, self.log)
                 _rl = [s.name for s in stores if getattr(s, "_rl_out", False)]
                 if _rl:
                     self.log("⚠️ نون رفضت (Ratelimit) على: " + "، ".join(_rl) + " — شغّل نفس الضغطة تاني بعد شوية لاستكمال الأجزاء الناقصة.")
@@ -12791,7 +13353,7 @@ class App(tk.Frame):
                             fn = update_finance if code == FIN_CODE else update_orders
                             fn(names[nm], None, None, self.log, self.stop, rows_in=rows)
                             touched.add(nm)
-                        if self.sheet.get() and touched:
+                        if (self.sheet.get() or pg_flag_load() != "sheet") and touched:
                             self.log("⬆️ كتابة الشيت...")
                             push_sheet(sorted(touched), self.log)
                         self.log("✅ خلص الإدخال (من الجاهز).")
@@ -12840,6 +13402,61 @@ class App(tk.Frame):
         note_storage_nodata(st.name, empty, today)
         if failed:
             self.log(f"[{st.name}] ⚠️ تخزين: {len(failed)} شهر ماتسحبش ({', '.join(failed)}) — اسحبهم تاني")
+
+    def _sales_job(self, st, months, sal_data, final_only=False):
+        """يسحب مبيعات الشهور لمتجر واحد ويحط الصفوف في sal_data (الكتابة بعد كل المتاجر). الشهر الحالي بيتسحب برضه (الحالة بتتغيّر)."""
+        today = dt.date.today()
+        got, failed, empty = update_sales(st, months, self.log, self.stop, (self.country.get() or "sa").strip())
+        if got:
+            sal_data[st.name] = got
+        note_sales_nodata(st.name, empty, today)
+        if failed:
+            self.log(f"[{st.name}] ⚠️ مبيعات: {len(failed)} شهر ماتسحبش ({', '.join(failed)}) — اسحبهم تاني")
+
+    def pull_sales_only(self):
+        """يسحب تقرير المبيعات بس للشهور المختارة (من شهر ← إلى شهر) للمتاجر المختارة، ويكتبه في PostgreSQL."""
+        if self.running:
+            return
+        a_ = self.month_var.get().split()[0]
+        b_ = self.month_to_var.get().split()[0]
+        d1 = dt.date(int(a_[:4]), int(a_[5:7]), 1)
+        d2 = dt.date(int(b_[:4]), int(b_[5:7]), 1)
+        if d2 < d1:
+            messagebox.showerror("خطأ", "«إلى شهر» قبل «من شهر»")
+            return
+        months = months_between(d1, d2)
+        stores = [self.stores[i] for i in self.lb.curselection() if i < len(self.stores)] or list(self.stores)
+        if not stores:
+            return
+        self.stop.clear()
+        self.running = True
+        for b in self.btns:
+            b.state(["disabled"])
+
+        def work():
+            try:
+                sal_data = {}
+                for st in stores:
+                    if self.stop.is_set():
+                        break
+                    st._rl_out = False
+                    try:
+                        self._sales_job(st, months, sal_data)
+                    except Exception as e:
+                        self.log(f"❌ [{st.name}] {type(e).__name__}: {e}")
+                if sal_data and not self.stop.is_set():
+                    self.log("⬆️ كتابة المبيعات...")
+                    push_sales(sal_data, self.log)
+                self.log("✅ خلص سحب المبيعات. اضغط «التغطية» تتأكد.")
+            except Exception as e:
+                self.log(f"❌ {type(e).__name__}: {e}")
+            finally:
+                self.running = False
+                try:
+                    self.after(0, lambda: [b.state(["!disabled"]) for b in self.btns])
+                except Exception:
+                    pass
+        threading.Thread(target=work, daemon=True).start()
 
     def pull_storage_only(self):
         """يسحب رسوم التخزين بس للشهور المختارة (من شهر ← إلى شهر) للمتاجر المختارة، ويكتبها في PostgreSQL."""
@@ -12904,7 +13521,7 @@ class App(tk.Frame):
         self.running = True
         for b in self.btns:
             b.state(["disabled"])
-        want_sheet = self.sheet.get()
+        want_sheet = (self.sheet.get() or pg_flag_load() != "sheet")
 
         def work():
             try:
@@ -12914,6 +13531,8 @@ class App(tk.Frame):
                 floor = floor_month(list(_allst.values()))
                 _sto_all = storage_counts_all([x.name for x in self.stores]) if self.storage.get() else {}
                 sto_data = {}
+                sal_data = {}
+                _sal_all = sales_pg_counts() if self.salesrep.get() else {}
                 for st in stores:
                     if self.stop.is_set():
                         break
@@ -12921,7 +13540,8 @@ class App(tk.Frame):
                     _sx = load_state().get(st.name, {})
                     runs = missing_runs(fst, ost, today, floor, {"finance": set(_sx.get("nodata_finance") or []), "orders": set(_sx.get("nodata_orders") or [])})
                     _sm = missing_storage(_sto_all.get(st.name, {}), today, floor, set(_sx.get("nodata_storage") or [])) if self.storage.get() else []
-                    if not runs["finance"] and not runs["orders"] and not _sm:
+                    _rm = missing_sales(_sal_all.get(st.name, {}), today, floor, set(_sx.get("nodata_sales") or [])) if self.salesrep.get() else []
+                    if not runs["finance"] and not runs["orders"] and not _sm and not _rm:
                         self.log(f"✅ [{st.name}] مفيش ناقص.")
                         continue
                     if _sm:
@@ -12955,6 +13575,12 @@ class App(tk.Frame):
                                         self.log(f"➖ [{st.name}] {kind}: نون مرجّعتش بيانات لـ {', '.join(_ym)} — اتسجّلوا وما هيتسحبوش تاني")
                             except Exception as e:
                                 self.log(f"❌ [{st.name}] {type(e).__name__}: {e}")
+                    if _rm and not self.stop.is_set() and not getattr(st, "_rl_out", False):
+                        self.log(f"🧩 [{st.name}] ناقص مبيعات: {', '.join(_rm)}")
+                        try:
+                            self._sales_job(st, _rm, sal_data)
+                        except Exception as e:
+                            self.log(f"❌ [{st.name}] مبيعات: {type(e).__name__}: {e}")
                     if _sm and not self.stop.is_set() and not getattr(st, "_rl_out", False):
                         try:
                             self._storage_job(st, _sm, sto_data)
@@ -12969,6 +13595,9 @@ class App(tk.Frame):
                 if want_sheet and sto_data and not self.stop.is_set():
                     self.log("⬆️ كتابة رسوم التخزين...")
                     push_storage(sto_data, self.log)
+                if sal_data and not self.stop.is_set():
+                    self.log("⬆️ كتابة المبيعات...")
+                    push_sales(sal_data, self.log)
                 self.log("✅ خلص سحب الناقص. اضغط «التغطية» تتأكد.")
             except Exception as e:
                 self.log(f"❌ {type(e).__name__}: {e}")
@@ -12998,9 +13627,10 @@ class App(tk.Frame):
                 _allst = {x.name: (month_stats(os.path.join(LEDGER_DIR, x.name, "finance.csv")), month_stats(os.path.join(LEDGER_DIR, x.name, "orders.csv"))) for x in self.stores}
                 floor = floor_month(list(_allst.values()))
                 _sto_all = storage_counts_all([x.name for x in self.stores])
+                _sal_all = sales_pg_counts()
                 for st in stores:
                     fst, ost = _allst[st.name]
-                    lines += coverage_lines(st.name, fst, ost, state.get(st.name, {}), today, floor, _sto_all.get(st.name, {}))
+                    lines += coverage_lines(st.name, fst, ost, state.get(st.name, {}), today, floor, _sto_all.get(st.name, {}), _sal_all.get(st.name, {}))
             except Exception as e:
                 lines.append(f"❌ {type(e).__name__}: {e}")
             txt = "\n".join(lines)
@@ -13688,6 +14318,7 @@ def pg_push(tab, cols, values, key_cols, log):
             c = None
             return pg_write_tab(tab, cols, values, log)
         ohdr, ocols = [str(h) for h in m[0]], list(m[1])
+        miss_key = [k for k in key_cols if k not in ohdr]      # عمود مفتاح جديد لسه مش في الجدول (تغيير شكل المفتاح)
         used = set(ocols)
         for h in headers:
             if h not in ohdr:
@@ -13696,6 +14327,17 @@ def pg_push(tab, cols, values, key_cols, log):
                 ohdr.append(h)
                 ocols.append(cn)
         cmap = dict(zip(ohdr, ocols))
+        if miss_key:
+            # الصفوف القديمة مالهاش قيمة في عمود المفتاح الجديد، فمش هتتطابق مع الجديدة وهتتكرر. فبنمسح القديم (لمتاجر الدفعة دي بس)
+            # والجديد بيتكتب بدله في نفس الـ transaction.
+            _sc = headers.index("Store") if "Store" in headers else None
+            _stores = sorted({str(r[_sc]).strip() for r in values}) if _sc is not None else None
+            _mk = cmap[miss_key[0]]
+            if _stores:
+                cur.execute(f'DELETE FROM {PG_SCHEMA}."{table}" WHERE btrim(COALESCE("{cmap["Store"]}", \'\')) = ANY(%s) AND COALESCE(btrim("{_mk}"), \'\') = \'\'', (_stores,))
+            else:
+                cur.execute(f'DELETE FROM {PG_SCHEMA}."{table}" WHERE COALESCE(btrim("{_mk}"), \'\') = \'\'')
+            log(f"🔁 {tab}: شكل المفتاح اتغيّر — اتمسح {cur.rowcount:,} صف قديم وهيتكتبوا من جديد بالمفتاح الجديد")
         ncols = [cmap[h] for h in headers]
         cur.execute("CREATE TEMP TABLE _pgn (" + ", ".join(f'"{x}" TEXT' for x in ncols) + ", _n BIGSERIAL) ON COMMIT DROP")
         buf = _io.StringIO()
@@ -15278,6 +15920,7 @@ def pg_push(tab, cols, values, key_cols, log):
             c = None
             return pg_write_tab(tab, cols, values, log)
         ohdr, ocols = [str(h) for h in m[0]], list(m[1])
+        miss_key = [k for k in key_cols if k not in ohdr]      # عمود مفتاح جديد لسه مش في الجدول (تغيير شكل المفتاح)
         used = set(ocols)
         for h in headers:
             if h not in ohdr:
@@ -15286,6 +15929,17 @@ def pg_push(tab, cols, values, key_cols, log):
                 ohdr.append(h)
                 ocols.append(cn)
         cmap = dict(zip(ohdr, ocols))
+        if miss_key:
+            # الصفوف القديمة مالهاش قيمة في عمود المفتاح الجديد، فمش هتتطابق مع الجديدة وهتتكرر. فبنمسح القديم (لمتاجر الدفعة دي بس)
+            # والجديد بيتكتب بدله في نفس الـ transaction.
+            _sc = headers.index("Store") if "Store" in headers else None
+            _stores = sorted({str(r[_sc]).strip() for r in values}) if _sc is not None else None
+            _mk = cmap[miss_key[0]]
+            if _stores:
+                cur.execute(f'DELETE FROM {PG_SCHEMA}."{table}" WHERE btrim(COALESCE("{cmap["Store"]}", \'\')) = ANY(%s) AND COALESCE(btrim("{_mk}"), \'\') = \'\'', (_stores,))
+            else:
+                cur.execute(f'DELETE FROM {PG_SCHEMA}."{table}" WHERE COALESCE(btrim("{_mk}"), \'\') = \'\'')
+            log(f"🔁 {tab}: شكل المفتاح اتغيّر — اتمسح {cur.rowcount:,} صف قديم وهيتكتبوا من جديد بالمفتاح الجديد")
         ncols = [cmap[h] for h in headers]
         cur.execute("CREATE TEMP TABLE _pgn (" + ", ".join(f'"{x}" TEXT' for x in ncols) + ", _n BIGSERIAL) ON COMMIT DROP")
         buf = _io.StringIO()
@@ -15782,6 +16436,7 @@ def run_all(stores, mode, start, steps, want_sheet, log, stop, orders_days=14):
                 run_orders_ledger(st, mode, start, log, stop)
             except Exception as e:
                 log(f"❌ [{st.name}] الأوردرات: {type(e).__name__}: {str(e)[:200]}")
+    _pg_only = pg_flag_load() == "pg"     # وضع «PostgreSQL فقط»: الشحنات والمخزون بيتكتبوا في Neon من غير ما نفتح Google Sheet
     ss = None
     if want_sheet and not stop.is_set():
         try:
@@ -15798,9 +16453,9 @@ def run_all(stores, mode, start, steps, want_sheet, log, stop, orders_days=14):
             push_orders_api(ss, [s.name for s in stores], log)
         except Exception as e:
             log(f"❌ كتابة الأوردرات في الشيت: {type(e).__name__}: {str(e)[:200]}")
-    if steps.get("orders") and not want_sheet:
-        log("ℹ️ الشحنات هدفها الشيت بس — فعّل خانة Google Sheet")
-    if steps.get("orders") and ss and not stop.is_set():
+    if steps.get("orders") and not (want_sheet or _pg_only):
+        log("ℹ️ الشحنات هدفها الشيت بس — فعّل خانة Google Sheet (أو اختار «🐘 PostgreSQL فقط» من تاب Noon API)")
+    if steps.get("orders") and (ss or _pg_only) and not stop.is_set():
         rows, ok = [], True
         for st in [s for s in stores if s.to_orders]:
             try:
@@ -15815,9 +16470,9 @@ def run_all(stores, mode, start, steps, want_sheet, log, stop, orders_days=14):
                 log(f"❌ كتابة DailyOrdersAmazon: {type(e).__name__}: {str(e)[:200]}")
         elif ok:
             log("⚠️ مفيش شحنات في الفترة دي")
-    if steps.get("stock") and not want_sheet:
+    if steps.get("stock") and not (want_sheet or _pg_only):
         log("ℹ️ المخزون هدفه الشيت بس — فعّل خانة Google Sheet")
-    if steps.get("stock") and ss and not stop.is_set():
+    if steps.get("stock") and (ss or _pg_only) and not stop.is_set():
         rows, ok = [], True
         picked = [s for s in stores if s.to_stock]
         for st in picked:
@@ -16121,7 +16776,7 @@ Noon_Tracker.py — متابعة منافسين نون (صفحات noon.com ال
 import os, re, sys, json, time, glob, random, shutil, tempfile, subprocess, threading
 from datetime import datetime
 import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox
+from tkinter import ttk, scrolledtext, messagebox, filedialog, simpledialog
 
 MARKETS = {
     "السعودية": {"path": "saudi-en", "locale": "en-sa"},
@@ -16142,7 +16797,7 @@ COMP_COLS = [
     "الفرق (المنافس - إحنا)", "أرخص من مين", "أقل بائع عند المنافس",
     "كود أقل بائع عند المنافس", "أقل سعر عند المنافس", "متاجرنا على منتج المنافس",
     "التقييم", "عدد التقييمات", "عدد البائعين", "FBN", "المخزون", "ترتيب/شارات",
-    "الرابط", "الحالة",
+    "الرابط", "الصورة", "الحالة",
 ]
 OFFER_COLS = [
     "SKU", "اسم المنتج", "ترتيب نون", "البائع", "كود البائع", "السعر النهائي",
@@ -16674,6 +17329,7 @@ def build_comp_row(our_sku, our_row, comp_sku, comp_row):
         "المخزون": comp_row.get("مخزون البوكس", ""),
         "ترتيب/شارات": comp_row.get("ترتيب/شارات", ""),
         "الرابط": comp_row.get("الرابط", ""),
+        "الصورة": comp_row.get("الصورة", ""),
         "الحالة": comp_row.get("الحالة", ""),
     }
 
@@ -16908,6 +17564,23 @@ def _sheet_rows(path):
     return rows
 
 
+_SKU_ONLY = re.compile(r"^[A-Z0-9]{8,}(?:-\d+)?$", re.I)
+
+
+def sku_cell(v):
+    """الخانة تقبل رابط منتج فيه اسكيو (/Z…Z/p/) أو اسكيو لوحده. أي كلام تاني (زي «لا يوجد منافس»)
+    أو رابط قسم من غير اسكيو بيتتجاهل — بدل ما أول كلمة فيه تتحسب اسكيو."""
+    t = str(v or "").strip()
+    if not t or t.lower() == "nan":
+        return ""
+    m = SKU_IN_URL.search(t)
+    if m:
+        return m.group(1).upper()
+    if _SKU_ONLY.match(t) and any(ch.isdigit() for ch in t):
+        return t.upper()
+    return ""
+
+
 def read_pairs(path):
     """بالعرض: SKU | منافس 1 | منافس 2 ...   أو بالطول: SKU | SKU المنافس. الخانة تقبل اسكيو أو رابط."""
     rows = _sheet_rows(path)
@@ -16923,11 +17596,11 @@ def read_pairs(path):
     pairs = []
     for r in rows[1:]:
         r = list(r) + [""] * (len(names) - len(r))
-        o = clean_sku(r[sku_idx])
+        o = sku_cell(r[sku_idx])
         if not o:
             continue
         for ci in comp_idx:
-            c = clean_sku(r[ci])
+            c = sku_cell(r[ci])
             if c and c != o and (o, c) not in pairs:
                 pairs.append((o, c))
     return pairs
@@ -17019,11 +17692,12 @@ def start_driver(headless=True, log=None):
     opts.add_argument("--no-sandbox")
     opts.add_argument("--disable-dev-shm-usage")
     opts.add_argument("--disable-notifications")
+    opts.add_argument("--disable-blink-features=AutomationControlled")
     opts.add_argument("--disable-background-timer-throttling")
     opts.add_argument("--disable-backgrounding-occluded-windows")
     opts.add_argument("--disable-renderer-backgrounding")
     opts.add_argument(f"--user-data-dir={profile_dir}")
-    opts.add_experimental_option("excludeSwitches", ["enable-logging"])
+    opts.add_experimental_option("excludeSwitches", ["enable-logging", "enable-automation"])
     opts.set_capability("unhandledPromptBehavior", "accept")
     opts.page_load_strategy = "eager"
     try:
@@ -17031,6 +17705,15 @@ def start_driver(headless=True, log=None):
     except Exception:
         shutil.rmtree(profile_dir, ignore_errors=True)
         raise
+    try:                                   # نخفي علامات الأتمتة/Headless اللي نون بيحجبها
+        ua = driver.execute_cdp_cmd("Browser.getVersion", {}).get("userAgent", "").replace("HeadlessChrome", "Chrome")
+        driver.execute_cdp_cmd("Network.setUserAgentOverride", {"userAgent": ua})
+        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source":
+            "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
+            "window.chrome=window.chrome||{runtime:{}};"
+            "Object.defineProperty(navigator,'languages',{get:()=>['en-US','en']});"})
+    except Exception:
+        pass
     driver.set_script_timeout(60)
     driver.set_page_load_timeout(60)
     driver._tmp_profile = profile_dir
@@ -17054,10 +17737,17 @@ class Fetcher:
 
     def __init__(self, driver, market, headless, log, stop):
         self.driver, self.market, self.headless, self.L, self.stop = driver, market, headless, log, stop
+        self.aborted = ""
+        self.last_err = ""
+        self.last_codes = {}
 
     def open_home(self):
         self.driver.get(f"https://www.noon.com/{self.market['path']}/")
         time.sleep(4)
+        try:
+            self.L(f"🌍 الصفحة: {self.driver.current_url[:90]} | العنوان: {self.driver.title[:60]}")
+        except Exception:
+            pass
 
     def _headers(self):
         h = dict(CATALOG_HEADERS)
@@ -17079,8 +17769,12 @@ class Fetcher:
                 self.open_home()
             return [(0, None)] * len(skus)
         out = []
+        self.last_codes = {}
         for r in res or []:
             st = (r or {}).get("status", 0)
+            self.last_codes[st] = self.last_codes.get(st, 0) + 1
+            if st != 200 and not getattr(self, "last_err", ""):
+                self.last_err = str((r or {}).get("body", ""))[:150]
             body = None
             if st == 200:
                 try:
@@ -17093,12 +17787,13 @@ class Fetcher:
         return out
 
 
-def fetch_all(fetcher, skus, market, our_set, conc, delay, log, stop, progress):
+def fetch_all(fetcher, skus, market, our_set, conc, delay, log, stop, progress, on_batch=None):
     """يرجع {sku: (status, row, offers)}. دفعات متوازية؛ لو نون بدأ يرفض بنقلّل السرعة ونستنى، وبعد 3 دفعات مرفوضة نقف."""
     L = lambda m: log_write(log, m + "\n")
     result, queue, retry = {}, list(skus), []
     cur = max(1, int(conc))
     clean_batches, blocked_streak, done = 0, 0, 0
+    all_bad, codes = 0, {}
     total = len(skus)
 
     def settle(sku, st, data):
@@ -17114,6 +17809,8 @@ def fetch_all(fetcher, skus, market, our_set, conc, delay, log, stop, progress):
     while queue and not stop():
         chunk, queue = queue[:cur], queue[cur:]
         res = fetcher.batch(chunk)
+        for k, v in getattr(fetcher, "last_codes", {}).items():
+            codes[k] = codes.get(k, 0) + v
         n403 = n_ok = n_bad = 0
         for sku, (st, data) in zip(chunk, res):
             s = settle(sku, st, data)
@@ -17128,7 +17825,23 @@ def fetch_all(fetcher, skus, market, our_set, conc, delay, log, stop, progress):
             else:
                 n_ok += 1
         progress(done, total)
-        L(f"[{done}/{total}] دفعة {len(chunk)} (تمام {n_ok} • مرفوض {n403} • إعادة {n_bad}) • توازي {cur}")
+        if on_batch:
+            try:
+                on_batch({s_: result[s_] for s_ in chunk if s_ in result})
+            except Exception:
+                pass
+        if n_bad or n403 or (done // 25) != ((done - len(chunk)) // 25):
+            L(f"[{done}/{total}] دفعة {len(chunk)} (تمام {n_ok} • مرفوض {n403} • إعادة {n_bad}) • توازي {cur}")
+        if n_ok == 0 and n_bad >= len(chunk) and not n403:
+            all_bad += 1
+        elif n_ok:
+            all_bad = 0
+        if all_bad >= 3 and not result:
+            fetcher.aborted = ("نون ما رجّعش بيانات سليمة ولا مرة — أكواد الرد: "
+                               + ", ".join(f"{k}×{v}" for k, v in sorted(codes.items(), key=lambda x: -x[1]))
+                               + (" • رسالة المتصفح: " + fetcher.last_err if getattr(fetcher, "last_err", "") else ""))
+            L("⛔ " + fetcher.aborted)
+            return result
         if n403 and not n_ok:
             blocked_streak += 1
             cur = 1
@@ -17164,117 +17877,679 @@ def fetch_all(fetcher, skus, market, our_set, conc, delay, log, stop, progress):
         time.sleep(delay + random.uniform(0, delay * 0.5))
 
     # إعادة المحاولة للّي فشل (واحد واحد وبهدوء)
+    retry_fail = 0
     for sku in retry:
         if stop():
             break
-        time.sleep(2)
+        time.sleep(1)
         st, data = fetcher.batch([sku])[0]
         s = settle(sku, st, data)
         if s is None:
             result[sku] = (st, empty_product_row(sku, "فشل"), [])
+            retry_fail += 1
+            if retry_fail >= 6 and not any(v[0] == 200 for v in result.values()):
+                fetcher.aborted = ("إعادة المحاولة فشلت 6 مرات ورا بعض ومفيش ولا صفحة اتسحبت — أكواد الرد: "
+                                   + ", ".join(f"{k}×{v}" for k, v in sorted(codes.items(), key=lambda x: -x[1])))
+                L("⛔ " + fetcher.aborted)
+                for k in [k for k, v in result.items() if v[0] != 200 and v[0] not in (404, 403)]:
+                    result.pop(k, None)             # اللي ما اتحاولش فعلاً ما نعلّمهوش 'فشل'
+                return result
         else:
             result[sku] = s[1]
+            retry_fail = 0
         done += 1
         progress(done, total)
+        if on_batch and sku in result:
+            try:
+                on_batch({sku: result[sku]})
+            except Exception:
+                pass
     return result
 
 
-def sheet_fresh_skus(ss, hours):
-    """اسكيوهات اتحدّثت في NoonTrack_Products من أقل من hours ساعة (ونجحت)."""
+# ============================================================================
+# قايمة الأصناف والمنافسين + النتائج — كله على Neon (بدون جوجل شيت)
+# ============================================================================
+TT_SCHEMA = "noontrack"
+
+
+def tt_norm(v):
+    """اسكيو أو رابط منتج ← اسكيو الصفحة العامة (من غير -1). أي حاجة مش شكل اسكيو (كلام، رابط قسم) بترجع فاضي."""
+    k = strip_variant(clean_sku(v))
+    return k if k and _SKU_ONLY.match(k) else ""
+
+
+def tt_split_list(v):
+    return [x for x in (tt_norm(p) for p in re.split(r"[,،;\s]+", str(v or ""))) if x]
+
+
+def tt_db():
+    c = pg_conn()
     try:
-        vals = ss.worksheet(TAB_PRODUCTS).get_all_values()
+        cur = c.cursor()
+        cur.execute(f"CREATE SCHEMA IF NOT EXISTS {TT_SCHEMA}")
+        cur.execute(f"CREATE TABLE IF NOT EXISTS {TT_SCHEMA}.watch (sku TEXT PRIMARY KEY, grp TEXT NOT NULL DEFAULT '', "
+                    "comps TEXT NOT NULL DEFAULT '', added TIMESTAMPTZ DEFAULT now())")
+        cur.execute(f"CREATE TABLE IF NOT EXISTS {TT_SCHEMA}.last (sku TEXT PRIMARY KEY, vals JSONB, ts TIMESTAMPTZ DEFAULT now())")
+        cur.execute(f"CREATE TABLE IF NOT EXISTS {TT_SCHEMA}.changes (id BIGSERIAL PRIMARY KEY, ts TIMESTAMPTZ DEFAULT now(), sku TEXT, kind TEXT, "
+                    "name TEXT, field TEXT, old TEXT, new TEXT, diff NUMERIC, pct NUMERIC)")
+        cur.execute(f"CREATE INDEX IF NOT EXISTS changes_sku_ts ON {TT_SCHEMA}.changes (sku, ts DESC)")
+        c.commit()
     except Exception:
-        return set()
-    if not vals:
-        return set()
-    head = [h.strip() for h in vals[0]]
-    if "SKU" not in head or STAMP_COL not in head:
-        return set()
-    si, ti = head.index("SKU"), head.index(STAMP_COL)
-    ci = head.index("الحالة") if "الحالة" in head else None
+        c.rollback()
+        c.close()
+        raise
+    return c
+
+
+def tt_load():
+    """كل الأصناف المراقبة: [{sku, grp, comps:[...]}]"""
+    c = tt_db()
+    try:
+        cur = c.cursor()
+        cur.execute(f"SELECT sku, grp, comps FROM {TT_SCHEMA}.watch ORDER BY grp, sku")
+        out, bad = [], []
+        for s, g, cs in cur.fetchall():
+            comps = [x for x in (cs or "").split(",") if x]
+            good = [x for x in comps if _SKU_ONLY.match(x)]
+            if not _SKU_ONLY.match(s):
+                bad.append(s)
+                continue
+            if len(good) != len(comps):
+                cur.execute(f"UPDATE {TT_SCHEMA}.watch SET comps=%s WHERE sku=%s", (",".join(good), s))
+            out.append({"sku": s, "grp": g or "", "comps": good})
+        if bad:
+            cur.execute(f"DELETE FROM {TT_SCHEMA}.watch WHERE sku = ANY(%s)", (bad,))
+        c.commit()
+        return out
+    finally:
+        c.close()
+
+
+def tt_add_many(rows):
+    """rows: [{sku, grp(اختياري), comps(اختياري ليستة)}] — الصنف الموجود بيتدمج (المنافسين بتتضاف، والمجموعة بتتغيّر لو اتحددت).
+    بيرجّع (جديد, اتحدّث)."""
+    c = tt_db()
+    try:
+        cur = c.cursor()
+        cur.execute(f"SELECT sku, grp, comps FROM {TT_SCHEMA}.watch")
+        have = {s: (g or "", [x for x in (cs or "").split(",") if x]) for s, g, cs in cur.fetchall()}
+        add = upd = 0
+        for r in rows:
+            sku = tt_norm(r.get("sku"))
+            if not sku:
+                continue
+            g0, c0 = have.get(sku, ("", []))
+            g1 = (r.get("grp") or "").strip() or g0
+            c1 = list(c0)
+            for x in (r.get("comps") or []):
+                x = tt_norm(x)
+                if x and x != sku and x not in c1:
+                    c1.append(x)
+            if sku in have:
+                if (g1, c1) != (g0, c0):
+                    upd += 1
+            else:
+                add += 1
+            have[sku] = (g1, c1)
+            cur.execute(f"INSERT INTO {TT_SCHEMA}.watch (sku, grp, comps) VALUES (%s,%s,%s) "
+                        "ON CONFLICT (sku) DO UPDATE SET grp=EXCLUDED.grp, comps=EXCLUDED.comps",
+                        (sku, g1, ",".join(c1)))
+        c.commit()
+        return add, upd
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+
+def tt_delete(skus):
+    c = tt_db()
+    try:
+        cur = c.cursor()
+        cur.execute(f"DELETE FROM {TT_SCHEMA}.watch WHERE sku = ANY(%s)", (list(skus),))
+        n = cur.rowcount
+        c.commit()
+        return n
+    finally:
+        c.close()
+
+
+def tt_set_group(skus, grp):
+    c = tt_db()
+    try:
+        cur = c.cursor()
+        cur.execute(f"UPDATE {TT_SCHEMA}.watch SET grp=%s WHERE sku = ANY(%s)", ((grp or "").strip(), list(skus)))
+        c.commit()
+    finally:
+        c.close()
+
+
+def tt_set_comps(sku, comps):
+    """بيستبدل منافسين الصنف بالقايمة دي."""
+    clean = []
+    for x in comps:
+        x = tt_norm(x)
+        if x and x != sku and x not in clean:
+            clean.append(x)
+    c = tt_db()
+    try:
+        cur = c.cursor()
+        cur.execute(f"UPDATE {TT_SCHEMA}.watch SET comps=%s WHERE sku=%s", (",".join(clean), sku))
+        c.commit()
+    finally:
+        c.close()
+
+
+def tt_inventory():
+    """أصناف المخزون من Neon (تاب Inventory_API_Raw): [{sku, name}] من غير تكرار."""
+    c = pg_conn()
+    try:
+        cur = c.cursor()
+        try:
+            cur.execute(f"SELECT table_name, headers, col_names FROM {PG_SCHEMA}._meta WHERE tab_title=%s", ("Inventory_API_Raw",))
+            m = cur.fetchone()
+        except Exception:
+            c.rollback()
+            m = None
+        if not m:
+            raise RuntimeError("جدول المخزون (Inventory_API_Raw) مش موجود على Neon — شغّل بوت Noon API الأول")
+        table, hdr, cols = m
+        low = [str(h).strip().lower() for h in hdr]
+
+        def pick(exact, fuzzy=()):
+            for n in exact:
+                if n in low:
+                    return low.index(n)
+            for i, h in enumerate(low):
+                if any(f in h for f in fuzzy) and "psku" not in h and "barcode" not in h and "pbarcode" not in h:
+                    return i
+            return None
+        si = pick(("partner_sku", "sku", "seller-sku", "sku_code"), ("sku",))
+        ni = pick(("title", "name", "product_title", "item_name", "item name"), ("title", "name"))
+        if si is None:
+            raise RuntimeError("مش لاقي عمود الاسكيو في جدول المخزون: " + ", ".join(str(h) for h in hdr[:12]))
+        sel = f'"{cols[si]}"' + (f', "{cols[ni]}"' if ni is not None else ", NULL")
+        cur.execute(f'SELECT {sel} FROM {PG_SCHEMA}."{table}"')
+        out, seen = [], set()
+        for sku, name in cur.fetchall():
+            k = tt_norm(sku)
+            if k and k not in seen:
+                seen.add(k)
+                out.append({"sku": k, "name": str(name or "")})
+        out.sort(key=lambda d: d["sku"])
+        return out
+    finally:
+        c.close()
+
+
+def tt_read_tab(tab):
+    """يرجّع (الهيدرز, [dict]) لتاب في sheet_copy، أو ([], []) لو مش موجود."""
+    c = pg_conn()
+    try:
+        cur = c.cursor()
+        try:
+            cur.execute(f"SELECT table_name, headers, col_names FROM {PG_SCHEMA}._meta WHERE tab_title=%s", (tab,))
+            m = cur.fetchone()
+        except Exception:
+            c.rollback()
+            return [], []
+        if not m:
+            return [], []
+        table, hdr, cols = m
+        cur.execute("SELECT " + ", ".join(f'"{x}"' for x in cols) + f' FROM {PG_SCHEMA}."{table}" ORDER BY _row')
+        return list(hdr), [dict(zip(hdr, ["" if v is None else v for v in r])) for r in cur.fetchall()]
+    finally:
+        c.close()
+
+
+def tt_fresh_skus(hours):
+    """اسكيوهات اتحدّثت في NoonTrack_Products من أقل من hours ساعة (ونجحت) — من Neon."""
+    hdr, rows = tt_read_tab(TAB_PRODUCTS)
     lim = datetime.now().timestamp() - hours * 3600
     out = set()
-    for r in vals[1:]:
-        r = list(r) + [""] * (len(head) - len(r))
-        if ci is not None and r[ci] in FAILED_STATUSES:
+    for r in rows:
+        if r.get("الحالة") in FAILED_STATUSES:
             continue
         try:
-            t = datetime.strptime(r[ti].strip(), "%Y-%m-%d %H:%M").timestamp()
+            t = datetime.strptime(str(r.get(STAMP_COL, "")).strip(), "%Y-%m-%d %H:%M").timestamp()
         except Exception:
             continue
-        if t >= lim and r[si]:
-            out.add(strip_variant(r[si]))
+        sk = strip_variant(r.get("SKU", ""))
+        if t >= lim and sk:
+            out.add(sk)
     return out
 
 
+def tt_merge_write(tab, headers, new_rows, key_cols, replace_keys, stamp, log):
+    """يكتب new_rows في Neon: الصفوف القديمة اللي مفتاحها في replace_keys بتتشال وبتتحط الجديدة،
+    وباقي القديم بيفضل (اسكيو فشل سحبه بياناته القديمة ما بتتمسحش)."""
+    full = list(headers) + [STAMP_COL]
+    _h, old = tt_read_tab(tab)
+    keep = [d for d in old if tuple(str(d.get(k, "")).strip() for k in key_cols) not in replace_keys]
+
+    def cell(v):
+        if v is None:
+            return ""
+        return v[:4000] if isinstance(v, str) else v
+    fresh = [dict({h: cell(r.get(h)) for h in headers}, **{STAMP_COL: stamp}) for r in new_rows]
+    body = keep + fresh
+    pg_write_tab(tab, full, [[d.get(h, "") for h in full] for d in body], log)
+    return len(keep), len(fresh)
+
+
+def tt_push_results(products, offers, comps, log):
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    ok_products = [r for r in products if r.get("الحالة") not in FAILED_STATUSES]
+    ok_skus = {r["SKU"] for r in ok_products}
+    ok_comps = [r for r in comps if r.get("الحالة") not in FAILED_STATUSES]
+    jobs = [
+        (TAB_PRODUCTS, PRODUCT_COLS, ok_products, ("SKU",), {(r["SKU"],) for r in ok_products}),
+        (TAB_OFFERS, OFFER_COLS, [o for o in offers if o.get("SKU") in ok_skus], ("SKU",), {(k,) for k in ok_skus}),
+        (TAB_COMPS, COMP_COLS, ok_comps, ("SKU تبعنا", "SKU المنافس"),
+         {(r["SKU تبعنا"], r["SKU المنافس"]) for r in ok_comps}),
+    ]
+    for tab, headers, rows, keys, rkeys in jobs:
+        kept, fresh = tt_merge_write(tab, headers, rows, keys, rkeys, stamp, log)
+        log(f"🐘 {tab}: {fresh} صف جديد + {kept} قديم محفوظ")
+
+
+def tt_our_set(settings):
+    """أكواد/أسماء متاجرنا: اللي في الإعدادات + متاجر نون المعروفة (noon_stores.json) + الإعدادات القديمة."""
+    names = set()
+    raw = str(settings.get("our") or settings.get("our_stores") or "")
+    for x in re.split(r"[,،;\n]", raw):
+        if x.strip():
+            names.add(x.strip().lower())
+    try:
+        for p in json.load(open(os.path.join(APP_DIR, "noon_stores.json"), encoding="utf-8")):
+            nm = os.path.splitext(os.path.basename(p if isinstance(p, str) else str((p or {}).get("path", ""))))[0].strip().lower()
+            if not nm:
+                continue
+            names.add(nm)
+            dg = re.sub(r"\D", "", nm)
+            if dg:
+                names.update({dg, "p-" + dg, "p" + dg})
+    except Exception:
+        pass
+    return names
+
+
+def tt_rows_to_watch(rows, default_group=""):
+    """صفوف (من إكسيل/لصق) ← [{sku, grp, comps}]. بتفهم: عنوان (SKU / مجموعة / منافس…) أو من غير عنوان (عمود1 اسكيو، 2 مجموعة، 3 منافسين)."""
+    rows = [list(r) for r in rows if any(str(x or "").strip() for x in r)]
+    if not rows:
+        return []
+    head = [str(h or "").strip().lower() for h in rows[0]]
+    has_head = any(("sku" in h or "اسكيو" in h or "منافس" in h or "مجموع" in h or "group" in h or "comp" in h) for h in head) \
+        and not _SKU_ONLY.match(str(rows[0][0] or "").strip().replace(" ", ""))
+    out = []
+    if has_head:
+        comp_idx = [i for i, h in enumerate(head) if "منافس" in h or "comp" in h]
+        grp_idx = next((i for i, h in enumerate(head) if "مجموع" in h or "group" in h or "قسم" in h), None)
+        sku_idx = next((i for i, h in enumerate(head) if i not in comp_idx and i != grp_idx and ("sku" in h or "اسكيو" in h or "تبعنا" in h)), None)
+        if sku_idx is None:
+            sku_idx = next((i for i in range(len(head)) if i not in comp_idx and i != grp_idx), 0)
+        body = rows[1:]
+        for r in body:
+            r = r + [""] * (len(head) - len(r))
+            sku = tt_norm(r[sku_idx])
+            if not sku:
+                continue
+            comps = []
+            for ci in comp_idx:
+                comps += tt_split_list(r[ci])
+            out.append({"sku": sku, "grp": (str(r[grp_idx]).strip() if grp_idx is not None else "") or default_group, "comps": comps})
+    else:
+        for r in rows:
+            r = r + ["", "", ""]
+            sku = tt_norm(r[0])
+            if not sku:
+                continue
+            out.append({"sku": sku, "grp": str(r[1] or "").strip() or default_group, "comps": tt_split_list(r[2])})
+    return out
+
+
+def tt_parse_text(text, default_group=""):
+    """لصق: سطر = اسكيو أو أكتر (بمسافة/فاصلة)، أو (تاب) اسكيو ⇥ مجموعة ⇥ منافسين (زي ما بتنسخ من إكسيل)."""
+    lines = [l for l in str(text or "").splitlines() if l.strip()]
+    if any("\t" in l for l in lines):
+        return tt_rows_to_watch([l.split("\t") for l in lines], default_group)
+    out = []
+    for l in lines:
+        for tok in re.split(r"[,،;\s]+", l.strip()):
+            sku = tt_norm(tok)
+            if sku:
+                out.append({"sku": sku, "grp": default_group, "comps": []})
+    return out
+
+
+def tt_clear_results():
+    """يمسح جداول النتايج (Products/Offers/Comps) من Neon. قايمة الأصناف ما بتتلمسش."""
+    c = pg_conn()
+    n = 0
+    try:
+        cur = c.cursor()
+        for tab in (TAB_PRODUCTS, TAB_OFFERS, TAB_COMPS):
+            try:
+                cur.execute(f"SELECT table_name FROM {PG_SCHEMA}._meta WHERE tab_title=%s", (tab,))
+            except Exception:
+                c.rollback()
+                return 0
+            for (t,) in cur.fetchall():
+                cur.execute(f'DROP TABLE IF EXISTS {PG_SCHEMA}."{t}"')
+                cur.execute(f"DELETE FROM {PG_SCHEMA}._meta WHERE table_name=%s", (t,))
+                n += 1
+        c.commit()
+        return n
+    finally:
+        c.close()
+
+
+HIST_NUM = ("سعر البوكس", "سعرنا", "أقل سعر")
+HIST_TXT = ("صاحب البوكس", "أقل بائع")
+
+
+def tt_record_history(items, log, only_changes=False):
+    """items: [(sku, kind('تبعنا'|'منافس'), row)] للصفحات اللي اتسحبت بنجاح.
+    بيقارن بآخر قيم متسجلة وبيسجّل التغييرات بس (أول مرة بيحفظ القيم من غير ما يعتبرها تغيير)."""
+    c = tt_db()
+    chg = seeded = 0
+    try:
+        cur = c.cursor()
+        cur.execute(f"SELECT sku, vals FROM {TT_SCHEMA}.last")
+        last = {s: (v if isinstance(v, dict) else json.loads(v or "{}")) for s, v in cur.fetchall()}
+        for sku, kind, row in items:
+            if row.get("الحالة") in FAILED_STATUSES:
+                continue
+            cur_vals = {}
+            for f in HIST_NUM:
+                v = to_num(row.get(f))
+                cur_vals[f] = v if v else ""
+            for f in HIST_TXT:
+                cur_vals[f] = str(row.get(f) or "").strip()
+            old = last.get(sku)
+            if old is None:
+                seeded += 1
+            else:
+                for f in HIST_NUM + HIST_TXT:
+                    a, b = old.get(f, ""), cur_vals.get(f, "")
+                    if a == b:
+                        continue
+                    diff = pct = None
+                    if f in HIST_NUM and a != "" and b != "":
+                        diff = round(float(b) - float(a), 2)
+                        pct = round(diff / float(a) * 100, 1) if float(a) else None
+                    cur.execute(f"INSERT INTO {TT_SCHEMA}.changes (sku, kind, name, field, old, new, diff, pct) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                                (sku, kind, str(row.get("اسم المنتج") or "")[:200], f, str(a), str(b), diff, pct))
+                    chg += 1
+                    try:
+                        log(f"🔔 {kind} {sku}: {f} {a} ← {b}")
+                    except Exception:
+                        pass
+            cur.execute(f"INSERT INTO {TT_SCHEMA}.last (sku, vals, ts) VALUES (%s,%s,now()) "
+                        "ON CONFLICT (sku) DO UPDATE SET vals=EXCLUDED.vals, ts=now()", (sku, json.dumps(cur_vals, ensure_ascii=False)))
+        c.commit()
+        if chg or seeded or not only_changes:
+            log(f"📈 سجل التغييرات: {chg} تغيير جديد" + (f" • {seeded} صنف اتسجّل لأول مرة" if seeded else ""))
+        return chg
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+
+def tt_read_changes(limit=5000):
+    """سجل التغييرات بنفس شكل tt_read_tab: (الهيدرز, [dict]) الأحدث الأول."""
+    hdr = ["الوقت", "SKU", "النوع", "اسم المنتج", "الحقل", "قبل", "بعد", "الفرق", "%", "الاتجاه"]
+    c = tt_db()
+    try:
+        cur = c.cursor()
+        cur.execute(f"SELECT ts, sku, kind, name, field, old, new, diff, pct FROM {TT_SCHEMA}.changes ORDER BY ts DESC, id DESC LIMIT %s", (limit,))
+        out = []
+        for ts, sku, kind, name, field, old, new, diff, pct in cur.fetchall():
+            if diff is None:
+                dr = "تغيّر"
+            else:
+                dr = "⬆ زاد" if diff > 0 else "⬇ نقص"
+            out.append({"الوقت": ts.astimezone().strftime("%Y-%m-%d %H:%M") if hasattr(ts, "astimezone") else str(ts),
+                        "SKU": sku, "النوع": kind, "اسم المنتج": name, "الحقل": field, "قبل": old, "بعد": new,
+                        "الفرق": "" if diff is None else float(diff), "%": "" if pct is None else float(pct), "الاتجاه": dr})
+        return hdr, out
+    finally:
+        c.close()
+
+
+def tt_clear_history():
+    c = tt_db()
+    try:
+        cur = c.cursor()
+        cur.execute(f"DELETE FROM {TT_SCHEMA}.changes")
+        cur.execute(f"DELETE FROM {TT_SCHEMA}.last")
+        c.commit()
+    finally:
+        c.close()
+
+
+
+
+_DRV = {"driver": None, "headless": None}
+_POOL = []          # متصفحات إضافية مفتوحة للوضع المتواصل مع التوازي: [(driver, headless)]
+
+
+def tt_close_browser():
+    d = _DRV.get("driver")
+    _DRV["driver"] = None
+    if d is not None:
+        close_driver(d)
+    while _POOL:
+        close_driver(_POOL.pop()[0])
+
+
+def _fetch_parallel(skus, n, market, our_set, conc, delay, headless, keep, log, stop, progress, on_batch=None):
+    """بيقسّم الصفحات على n متصفح شغّالين مع بعض. بيرجّع (نتايج, [أسباب إيقاف])."""
+    slices = [skus[i::n] for i in range(n)]
+    results, aborts, lock = {}, [], threading.Lock()
+    done = [0] * n
+    total = len(skus)
+
+    def work(i, sl):
+        drv = f = None
+        good = False
+        wlog = lambda t, i=i: log(f"[{i + 1}] " + str(t))
+        try:
+            time.sleep(i * 3)                                  # بدايات متباعدة عشان نون ما يشوفش دفعة واحدة
+            with lock:
+                for k, (d0, h0) in enumerate(_POOL):
+                    if h0 == headless:
+                        try:
+                            d0.title
+                            drv = d0
+                            _POOL.pop(k)
+                            break
+                        except Exception:
+                            pass
+            if drv is None:
+                drv = start_driver(headless)
+            f = Fetcher(drv, market, headless, wlog, stop)
+            f.open_home()
+            def prog(d, t, i=i):
+                done[i] = d
+                progress(sum(done), total)
+            res = fetch_all(f, sl, market, our_set, conc, delay, wlog, stop, prog, on_batch)
+            drv = f.driver
+            with lock:
+                results.update(res)
+                if f.aborted:
+                    aborts.append(f.aborted)
+                else:
+                    good = True
+        except Exception as e:
+            with lock:
+                aborts.append(str(e)[:150])
+            log(f"[{i + 1}] ❌ {str(e)[:150]}\n")
+        finally:
+            bad = (not good) or f is None or getattr(f, "aborted", "")
+            if keep and drv is not None and not bad:
+                with lock:
+                    _POOL.append((drv, headless))
+            elif drv is not None:
+                close_driver(drv)
+
+    ths = [threading.Thread(target=work, args=(i, sl), daemon=True) for i, sl in enumerate(slices) if sl]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    return results, aborts
+
+
 def do_run(settings, log, stop=None, progress=None):
+    """بيرجّع dict ملخّص: {ok, bad, comps, error(اختياري), msg}"""
     L = lambda m: log_write(log, m + "\n")
     stop = stop or (lambda: False)
     progress = progress or (lambda d, t: None)
     market_name = settings.get("market") or "السعودية"
-    market = MARKETS[market_name]
-    our_set = {x.strip().lower() for x in re.split(r"[,،;\n]", str(settings.get("our_stores", ""))) if x.strip()}
+    market = MARKETS.get(market_name) or MARKETS["السعودية"]
+    our_set = tt_our_set(settings)
     conc = int(settings.get("conc", 4))
     delay = float(settings.get("delay", 1.0))
     headless = bool(settings.get("headless", True))
-    pairs = [(strip_variant(o), c) for o, c in load_mapping()]
-    ours = ours_from_pairs(pairs)
+    try:
+        watch = tt_load()
+    except Exception as e:
+        L(f"❌ تعذّر قراءة قايمة الأصناف من Neon: {str(e)[:200]}")
+        return {"ok": 0, "bad": 0, "comps": 0, "error": True, "msg": "تعذّر الاتصال بـ Neon"}
+    grp = (settings.get("group") or "").strip()
+    if grp:
+        watch = [w for w in watch if w["grp"] == grp]
+    only = set(settings.get("only") or [])
+    if only:
+        watch = [w for w in watch if w["sku"] in only]
+    if not watch:
+        L("ℹ️ مفيش أصناف في القايمة" + (f" (مجموعة «{grp}»)" if grp else "") + " — ضيف أصناف من تاب «الأصناف والمنافسين»")
+        return {"ok": 0, "bad": 0, "comps": 0, "error": True, "msg": "مفيش أصناف في القايمة"}
+    ours = [w["sku"] for w in watch]
+    pairs = [(w["sku"], c) for w in watch for c in w["comps"] if c != w["sku"]]
     comp_skus = []
     for _, c in pairs:
         if c not in comp_skus:
             comp_skus.append(c)
-    L(f"🏁 {market_name} — منافسين: {len(pairs)} ربط ({len(ours)} اسكيو تبعنا + {len(comp_skus)} منافس)")
+    L(f"🏁 {market_name} — {len(ours)} صنف تبعنا + {len(comp_skus)} صنف منافس ({len(pairs)} ربط)"
+      + (f" • مجموعة «{grp}»" if grp else "") + (" • الأصناف المحددة بس" if only else ""))
     if not our_set:
-        L("⚠️ خانة 'متاجرنا' فاضية — مش هعرف أميّز بوكسنا من المنافسين")
+        L("⚠️ «متاجرنا» مش معروفة — اكتبها من الإعدادات المتقدمة (من غيرها مش هعرف أميّز بوكسنا من المنافسين)")
 
-    gs = None
-    want_gs = settings.get("sheet_skus") or settings.get("push") or settings.get("skip_fresh")
-    if want_gs:
-        try:
-            gs = gs_open()
-        except Exception as e:
-            L(f"⚠️ تعذر الاتصال بجوجل شيت: {e}")
-    if settings.get("sheet_skus") and gs:
-        try:
-            extra = [s for s in gs_target_skus(gs[1]) if s not in ours]
-            ours = ours + extra
-            L(f"📋 اسكيوهات تاب المبيعات: {len(extra)} إضافي (إجمالي اسكيوهاتنا {len(ours)})")
-        except Exception as e:
-            L(f"⚠️ تعذر قراءة اسكيوهات تاب المبيعات: {e}")
-
-    skipped = 0
-    if settings.get("skip_fresh") and gs:
+    if settings.get("skip_fresh") and not only:
         hours = float(settings.get("fresh_hours", 6))
-        fresh = sheet_fresh_skus(gs[1], hours)
-        protected = set(o for o, _ in pairs) | set(comp_skus)     # اللي ليهم منافسين لازم يتسحبوا عشان المقارنة
-        keep = [s for s in ours if not (s in fresh and s not in protected)]
-        skipped = len(ours) - len(keep)
-        ours = keep
-        L(f"⏭ اتخطّيت {skipped} اسكيو اتحدّثوا من أقل من {hours:g} ساعة")
+        try:
+            fresh = tt_fresh_skus(hours)
+            protected = {o for o, _ in pairs} | set(comp_skus)       # اللي ليهم منافسين لازم يتسحبوا عشان المقارنة
+            keep = [s for s in ours if not (s in fresh and s not in protected)]
+            if len(ours) - len(keep):
+                L(f"⏭ اتخطّيت {len(ours) - len(keep)} صنف اتحدّثوا من أقل من {hours:g} ساعة")
+            ours = keep
+        except Exception as e:
+            L(f"⚠️ تعذّر فحص «اتحدّث قريب» من Neon: {str(e)[:120]} — هسحب الكل")
 
     jobs = [("our", s) for s in ours] + [("comp", s) for s in comp_skus]
     if not jobs:
-        L("مفيش اسكيوهات تتسحب (ضيف منافسين أو فعّل اسكيوهات تاب المبيعات)")
-        return None
+        L("✅ كل الأصناف اتحدّثت من وقت قريب — مفيش حاجة تتسحب")
+        return {"ok": 0, "bad": 0, "comps": 0, "msg": "كله محدّث"}
     skus = [s for _, s in jobs]
-    driver = None
+    kind_of = {}
+    for k_, s_ in jobs:
+        if kind_of.get(s_) != "our":
+            kind_of[s_] = k_
+    hist_buf, hist_lock, hist_last = [], threading.Lock(), [time.time()]
+
+    def hist_flush(force=False):
+        """بيسجّل التغييرات فوراً أثناء اللفّة (كل ~5 ثواني أو 8 صفحات) من غير ما يستنى اللفّة تخلص."""
+        with hist_lock:
+            if not hist_buf or not (force or len(hist_buf) >= 8 or time.time() - hist_last[0] >= 5):
+                return
+            items = list(hist_buf)
+            del hist_buf[:]
+            hist_last[0] = time.time()
+        try:
+            tt_record_history(items, L, only_changes=True)
+        except Exception as e_:
+            L(f"⚠️ تعذّر تسجيل التغييرات: {str(e_)[:120]}")
+
+    def on_batch(got):
+        with hist_lock:
+            for sku_, v_ in got.items():
+                row_ = v_[1]
+                if row_.get("الحالة") not in FAILED_STATUSES:
+                    hist_buf.append((sku_, "تبعنا" if kind_of.get(sku_) == "our" else "منافس", row_))
+        hist_flush()
+
     fetched = {}
-    try:
-        L("🌐 فتح المتصفح...")
-        driver = start_driver(headless)
-        fetcher = Fetcher(driver, market, headless, log, stop)
-        fetcher.open_home()
-        L(f"🚀 بدء السحب: {len(skus)} صفحة")
-        fetched = fetch_all(fetcher, skus, market, our_set, conc, delay, log, stop, progress)
-        driver = fetcher.driver
-    except Exception as e:
-        L(f"❌ خطأ عام: {e}")
-    finally:
-        close_driver(driver)
+    fetcher = None
+    aborted = ""
+    keep = bool(settings.get("keep_open"))
+    workers = max(1, min(3, int(settings.get("workers", 1) or 1)))
+    par_done = False
+    if workers > 1 and len(skus) >= workers * 4:
+        L(f"🧵 {workers} متصفحات شغّالين مع بعض" + (" (مخفية)" if headless else ""))
+        try:
+            fetched, aborts_ = _fetch_parallel(skus, workers, market, our_set, conc, delay, headless, keep, log, stop, progress, on_batch)
+        except Exception as e:
+            fetched, aborts_ = {}, [str(e)[:120]]
+        if fetched and not stop():
+            par_done = True
+            if aborts_:
+                L("⚠️ بعض المتصفحات وقفت: " + " | ".join(aborts_)[:200])
+        elif aborts_ and not stop():
+            L("⚠️ التوازي ما نفعش — بجرّب متصفح واحد: " + " | ".join(aborts_)[:200])
+            fetched = {}
+        else:
+            par_done = bool(fetched)
+    for attempt_headless in ([] if par_done else ([headless, False] if headless else [False])):
+        driver = None
+        fetched = {}
+        try:
+            if keep and _DRV.get("driver") is not None and _DRV.get("headless") == attempt_headless:
+                try:
+                    _DRV["driver"].title                       # لسه حي؟
+                    driver = _DRV["driver"]
+                    L("♻️ بستخدم نفس المتصفح المفتوح")
+                except Exception:
+                    tt_close_browser()
+                    driver = None
+            if driver is None:
+                L("🌐 فتح المتصفح" + (" (مخفي)" if attempt_headless else " (ظاهر)") + "...")
+                driver = start_driver(attempt_headless)
+            fetcher = Fetcher(driver, market, attempt_headless, log, stop)
+            fetcher.open_home()
+            L(f"🚀 بدء السحب: {len(skus)} صفحة")
+            fetched = fetch_all(fetcher, skus, market, our_set, conc, delay, log, stop, progress, on_batch)
+            driver = fetcher.driver
+        except Exception as e:
+            L(f"❌ خطأ عام: {e}")
+            if driver is not None and driver is _DRV.get("driver"):
+                tt_close_browser()
+                driver = None
+        finally:
+            ab = getattr(fetcher, "aborted", "") if fetcher else ""
+            if keep and driver is not None and not ab:
+                _DRV["driver"], _DRV["headless"] = driver, attempt_headless
+            else:
+                if driver is not None and driver is _DRV.get("driver"):
+                    _DRV["driver"] = None
+                close_driver(driver)
+        aborted = getattr(fetcher, "aborted", "") if fetcher else ""
+        if aborted and attempt_headless and not stop():
+            L("🔁 المتصفح المخفي ما نفعش — بجرّب بمتصفح ظاهر (هيفتح كروم، سيبه يشتغل)")
+            continue
+        break
     if stop():
         L("⏹ اتوقف")
+    hist_flush(force=True)
 
-    products, offers, comps, comp_products = [], [], [], []
+    products, offers, comps = [], [], []
     our_cache, comp_cache = {}, {}
     for kind, sku in jobs:
         if sku not in fetched:
@@ -17290,42 +18565,42 @@ def do_run(settings, log, stop=None, progress=None):
         _, row, _ = fetched[sku]
         comp_cache[sku] = row
         owners = [o for o, c in pairs if c == sku]
-        comp_products.append({"منافس لـ": " | ".join(owners), **row})
         comps.extend(build_comp_row(o, our_cache.get(o), sku, row) for o in owners)
 
-    ok = sum(1 for r in products + comp_products if r.get("الحالة") not in FAILED_STATUSES)
-    bad = len(products) + len(comp_products) - ok
+    ok = sum(1 for r in products + list(comp_cache.values()) if r.get("الحالة") not in FAILED_STATUSES)
+    bad = len(products) + len(comp_cache) - ok
     L(f"📊 اتسحب {ok} بنجاح • {bad} فشل/مرفوض • {len(comps)} صف مقارنة")
-    if not (products or comps):
-        L("مفيش بيانات اتسحبت عشان تتحفظ")
-        return None
-
-    if settings.get("push") and gs:
-        try:
-            gs_push_results(gs[0], gs[1], products, offers, comps, L)
-            L("☁️ اترفعت النتائج لجوجل شيت")
-        except Exception as e:
-            L(f"❌ فشل رفع النتائج لجوجل شيت: {e}")
-    path = ""
-    if settings.get("xl") and not (settings.get("auto") and settings.get("push")):
-        folder = (settings.get("folder") or "").strip() or RESULTS_DIR
-        name = f"Noon_Tracker_{datetime.now():%Y%m%d_%H%M}.xlsx"
-        fallback = os.path.join(os.path.expanduser("~"), "Documents", "noon_results", name)
-        for target in (os.path.join(folder, name), fallback):
-            try:
-                save_excel(target, products=products, offers=offers, comps=comps,
-                           comp_products=comp_products, wide=(pairs, our_cache, comp_cache))
-                path = target
-                L(f"✅ الإكسيل جاهز: {path}")
-                break
-            except Exception as e:
-                L(f"⚠️ فشل الحفظ في {target}: {e}")
-    return path or True
+    if aborted:
+        return {"ok": ok, "bad": bad, "comps": 0, "error": True, "msg": aborted}
+    if not (products or comps) or ok == 0:
+        L("ℹ️ مفيش بيانات سليمة اتسحبت — ما اتكتبش حاجة على Neon")
+        return {"ok": ok, "bad": bad, "comps": len(comps), "error": ok == 0, "msg": "مفيش بيانات سليمة"}
+    hist_flush(force=True)
+    try:
+        tt_push_results(products, offers, comps, L)
+        L("🐘 اتحفظت النتايج على Neon")
+    except Exception as e:
+        L(f"❌ فشل حفظ النتايج على Neon: {str(e)[:200]}")
+        return {"ok": ok, "bad": bad, "comps": len(comps), "error": True, "msg": "فشل الحفظ على Neon"}
+    return {"ok": ok, "bad": bad, "comps": len(comps), "msg": "", "use_visible": bool(headless and fetcher and not fetcher.headless)}
 
 
 # ============================================================================
 # الواجهة (Tk)
 # ============================================================================
+ALL_GROUPS = "كل الأصناف"
+LAST_FILE = os.path.join(APP_DIR, "noon_tracker_last.json")
+
+
+def _read_any(path):
+    """صفوف من إكسيل أو CSV."""
+    if str(path).lower().endswith(".csv"):
+        import csv as _csv
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            return [list(r) for r in _csv.reader(fh)]
+    return _sheet_rows(path)
+
+
 class App(tk.Frame):
     def __init__(self, root):
         super().__init__(root, bg="#d9d9d9")
@@ -17335,80 +18610,500 @@ class App(tk.Frame):
         self.next_run = None
         self.auto_run = False
         self._last_fixed = ""
-        top = ttk.Frame(self, padding=8)
-        top.pack(fill="x")
+        self.watch = []
 
         self.market = tk.StringVar(value="السعودية")
         self.our = tk.StringVar(value="")
         self.headless = tk.BooleanVar(value=True)
+        self.show = tk.BooleanVar(value=False)
+        self.show.trace_add("write", lambda *x: self.headless.set(not self.show.get()))
         self.conc = tk.IntVar(value=4)
         self.delay = tk.DoubleVar(value=1.0)
-        self.sheet_skus = tk.BooleanVar(value=True)
-        self.push = tk.BooleanVar(value=True)
+        self.push = tk.BooleanVar(value=True)          # للتوافق مع السلسلة (مش بيعمل حاجة — كله Neon)
         self.skip_fresh = tk.BooleanVar(value=True)
         self.fresh_hours = tk.IntVar(value=6)
-        self.xl = tk.BooleanVar(value=False)
-        self.folder = tk.StringVar(value=RESULTS_DIR)
         self.auto = tk.BooleanVar(value=False)
         self.every = tk.IntVar(value=120)
         self.times = tk.StringVar(value="")
+        self.group = tk.StringVar(value=ALL_GROUPS)
+        self.loop = tk.BooleanVar(value=False)
+        self.loop_pause = tk.IntVar(value=30)
+        self.workers = tk.IntVar(value=2)
+        self._loop_job = None
+        self.q = tk.StringVar(value="")
+        self.fgroup = tk.StringVar(value=ALL_GROUPS)
 
-        r = 0
-        ttk.Label(top, text="السوق:").grid(row=r, column=0, sticky="e")
-        ttk.Combobox(top, textvariable=self.market, values=list(MARKETS), state="readonly", width=12).grid(row=r, column=1, sticky="w")
-        ttk.Label(top, text="متاجرنا (أكواد/أسماء بفاصلة):").grid(row=r, column=2, sticky="e", padx=(12, 0))
-        ttk.Entry(top, textvariable=self.our, width=46).grid(row=r, column=3, columnspan=4, sticky="w")
-        r += 1
-        ttk.Label(top, text="توازي (صفحات مع بعض):").grid(row=r, column=0, sticky="e")
-        ttk.Spinbox(top, from_=1, to=8, width=5, textvariable=self.conc).grid(row=r, column=1, sticky="w")
-        ttk.Label(top, text="تهدئة بين الدفعات (ث):").grid(row=r, column=2, sticky="e", padx=(12, 0))
-        ttk.Spinbox(top, from_=0.2, to=10, increment=0.2, width=5, textvariable=self.delay).grid(row=r, column=3, sticky="w")
-        r += 1
-        for v, t in [(self.headless, "تشغيل المتصفح مخفي (headless)"),
-                     (self.sheet_skus, "ضيف اسكيوهات تاب المبيعات (NoonTrack_SKUs)"),
-                     (self.push, "ارفع النتائج لجوجل شيت (NoonTrack_Products / Offers / Comps)")]:
-            ttk.Checkbutton(top, text=t, variable=v).grid(row=r, column=0, columnspan=7, sticky="w")
-            r += 1
-        ttk.Checkbutton(top, text="⏭ تخطّى الاسكيوهات اللي اتحدّثت من أقل من", variable=self.skip_fresh).grid(row=r, column=0, columnspan=3, sticky="w")
-        ttk.Spinbox(top, from_=1, to=168, width=5, textvariable=self.fresh_hours).grid(row=r, column=3, sticky="w")
-        ttk.Label(top, text="ساعة (اللي ليهم منافسين بيتسحبوا دايمًا)").grid(row=r, column=4, columnspan=3, sticky="w")
-        r += 1
-        ttk.Checkbutton(top, text="احفظ ملف إكسيل (التشغيل التلقائي مع الرفع للشيت مابيعملوش)", variable=self.xl).grid(row=r, column=0, columnspan=4, sticky="w")
-        r += 1
-        ttk.Label(top, text="مكان الإكسيل:").grid(row=r, column=0, sticky="e")
-        ttk.Entry(top, textvariable=self.folder, width=55).grid(row=r, column=1, columnspan=5, sticky="w")
-        r += 1
-        self.comp_lbl = ttk.Label(top, text="")
-        self.comp_lbl.grid(row=r, column=0, columnspan=4, sticky="w", pady=(6, 0))
-        ttk.Button(top, text="🔄 اعد القراءة", command=self.refresh_comp).grid(row=r, column=4, padx=3, pady=(6, 0))
-        ttk.Button(top, text="📂 افتح ملف المنافسين", command=self.open_comp).grid(row=r, column=5, padx=3, pady=(6, 0))
-        ttk.Button(top, text="🧩 أداة إدارة المنافسين", command=self.open_qt).grid(row=r, column=6, padx=3, pady=(6, 0))
-        r += 1
-        self.btn = ttk.Button(top, text="▶ شغّل مقارنة المنافسين", command=self.go)
-        self.btn.grid(row=r, column=0, columnspan=2, pady=6, sticky="w")
-        self.stop_btn = ttk.Button(top, text="⏹ إيقاف", command=self.stop)
-        self.stop_btn.grid(row=r, column=2, pady=6, sticky="w")
-        self.prog = ttk.Label(top, text="")
-        self.prog.grid(row=r, column=3, columnspan=4, sticky="w")
-        r += 1
-        ttk.Checkbutton(top, text="⏰ تشغيل تلقائي كل", variable=self.auto, command=self.toggle_auto).grid(row=r, column=0, columnspan=2, sticky="w")
-        ttk.Spinbox(top, from_=10, to=1440, increment=10, width=6, textvariable=self.every).grid(row=r, column=2, sticky="w")
-        ttk.Label(top, text="دقيقة").grid(row=r, column=3, sticky="w")
-        self.next_lbl = ttk.Label(top, text="")
-        self.next_lbl.grid(row=r, column=4, columnspan=3, sticky="w")
-        r += 1
-        ttk.Label(top, text="🕐 مواعيد محددة (HH:MM مفصولة بفاصلة):").grid(row=r, column=0, columnspan=2, sticky="e")
-        ttk.Entry(top, textvariable=self.times, width=34).grid(row=r, column=2, columnspan=4, sticky="w")
-
-        self.out = scrolledtext.ScrolledText(self, font=("Consolas", 10), height=16)
-        self.out.pack(fill="both", expand=True, padx=8, pady=8)
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True)
+        run = ttk.Frame(self.nb, padding=10)
+        lst = ttk.Frame(self.nb, padding=10)
+        self.nb.add(run, text="  ▶ التشغيل  ")
+        self.nb.add(lst, text="  📋 الأصناف والمنافسين  ")
+        res = ttk.Frame(self.nb, padding=10)
+        self.nb.add(res, text="  📊 النتايج  ")
+        self._build_res(res)
+        self.nb.bind("<<NotebookTabChanged>>", lambda e: self.load_results() if self.nb.index("current") == 2 else None)
+        self._build_run(run)
+        self._build_list(lst)
 
         self.load_settings()
-        for v in (self.market, self.our, self.headless, self.conc, self.delay, self.sheet_skus, self.push,
-                  self.skip_fresh, self.fresh_hours, self.xl, self.folder, self.every, self.times):
+        for v in (self.market, self.our, self.headless, self.conc, self.delay, self.skip_fresh,
+                  self.fresh_hours, self.every, self.times, self.group):
             v.trace_add("write", lambda *a: self.save_settings())
-        self.refresh_comp()
+        self._show_last()
+        self.refresh_list()
         self.after(5000, self.tick)
+
+    # ---------- تاب التشغيل ----------
+    def _build_run(self, p):
+        self.status = ttk.Label(p, text="جاهز", font=("Segoe UI", 13, "bold"), anchor="w", justify="left")
+        self.status.pack(fill="x")
+        self.status_sub = ttk.Label(p, text="", anchor="w", justify="left", foreground="#555555")
+        self.status_sub.pack(fill="x", pady=(0, 8))
+
+        bar = ttk.Frame(p)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="اسحب:").pack(side="left")
+        self.grp_cmb = ttk.Combobox(bar, textvariable=self.group, state="readonly", width=24, values=[ALL_GROUPS])
+        self.grp_cmb.pack(side="left", padx=(4, 12))
+        self.btn = ttk.Button(bar, text="▶ ابدأ التحديث", command=self.go)
+        self.btn.pack(side="left")
+        self.stop_btn = ttk.Button(bar, text="⏹ إيقاف", command=self.stop)
+        self.stop_btn.pack(side="left", padx=6)
+        ttk.Button(bar, text="🧹 مسح النتايج القديمة", command=self.clear_results).pack(side="right")
+        ttk.Checkbutton(bar, text="👁 أظهر المتصفح", variable=self.show).pack(side="left", padx=10)
+        ttk.Checkbutton(bar, text="🔁 متواصل (يلف تاني أول ما يخلص)", variable=self.loop, command=self.toggle_loop).pack(side="left", padx=10)
+        self.prog = ttk.Label(bar, text="")
+        self.prog.pack(side="left", padx=10)
+        self.pbar = ttk.Progressbar(p, mode="determinate")
+        self.pbar.pack(fill="x", pady=8)
+
+        self.adv_btn = ttk.Button(p, text="⚙ إعدادات متقدمة ▾", command=self._toggle_adv)
+        self.adv_btn.pack(anchor="w")
+        self.adv = ttk.Frame(p, padding=(4, 6))
+        a = self.adv
+        r = 0
+        ttk.Label(a, text="السوق:").grid(row=r, column=0, sticky="e")
+        ttk.Combobox(a, textvariable=self.market, values=list(MARKETS), state="readonly", width=12).grid(row=r, column=1, sticky="w")
+        ttk.Label(a, text="متاجرنا (أكواد/أسماء بفاصلة — بتتضاف لمتاجر نون المعروفة تلقائياً):").grid(row=r, column=2, sticky="e", padx=(12, 0))
+        ttk.Entry(a, textvariable=self.our, width=36).grid(row=r, column=3, sticky="w")
+        r += 1
+        ttk.Label(a, text="عدد المتصفحات (توازي، 1 إلى 3):").grid(row=r, column=4, sticky="e", padx=(12, 0))
+        ttk.Spinbox(a, from_=1, to=3, width=4, textvariable=self.workers).grid(row=r, column=5, sticky="w")
+        ttk.Label(a, text="توازي (صفحات مع بعض):").grid(row=r, column=0, sticky="e")
+        ttk.Spinbox(a, from_=1, to=8, width=5, textvariable=self.conc).grid(row=r, column=1, sticky="w")
+        ttk.Label(a, text="تهدئة بين الدفعات (ث):").grid(row=r, column=2, sticky="e", padx=(12, 0))
+        ttk.Spinbox(a, from_=0.2, to=10, increment=0.2, width=5, textvariable=self.delay).grid(row=r, column=3, sticky="w")
+        r += 1
+        ttk.Checkbutton(a, text="⏭ تخطّى الأصناف اللي اتحدّثت من أقل من", variable=self.skip_fresh).grid(row=r, column=0, columnspan=3, sticky="w")
+        ttk.Spinbox(a, from_=1, to=168, width=5, textvariable=self.fresh_hours).grid(row=r, column=3, sticky="w")
+        ttk.Label(a, text="ساعة (اللي ليهم منافسين بيتسحبوا دايماً)").grid(row=r, column=4, sticky="w", padx=4)
+        r += 1
+        ttk.Checkbutton(a, text="⏰ تشغيل تلقائي كل", variable=self.auto, command=self.toggle_auto).grid(row=r, column=0, columnspan=2, sticky="w")
+        ttk.Spinbox(a, from_=10, to=1440, increment=10, width=6, textvariable=self.every).grid(row=r, column=2, sticky="w")
+        ttk.Label(a, text="دقيقة").grid(row=r, column=3, sticky="w")
+        self.next_lbl = ttk.Label(a, text="")
+        self.next_lbl.grid(row=r, column=4, sticky="w")
+        r += 1
+        ttk.Label(a, text="🔁 استراحة بين اللفّات في الوضع المتواصل (ثانية):").grid(row=r, column=0, columnspan=2, sticky="e")
+        ttk.Spinbox(a, from_=5, to=3600, increment=5, width=6, textvariable=self.loop_pause).grid(row=r, column=2, sticky="w")
+        r += 1
+        ttk.Label(a, text="🕐 مواعيد محددة (HH:MM مفصولة بفاصلة):").grid(row=r, column=0, columnspan=2, sticky="e")
+        ttk.Entry(a, textvariable=self.times, width=34).grid(row=r, column=2, columnspan=3, sticky="w")
+
+        self.out = scrolledtext.ScrolledText(p, font=("Consolas", 10), height=14)
+        self.out.pack(fill="both", expand=True, pady=(8, 0))
+
+    def _toggle_adv(self):
+        if self.adv.winfo_ismapped():
+            self.adv.pack_forget()
+            self.adv_btn.configure(text="⚙ إعدادات متقدمة ▾")
+        else:
+            self.adv.pack(fill="x", after=self.adv_btn)
+            self.adv_btn.configure(text="⚙ إعدادات متقدمة ▴")
+
+    # ---------- تاب الأصناف ----------
+    def _build_list(self, p):
+        tb = ttk.Frame(p)
+        tb.pack(fill="x")
+        for txt, cmd in (("➕ إضافة صنف", self.dlg_add), ("📋 لصق أصناف", self.dlg_paste),
+                         ("📂 استيراد إكسيل/CSV", self.import_file), ("📦 من المخزون", self.dlg_inventory)):
+            ttk.Button(tb, text=txt, command=cmd).pack(side="left", padx=2)
+        tb2 = ttk.Frame(p)
+        tb2.pack(fill="x", pady=(4, 0))
+        for txt, cmd in (("▶ شغّل المحدد", self.run_selected), ("🗂 تغيير المجموعة", self.dlg_group), ("✏️ المنافسين", self.dlg_comps),
+                         ("🗑 حذف المحدد", self.delete_sel), ("🔄 تحديث", self.refresh_list)):
+            ttk.Button(tb2, text=txt, command=cmd).pack(side="left", padx=2)
+        fl = ttk.Frame(p)
+        fl.pack(fill="x", pady=6)
+        ttk.Label(fl, text="مجموعة:").pack(side="left")
+        self.fg_cmb = ttk.Combobox(fl, textvariable=self.fgroup, state="readonly", width=22, values=[ALL_GROUPS])
+        self.fg_cmb.pack(side="left", padx=(4, 12))
+        self.fg_cmb.bind("<<ComboboxSelected>>", lambda e: self._apply_filter())
+        ttk.Label(fl, text="بحث:").pack(side="left")
+        ttk.Entry(fl, textvariable=self.q, width=28).pack(side="left", padx=4)
+        self.q.trace_add("write", lambda *a: self._apply_filter())
+        self.cnt_lbl = ttk.Label(fl, text="")
+        self.cnt_lbl.pack(side="right")
+        cols = ("sku", "grp", "n", "comps")
+        wrap = ttk.Frame(p)
+        wrap.pack(fill="both", expand=True)
+        self.tv = ttk.Treeview(wrap, columns=cols, show="headings", selectmode="extended")
+        for c, t, w in (("sku", "SKU", 220), ("grp", "المجموعة", 140), ("n", "عدد المنافسين", 90), ("comps", "المنافسين", 420)):
+            self.tv.heading(c, text=t)
+            self.tv.column(c, width=w, anchor="w")
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.tv.yview)
+        self.tv.configure(yscrollcommand=sb.set)
+        self.tv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+    # ---------- تاب النتايج ----------
+    RES_VIEWS = {
+        "مقارنة المنافسين": (TAB_COMPS, ["SKU تبعنا", "اسم منتجنا", "سعرنا", "SKU المنافس", "بائع المنافس", "سعر المنافس",
+                                          "الفرق (المنافس - إحنا)", "أرخص من مين", "الحالة", STAMP_COL]),
+        "سجل التغييرات": ("__changes__", ["الوقت", "SKU", "النوع", "اسم المنتج", "الحقل", "قبل", "بعد", "الفرق", "%", "الاتجاه"]),
+        "منتجاتنا على نون": (TAB_PRODUCTS, ["SKU", "اسم المنتج", "صاحب البوكس", "سعر البوكس", "سعرنا", "إحنا البوكس",
+                                             "أقل سعر", "أقل بائع", "الفرق عن أقل سعر", "عدد البائعين", "الحالة", STAMP_COL]),
+    }
+
+    def _build_res(self, p):
+        self.rview = tk.StringVar(value="مقارنة المنافسين")
+        self.rfilter = tk.StringVar(value="الكل")
+        self.rq = tk.StringVar(value="")
+        self.rrows = []
+        tb = ttk.Frame(p)
+        tb.pack(fill="x")
+        ttk.Label(tb, text="العرض:").pack(side="left")
+        cmb = ttk.Combobox(tb, textvariable=self.rview, values=list(self.RES_VIEWS), state="readonly", width=18)
+        cmb.pack(side="left", padx=4)
+        cmb.bind("<<ComboboxSelected>>", lambda e: self.load_results())
+        ttk.Label(tb, text="  فلتر:").pack(side="left")
+        fc = ttk.Combobox(tb, textvariable=self.rfilter, values=["الكل", "المنافس أرخص", "إحنا أرخص", "نفس السعر"], state="readonly", width=14)
+        fc.pack(side="left", padx=4)
+        fc.bind("<<ComboboxSelected>>", lambda e: self._res_filter())
+        ttk.Label(tb, text="  بحث:").pack(side="left")
+        ttk.Entry(tb, textvariable=self.rq, width=22).pack(side="left", padx=4)
+        self.rq.trace_add("write", lambda *a: self._res_filter())
+        ttk.Button(tb, text="🔄 تحديث", command=self.load_results).pack(side="left", padx=6)
+        ttk.Button(tb, text="📤 تصدير إكسيل", command=self.export_results).pack(side="left")
+        self.rsum = ttk.Label(p, text="اضغط 🔄 تحديث لعرض آخر نتايج على Neon", anchor="w")
+        self.rsum.pack(fill="x", pady=4)
+        wrap = ttk.Frame(p)
+        wrap.pack(fill="both", expand=True)
+        self.rtv = ttk.Treeview(wrap, show="headings", selectmode="extended")
+        sbv = ttk.Scrollbar(wrap, orient="vertical", command=self.rtv.yview)
+        sbh = ttk.Scrollbar(p, orient="horizontal", command=self.rtv.xview)
+        self.rtv.configure(yscrollcommand=sbv.set, xscrollcommand=sbh.set)
+        self.rtv.tag_configure("red", background="#fecaca")
+        self.rtv.tag_configure("green", background="#bbf7d0")
+        self.rtv.tag_configure("up", background="#fed7aa")
+        self.rtv.tag_configure("down", background="#bfdbfe")
+        self.rtv.pack(side="left", fill="both", expand=True)
+        sbv.pack(side="right", fill="y")
+        sbh.pack(fill="x")
+
+    def load_results(self):
+        tab, cols = self.RES_VIEWS[self.rview.get()]
+
+        def get():
+            return tt_read_changes() if tab == "__changes__" else tt_read_tab(tab)
+        self.bg(get, lambda r: self._res_loaded(r, cols), "قراءة النتايج")
+
+    def _res_loaded(self, r, cols):
+        hdr, rows = r
+        self.rcols = [c for c in cols if c in hdr] or list(hdr)[:10]
+        self.rrows = rows
+        self.rtv.configure(columns=self.rcols)
+        for c in self.rcols:
+            self.rtv.heading(c, text=c)
+            self.rtv.column(c, width=170 if "اسم" in c else 110, anchor="w")
+        self._res_filter()
+
+    def _res_filter(self):
+        for i in self.rtv.get_children():
+            self.rtv.delete(i)
+        if not getattr(self, "rcols", None):
+            return
+        f = self.rfilter.get()
+        q = self.rq.get().strip().lower()
+        n = red = green = 0
+        for d in self.rrows:
+            who = d.get("أرخص من مين", "")
+            if f != "الكل" and who != f:
+                continue
+            vals = [d.get(c, "") for c in self.rcols]
+            if q and not any(q in str(v).lower() for v in vals):
+                continue
+            tag = "red" if who == "المنافس أرخص" else ("green" if who == "إحنا أرخص" else "")
+            dr = d.get("الاتجاه", "")
+            if dr:
+                tag = "up" if "زاد" in dr else ("down" if "نقص" in dr else "")
+            red += tag in ("red", "up")
+            green += tag in ("green", "down")
+            self.rtv.insert("", "end", values=vals, tags=(tag,) if tag else ())
+            n += 1
+        last = max((str(d.get(STAMP_COL, "")) for d in self.rrows), default="")
+        self.rsum.configure(text=f"المعروض {n} من {len(self.rrows)}"
+                            + (f" • المنافس أرخص: {red} • إحنا أرخص: {green}" if self.rview.get() == "مقارنة المنافسين" else "")
+                            + (f" • زاد: {red} • نقص: {green}" if self.rview.get() == "سجل التغييرات" else "")
+                            + (f" • آخر تحديث: {last}" if last else ""))
+
+    def export_results(self):
+        if not getattr(self, "rcols", None) or not self.rrows:
+            messagebox.showinfo("", "مفيش نتايج معروضة — اضغط 🔄 تحديث الأول")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[("Excel", "*.xlsx")],
+                                            initialfile=f"Noon_{self.rview.get()}_{datetime.now():%Y%m%d_%H%M}.xlsx")
+        if not path:
+            return
+        try:
+            from openpyxl import Workbook
+            wb = Workbook()
+            ws = wb.active
+            ws.append(self.rcols)
+            for iid in self.rtv.get_children():
+                ws.append(list(self.rtv.item(iid, "values")))
+            wb.save(path)
+            messagebox.showinfo("تم", f"اتحفظ: {path}")
+        except Exception as e:
+            messagebox.showwarning("", f"فشل الحفظ: {e}")
+
+    def bg(self, fn, ok=None, what="العملية"):
+        """شغّل fn (Neon) في خيط، وسلّم النتيجة للواجهة."""
+        def w():
+            try:
+                r = fn()
+            except Exception as e:
+                msg = str(e)[:300]
+                self.after(0, lambda: messagebox.showwarning("Neon", f"{what} فشلت:\n{msg}"))
+                return
+            if ok:
+                self.after(0, lambda: ok(r))
+        threading.Thread(target=w, daemon=True).start()
+
+    def refresh_list(self):
+        self.bg(tt_load, self._fill_list, "قراءة الأصناف")
+
+    def _fill_list(self, rows):
+        self.watch = rows
+        groups = sorted({w["grp"] for w in rows if w["grp"]})
+        vals = [ALL_GROUPS] + groups
+        self.grp_cmb.configure(values=vals)
+        self.fg_cmb.configure(values=vals)
+        if self.group.get() not in vals:
+            self.group.set(ALL_GROUPS)
+        if self.fgroup.get() not in vals:
+            self.fgroup.set(ALL_GROUPS)
+        self._apply_filter()
+        self._show_counts()
+
+    def _show_counts(self):
+        nc = len({c for w in self.watch for c in w["comps"]})
+        ng = len({w["grp"] for w in self.watch if w["grp"]})
+        if not self.running and not getattr(self, "_last_shown", False):
+            pass
+        self.status_sub.configure(text=f"الأصناف المراقبة: {len(self.watch)} • منافسين: {nc} • مجموعات: {ng}")
+
+    def _apply_filter(self):
+        g = self.fgroup.get()
+        q = self.q.get().strip().lower()
+        for i in self.tv.get_children():
+            self.tv.delete(i)
+        shown = 0
+        for w in self.watch:
+            if g != ALL_GROUPS and w["grp"] != g:
+                continue
+            if q and q not in w["sku"].lower() and q not in w["grp"].lower() and not any(q in c.lower() for c in w["comps"]):
+                continue
+            self.tv.insert("", "end", iid=w["sku"], values=(w["sku"], w["grp"], len(w["comps"]), " | ".join(w["comps"])))
+            shown += 1
+        self.cnt_lbl.configure(text=f"المعروض: {shown} من {len(self.watch)}")
+
+    def _selected(self):
+        return list(self.tv.selection())
+
+    def _groups(self):
+        return sorted({w["grp"] for w in self.watch if w["grp"]})
+
+    def _dlg(self, title, w=520, h=360):
+        d = tk.Toplevel(self)
+        d.title(title)
+        d.geometry(f"{w}x{h}")
+        d.transient(self.winfo_toplevel())
+        try:
+            d.grab_set()
+        except Exception:
+            pass
+        return d
+
+    def _added(self, r):
+        a, u = r
+        messagebox.showinfo("تم", f"اتضاف {a} صنف جديد • اتحدّث {u}")
+        self.refresh_list()
+
+    def dlg_add(self):
+        d = self._dlg("➕ إضافة صنف", 520, 230)
+        sku, grp, comps = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        for i, (lbl, var) in enumerate((("SKU (أو رابط):", sku), ("المجموعة:", grp), ("منافسين (اسكيو/رابط، بفاصلة أو مسافة):", comps))):
+            ttk.Label(d, text=lbl).grid(row=i, column=0, sticky="e", padx=8, pady=8)
+            if lbl.startswith("المجموعة"):
+                ttk.Combobox(d, textvariable=var, values=self._groups(), width=40).grid(row=i, column=1, padx=8)
+            else:
+                ttk.Entry(d, textvariable=var, width=43).grid(row=i, column=1, padx=8)
+
+        def save():
+            s = tt_norm(sku.get())
+            if not s:
+                messagebox.showwarning("", "اكتب الـ SKU", parent=d)
+                return
+            rows = [{"sku": s, "grp": grp.get().strip(), "comps": tt_split_list(comps.get())}]
+            d.destroy()
+            self.bg(lambda: tt_add_many(rows), self._added, "الإضافة")
+        ttk.Button(d, text="💾 حفظ", command=save).grid(row=3, column=1, sticky="w", padx=8, pady=10)
+
+    def dlg_paste(self):
+        d = self._dlg("📋 لصق أصناف", 640, 470)
+        ttk.Label(d, text="الصق من إكسيل أو اكتب: سطر لكل صنف.\n"
+                          "• اسكيو بس (أو أكتر في السطر) → بتتحط في المجموعة اللي تحت.\n"
+                          "• أو من إكسيل (3 أعمدة): اسكيو ⇥ مجموعة ⇥ منافسين (بفاصلة).",
+                  justify="left").pack(anchor="w", padx=8, pady=6)
+        txt = scrolledtext.ScrolledText(d, height=14, font=("Consolas", 10))
+        txt.pack(fill="both", expand=True, padx=8)
+        fr = ttk.Frame(d)
+        fr.pack(fill="x", padx=8, pady=8)
+        ttk.Label(fr, text="المجموعة الافتراضية:").pack(side="left")
+        grp = tk.StringVar()
+        ttk.Combobox(fr, textvariable=grp, values=self._groups(), width=26).pack(side="left", padx=6)
+
+        def save():
+            rows = tt_parse_text(txt.get("1.0", "end"), grp.get().strip())
+            if not rows:
+                messagebox.showwarning("", "مفيش أصناف مفهومة في النص", parent=d)
+                return
+            d.destroy()
+            self.bg(lambda: tt_add_many(rows), self._added, "الإضافة")
+        ttk.Button(fr, text="💾 ضيف", command=save).pack(side="right")
+
+    def import_file(self):
+        path = filedialog.askopenfilename(title="ملف أصناف (إكسيل أو CSV)", filetypes=[("Excel/CSV", "*.xlsx *.csv"), ("All", "*.*")])
+        if not path:
+            return
+        grp = simpledialog.askstring("المجموعة", "مجموعة لأي صنف من غير مجموعة في الملف (اختياري):", parent=self) or ""
+        try:
+            rows = tt_rows_to_watch(_read_any(path), grp.strip())
+        except Exception as e:
+            messagebox.showwarning("", f"تعذّرت قراءة الملف:\n{e}")
+            return
+        if not rows:
+            messagebox.showwarning("", "ما لقيتش أصناف في الملف")
+            return
+        self.bg(lambda: tt_add_many(rows), self._added, "الاستيراد")
+
+    def dlg_inventory(self):
+        d = self._dlg("📦 إضافة من المخزون", 720, 560)
+        info = ttk.Label(d, text="⏳ جاري تحميل المخزون من Neon…")
+        info.pack(anchor="w", padx=8, pady=6)
+        fr = ttk.Frame(d)
+        fr.pack(fill="x", padx=8)
+        ttk.Label(fr, text="بحث:").pack(side="left")
+        q = tk.StringVar()
+        ttk.Entry(fr, textvariable=q, width=30).pack(side="left", padx=6)
+        lb = tk.Listbox(d, selectmode="extended", font=("Consolas", 10))
+        lb.pack(fill="both", expand=True, padx=8, pady=6)
+        items = []
+        shown = []
+
+        def refill(*_):
+            lb.delete(0, "end")
+            shown.clear()
+            t = q.get().strip().lower()
+            for it in items:
+                if t and t not in it["sku"].lower() and t not in it["name"].lower():
+                    continue
+                shown.append(it)
+                lb.insert("end", f"{it['sku']}   {it['name'][:70]}")
+            info.configure(text=f"المخزون: {len(items)} صنف • المعروض: {len(shown)}")
+        q.trace_add("write", refill)
+        fr2 = ttk.Frame(d)
+        fr2.pack(fill="x", padx=8, pady=8)
+        ttk.Button(fr2, text="تحديد كل المعروض", command=lambda: lb.select_set(0, "end")).pack(side="left")
+        ttk.Label(fr2, text="   المجموعة:").pack(side="left")
+        grp = tk.StringVar()
+        ttk.Combobox(fr2, textvariable=grp, values=self._groups(), width=22).pack(side="left", padx=4)
+
+        def add():
+            sel = [shown[i] for i in lb.curselection()]
+            if not sel:
+                messagebox.showwarning("", "حدّد أصناف الأول", parent=d)
+                return
+            rows = [{"sku": it["sku"], "grp": grp.get().strip(), "comps": []} for it in sel]
+            d.destroy()
+            self.bg(lambda: tt_add_many(rows), self._added, "الإضافة")
+        ttk.Button(fr2, text="➕ ضيف المحدد", command=add).pack(side="right")
+
+        def loaded(r):
+            items.extend(r)
+            refill()
+        self.bg(tt_inventory, loaded, "تحميل المخزون")
+
+    def dlg_group(self):
+        sel = self._selected()
+        if not sel:
+            messagebox.showinfo("", "حدّد صنف أو أكتر الأول")
+            return
+        d = self._dlg(f"🗂 المجموعة ({len(sel)} صنف)", 420, 140)
+        grp = tk.StringVar()
+        ttk.Label(d, text="المجموعة (فاضي = من غير مجموعة):").pack(anchor="w", padx=8, pady=8)
+        ttk.Combobox(d, textvariable=grp, values=self._groups(), width=36).pack(padx=8)
+
+        def save():
+            g = grp.get().strip()
+            d.destroy()
+            self.bg(lambda: tt_set_group(sel, g), lambda r: self.refresh_list(), "تغيير المجموعة")
+        ttk.Button(d, text="💾 حفظ", command=save).pack(pady=10)
+
+    def dlg_comps(self):
+        sel = self._selected()
+        if len(sel) != 1:
+            messagebox.showinfo("", "حدّد صنف واحد بس عشان تعدّل منافسينه")
+            return
+        sku = sel[0]
+        cur = next((w["comps"] for w in self.watch if w["sku"] == sku), [])
+        d = self._dlg(f"✏️ منافسين {sku}", 520, 340)
+        ttk.Label(d, text="منافس في كل سطر (اسكيو أو رابط صفحة المنتج في نون):").pack(anchor="w", padx=8, pady=6)
+        txt = scrolledtext.ScrolledText(d, height=10, font=("Consolas", 10))
+        txt.pack(fill="both", expand=True, padx=8)
+        txt.insert("1.0", "\n".join(cur))
+
+        def save():
+            comps = tt_split_list(txt.get("1.0", "end"))
+            d.destroy()
+            self.bg(lambda: tt_set_comps(sku, comps), lambda r: self.refresh_list(), "حفظ المنافسين")
+        ttk.Button(d, text="💾 حفظ", command=save).pack(pady=8)
+
+    def delete_sel(self):
+        sel = self._selected()
+        if not sel:
+            messagebox.showinfo("", "حدّد صنف أو أكتر الأول")
+            return
+        if not messagebox.askyesno("تأكيد", f"تمسح {len(sel)} صنف من القايمة؟\n(النتايج القديمة بتاعتهم في Neon بتفضل زي ما هي)"):
+            return
+        self.bg(lambda: tt_delete(sel), lambda r: self.refresh_list(), "الحذف")
+
+    # ---------- الحالة ----------
+    def set_status(self, text, color="#1f2937"):
+        self.after(0, lambda: self.status.configure(text=text, foreground=color))
+
+    def _show_last(self):
+        try:
+            d = json.load(open(LAST_FILE, encoding="utf-8"))
+        except Exception:
+            return
+        t = d.get("at", "")
+        if d.get("error"):
+            self.set_status(f"⚠️ آخر تشغيل {t}: {d.get('msg') or 'فشل'}", "#b91c1c")
+        else:
+            self.set_status(f"✅ آخر تحديث {t}: اتسحب {d.get('ok', 0)} • فشل {d.get('bad', 0)} • {d.get('comps', 0)} مقارنة", "#15803d")
 
     # ---------- مساعدات ----------
     def note(self, m):
@@ -17425,43 +19120,15 @@ class App(tk.Frame):
         except Exception:
             pass
 
-    def refresh_comp(self):
-        n = len(load_mapping())
-        if os.path.exists(COMP_FILE):
-            self.comp_lbl.configure(text=f"📒 ملف المنافسين: {n} ربط ({os.path.basename(COMP_FILE)})")
-        else:
-            self.comp_lbl.configure(text="📒 مفيش ملف منافسين — هتتسحب اسكيوهات تاب المبيعات بس (أو استخدم أداة الإدارة)")
-
-    def open_comp(self):
-        try:
-            if os.path.exists(COMP_FILE):
-                os.startfile(COMP_FILE)
-            else:
-                messagebox.showinfo("", f"الملف مش موجود:\n{COMP_FILE}\nاعمله من أداة إدارة المنافسين.")
-        except Exception as e:
-            messagebox.showwarning("", str(e))
-
-    def open_qt(self):
-        script = os.path.join(APP_DIR, "noon_tracker.py")
-        if not os.path.exists(script):
-            messagebox.showinfo("", f"حط noon_tracker.py جنب البرنامج:\n{APP_DIR}")
-            return
-        try:
-            exe = "py" if os.name == "nt" else "python3"
-            subprocess.Popen([exe, script], cwd=APP_DIR)
-        except Exception as e:
-            messagebox.showwarning("", f"تعذّر التشغيل: {e}")
-
     # ---------- الإعدادات ----------
-    _NAMES = ("market", "our", "headless", "conc", "delay", "sheet_skus", "push", "skip_fresh",
-              "fresh_hours", "xl", "folder", "every", "times", "auto")
+    _NAMES = ("market", "our", "conc", "delay", "skip_fresh", "fresh_hours", "every", "times", "auto", "group", "loop", "loop_pause", "workers")
 
     def load_settings(self):
         d = {}
         try:
             d = json.load(open(SETTINGS_FILE, encoding="utf-8"))
         except Exception:
-            try:                                  # أول مرة: ناخد متاجرنا والسوق من أداة الـ Qt
+            try:                                  # أول مرة: ناخد متاجرنا والسوق من أداة الـ Qt القديمة (لو موجودة)
                 q = json.load(open(QT_SETTINGS_FILE, encoding="utf-8"))
                 d = {"our": q.get("our_stores", ""), "market": q.get("market", "السعودية")}
             except Exception:
@@ -17477,6 +19144,9 @@ class App(tk.Frame):
         if self.auto.get():
             self.next_run = time.time() + 60
             self.note("⏰ التشغيل التلقائي مفعّل (من آخر مرة) — أول تشغيل بعد دقيقة")
+        if self.loop.get():
+            self.note("🔁 الوضع المتواصل مفعّل (من آخر مرة) — أول لفّة بعد دقيقة")
+            self.after(60000, self._loop_kick)
 
     def settings_dict(self):
         d = {}
@@ -17536,52 +19206,127 @@ class App(tk.Frame):
             pass
         self.after(15000, self.tick)
 
+    def toggle_loop(self):
+        if self.loop.get():
+            self.note("🔁 الوضع المتواصل: هيلف تاني أول ما يخلص" + (" (بدأ دلوقتي)" if not self.running else ""))
+            self.save_settings()
+            if not self.running:
+                self._loop_kick()
+        else:
+            self.note("🔁 الوضع المتواصل اتقفل — هيخلّص اللفّة الحالية ويقف")
+            self.save_settings()
+            threading.Thread(target=self._close_if_idle, daemon=True).start()
+
+    def _close_if_idle(self):
+        for _ in range(600):
+            if not self.running:
+                break
+            time.sleep(1)
+        if not self.loop.get() and not self.running:
+            tt_close_browser()
+
+    def _loop_kick(self):
+        if self.loop.get() and not self.running:
+            self.go(auto=True)
+
     def shutdown(self):
         self.auto.set(False)
+        self.loop.set(False)
         self._stop = True
+        threading.Thread(target=tt_close_browser, daemon=True).start()
 
     def stop(self):
+        if self.loop.get():
+            self.loop.set(False)
+            self.note("🔁 الوضع المتواصل اتقفل")
         if self.running:
             self._stop = True
             self.note("⏹ طلب إيقاف — هيقف بعد الدفعة الحالية")
 
     def _progress(self, d, t):
-        self.after(0, lambda: self.prog.configure(text=f"{d}/{t}"))
+        def f():
+            self.prog.configure(text=f"{d}/{t}")
+            self.pbar.configure(maximum=max(1, t), value=d)
+        self.after(0, f)
+
+    def clear_results(self):
+        if self.running:
+            messagebox.showinfo("", "استنى لحد ما التحديث الشغّال يخلص")
+            return
+        if not messagebox.askyesno("تأكيد", "تمسح كل نتايج المنافسين القديمة من Neon؟\n(قايمة الأصناف والمنافسين بتفضل زي ما هي، والنتايج هتتبني من جديد في أول تحديث)"):
+            return
+        self.bg(tt_clear_results, lambda n: messagebox.showinfo("تم", f"اتمسح {n} جدول نتايج"), "المسح")
+
+    def run_selected(self):
+        sel = self._selected()
+        if not sel:
+            messagebox.showinfo("", "حدّد صنف أو أكتر من الجدول الأول (Ctrl أو Shift للتحديد المتعدد)")
+            return
+        if self.running:
+            messagebox.showinfo("", "فيه تحديث شغّال دلوقتي")
+            return
+        self._only = sel
+        self.nb.select(0)
+        self.go()
 
     def go(self, auto=False):
         if self.running:
             return
-        self.refresh_comp()
-        if not auto and not self.sheet_skus.get() and not load_mapping():
-            messagebox.showwarning("", "مفيش منافسين ولا اسكيوهات تاب المبيعات — فعّل واحد منهم.")
-            return
+        if auto:
+            self._only = None
         self.auto_run = auto
         self._stop = False
         self.save_settings()
         self.running = True
         self.btn.state(["disabled"])
+        self.set_status("⏳ شغّال… بيسحب صفحات نون", "#92400e")
         threading.Thread(target=self.job, daemon=True).start()
 
     def job(self):
+        res = None
         try:
             t0 = time.time()
             s = self.settings_dict()
+            s["group"] = "" if s.get("group") in (ALL_GROUPS, None) else s["group"]
             s["auto"] = self.auto_run
-            do_run(s, self.log, stop=lambda: self._stop, progress=self._progress)
+            s["only"] = getattr(self, "_only", None)
+            s["keep_open"] = bool(self.loop.get())
+            self._only = None
+            res = do_run(s, self.log, stop=lambda: self._stop, progress=self._progress)
             self.note(f"⏱️ خلص في {int(time.time() - t0)} ثانية")
         except Exception as e:
             self.note(f"❌ {type(e).__name__}: {e}")
+            res = {"ok": 0, "bad": 0, "comps": 0, "error": True, "msg": f"{type(e).__name__}: {str(e)[:120]}"}
         finally:
             self.running = False
             if self.auto.get():
                 self.next_run = time.time() + max(10, int(self.every.get())) * 60
             self.after(0, lambda: self.btn.state(["!disabled"]))
+        try:
+            if self.loop.get() and not self._stop:
+                bad = bool(res and res.get("error"))
+                wait = 300 if bad else max(5, int(self.loop_pause.get()))
+                self.note(f"🔁 اللفّة الجاية بعد {wait} ثانية" + (" (استراحة أطول لأن اللفّة فشلت)" if bad else ""))
+                self.after(wait * 1000, self._loop_kick)
+            elif not self.loop.get():
+                threading.Thread(target=tt_close_browser, daemon=True).start()
+        except Exception:
+            pass
+        try:
+            res = res or {"ok": 0, "bad": 0, "comps": 0, "msg": ""}
+            res.pop("use_visible", None)
+            res["at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            json.dump(res, open(LAST_FILE, "w", encoding="utf-8"), ensure_ascii=False)
+            self.after(0, self._show_last)
+            self.after(100, self.load_results)
+        except Exception:
+            pass
+
 
 
 def build_ui(root):
     """بيتنادى من البرنامج الموحد: بيبني الواجهة جوه التاب ويرجّع دالة إيقاف."""
     return App(root).shutdown
-
 '''
 
 
