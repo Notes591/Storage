@@ -12382,13 +12382,26 @@ def _cmp_alerts_body():
     st.markdown("".join(x[2] for x in cards[:lim]), unsafe_allow_html=True)
 
 
-if getattr(st, "fragment", None):
-    _cmp_alerts_body = st.fragment(run_every=20)(_cmp_alerts_body)    # تحديث تلقائي كل 20 ثانية من غير ما الصفحة كلها تتحمّل
 
 
 def render_competitors_page():
     st.subheader("🔎 المنافسين | Competitors")
     st.caption("البيانات من بوت «منافسين نون» في البلات فورم (Neon). الأسعار من صفحات noon.com العامة — سعر البوكس عند المنافس مقابل سعرنا.")
+    r1, r2 = st.columns([1, 4])
+    with r1:
+        _auto = st.toggle("⏱ تحديث تلقائي", value=True, key="cmp_auto")
+    with r2:
+        _secs = st.slider("تحديث الصفحة كل (ثانية)", 10, 300, 30, step=5, key="cmp_secs", disabled=not _auto)
+    _fr = getattr(st, "fragment", None)
+    if _fr:
+        _fr(run_every=(_secs if _auto else None))(_cmp_page_body)()      # الصفحة كلها بتتحدّث لوحدها بدون ما تتقفل الفلاتر
+    else:
+        _cmp_page_body()
+        if _auto:
+            st.caption("⚠️ نسخة Streamlit قديمة — التحديث التلقائي محتاج نسخة 1.37 أو أحدث. اضغط 🔄 يدوياً.")
+
+
+def _cmp_page_body():
     cc1, cc2 = st.columns([1, 6])
     with cc1:
         if st.button("🔄 تحديث", key="cmp_refresh", use_container_width=True):
