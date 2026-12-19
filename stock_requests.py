@@ -12115,14 +12115,18 @@ def _cmp_priority(df):
             continue
         r = g.sort_values("سعر المنافس").iloc[0]
         mine = r.get("سعرنا")
-        cheaper = int((g["أرخص من مين"] == "المنافس أرخص").sum())
+        _ch = g[g["أرخص من مين"] == "المنافس أرخص"].sort_values("سعر المنافس")
+        cheaper = int(len(_ch))
+        _ln = [str(u) for u in _ch.get("الرابط", pd.Series(dtype=object)).tolist() if str(u).startswith("http")]
+        _names = " | ".join(f"{str(x.get('بائع المنافس') or '—')} ({x['سعر المنافس']:g})" for _, x in _ch.iterrows())
         diff = r["سعر المنافس"] - mine if (mine is not None and mine == mine) else None
         out.append({
             "SKU": sku, "المنتج": str(r.get("اسم منتجنا") or "")[:60], "سعرنا": mine,
             "أرخص منافس": r.get("بائع المنافس") or "—", "سعره": r["سعر المنافس"],
             "الفرق": round(diff, 2) if diff is not None else None,
             "الفرق %": round(diff / mine * 100, 1) if (diff is not None and mine) else None,
-            "منافسين أرخص مننا": cheaper, "كل المنافسين": len(g),
+            "منافسين أرخص مننا": cheaper, "المنافسين الأرخص": _names, "رابط 1": (_ln[0] if len(_ln) > 0 else None), "رابط 2": (_ln[1] if len(_ln) > 1 else None), "رابط 3": (_ln[2] if len(_ln) > 2 else None),
+            "كل المنافسين": len(g),
             "الموقف": ("🔴 المنافس أرخص" if (diff is not None and diff < 0) else ("🟢 إحنا أرخص" if (diff is not None and diff > 0) else "⚪ نفس السعر")),
         })
     res = pd.DataFrame(out)
@@ -12200,6 +12204,66 @@ def _cmp_images(df):
             if str(u).startswith("http"):
                 img.setdefault(calc.noon_track_key(k), u)
     return img
+
+
+def _cmp_our_links():
+    """{SKU بدون -1: رابط صفحة منتجنا على noon.com} من NoonTrack_Products."""
+    out = {}
+    try:
+        rows = _nt_pg_tab("NoonTrack_Products")
+        if rows and len(rows) > 1:
+            h = [str(x).strip() for x in rows[0]]
+            if "SKU" in h and "الرابط" in h:
+                i, j = h.index("SKU"), h.index("الرابط")
+                for r in rows[1:]:
+                    if str(r[j]).startswith("http"):
+                        out[calc.noon_track_key(r[i])] = r[j]
+    except Exception:
+        pass
+    return out
+
+
+def _cmp_cheaper_cards(v, df, imgs, links, lim):
+    """كارت لكل صنف: منتجنا + كل المنافسين الأرخص مننا بأسمائهم وأسعارهم وروابطهم."""
+    import html as _h
+    out = []
+    for _, r in v.head(lim).iterrows():
+        sku = r["SKU"]
+        g = df[(df["SKU تبعنا"] == sku) & (df["أرخص من مين"] == "المنافس أرخص")].sort_values("سعر المنافس")
+        if g.empty:
+            continue
+        k = calc.noon_track_key(sku)
+        im = imgs.get(k)
+        our_a = (f'<a href="{_h.escape(links[k])}" target="_blank" style="color:#7dd3fc;">افتح منتجنا ↗</a>' if links.get(k) else "")
+        rows = []
+        for _, c in g.iterrows():
+            u = str(c.get("الرابط") or "")
+            lk = f'<a href="{_h.escape(u)}" target="_blank" style="color:#fca5a5;">افتح ↗</a>' if u.startswith("http") else "—"
+            ci = str(c.get("الصورة") or "")
+            cimg = (f'<img src="{_h.escape(ci)}" style="width:52px;height:52px;object-fit:contain;border-radius:6px;background:#fff;">'
+                    if ci.startswith("http") else '<div style="width:52px;height:52px;border-radius:6px;background:#1e293b;"></div>')
+            rows.append(f'<tr><td style="padding:3px 8px;">{cimg}</td>'
+                        f'<td style="padding:3px 8px;max-width:260px;font-size:12px;color:#cbd5e1;">{_h.escape(str(c.get("اسم منتج المنافس") or "")[:90])}</td>'
+                        f'<td style="padding:3px 8px;"><b>{_h.escape(str(c.get("بائع المنافس") or "—"))}</b></td>'
+                        f'<td style="padding:3px 8px;" dir="ltr">{c["سعر المنافس"]:g}</td>'
+                        f'<td style="padding:3px 8px;" dir="ltr">{c["الفرق (المنافس - إحنا)"]:+g}</td>'
+                        f'<td style="padding:3px 8px;" dir="ltr">{_h.escape(str(c.get("SKU المنافس") or ""))}</td>'
+                        f'<td style="padding:3px 8px;">{lk}</td></tr>')
+        out.append(f"""
+<div dir="rtl" style="background:#0f172a;border:1px solid #334155;border-right:5px solid #ef4444;border-radius:12px;padding:10px 12px;margin:8px 0;color:#e2e8f0;">
+ <div style="display:flex;gap:12px;align-items:center;">
+  {('<img src="%s" style="width:72px;height:72px;object-fit:contain;border-radius:8px;background:#fff;">' % _h.escape(im)) if im else ''}
+  <div style="line-height:1.6;"><b>{_h.escape(str(r.get("المنتج") or "")[:80])}</b>
+   <span style="color:#64748b;" dir="ltr"> ({_h.escape(str(sku))})</span><br>
+   سعرنا: <b><bdi>{r["سعرنا"]:g}</bdi></b> &nbsp; 🔥 مبيع 30 يوم: <b>{int(r.get("مبيع 30 يوم", 0) or 0)}</b> &nbsp; {our_a}</div>
+ </div>
+ <table style="width:100%;margin-top:6px;font-size:13px;border-collapse:collapse;color:#e2e8f0;">
+  <tr style="color:#94a3b8;"><th style="text-align:right;padding:3px 8px;">صورته</th><th style="text-align:right;padding:3px 8px;">منتج المنافس</th><th style="text-align:right;padding:3px 8px;">المنافس</th><th style="text-align:right;padding:3px 8px;">سعره</th>
+   <th style="text-align:right;padding:3px 8px;">الفرق</th><th style="text-align:right;padding:3px 8px;">SKU</th><th style="text-align:right;padding:3px 8px;">الرابط</th></tr>
+  {"".join(rows)}
+ </table>
+</div>""")
+    return "".join(out)
 
 
 def _cmp_ago(ts):
@@ -12380,13 +12444,26 @@ def render_competitors_page():
         if not worst.empty:
             st.markdown("**📉 أكتر 15 صنف المنافس أرخص فيهم (٪ الفرق)**")
             st.bar_chart(worst.set_index("SKU")["الفرق %"], height=260)
+        _lk = _cmp_our_links()
+        v = v.copy()
+        v.insert(2, "رابط منتجنا", v["SKU"].map(lambda k_: _lk.get(calc.noon_track_key(k_))))
         st.dataframe(_cmp_style_rows(v, "الموقف", {"🔴 المنافس أرخص": RED, "🟢 إحنا أرخص": GREEN, "⚪ نفس السعر": GREY}),
                      use_container_width=True, hide_index=True,
                      column_config={"صورة": st.column_config.ImageColumn("صورة", width="small"),
+                                    "رابط منتجنا": st.column_config.LinkColumn("رابط منتجنا", display_text="افتح ↗"),
+                                    "رابط 1": st.column_config.LinkColumn("رابط منافس 1 (الأرخص)", display_text="افتح ↗"),
+                                    "رابط 2": st.column_config.LinkColumn("رابط منافس 2", display_text="افتح ↗"),
+                                    "رابط 3": st.column_config.LinkColumn("رابط منافس 3", display_text="افتح ↗"),
                                     "سعرنا": st.column_config.NumberColumn(format="%.2f"), "سعره": st.column_config.NumberColumn(format="%.2f"),
                                     "الفرق": st.column_config.NumberColumn(format="%.2f"),
                                     "الفرق %": st.column_config.NumberColumn(format="%.1f%%")})
         dl_btn(v, "competitors_priorities", key="cmp_dl_prio")
+        _lim = st.selectbox("🔗 كروت المنافسين الأرخص (بكل الأسماء والروابط)", [10, 30, 100], key="cmp_prio_cards")
+        _cheap = v[v["منافسين أرخص مننا"] > 0]
+        if _cheap.empty:
+            st.success("✅ مفيش منافس أرخص مننا في المعروض")
+        else:
+            st.markdown(_cmp_cheaper_cards(_cheap, df, _im, _lk, _lim), unsafe_allow_html=True)
 
     elif view == "⚔️ كل المقارنات":
         f1, f2 = st.columns([2, 3])
