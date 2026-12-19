@@ -17153,6 +17153,8 @@ def to_num(v):
     except Exception:
         return None
 
+_PRICE_DUMP = []
+
 def final_price(offer):
     sale = to_num(offer.get("sale_price"))
     return sale if sale else to_num(offer.get("price"))
@@ -17233,6 +17235,13 @@ def parse_product(sku_in, data, our_set, market_path):
     if buybox:
         fp = final_price(buybox)
         before = to_num(buybox.get("price"))
+        try:
+            if len(_PRICE_DUMP) < 4:
+                _PRICE_DUMP.append({"sku": sku_cfg, "buybox": buybox, "product_keys": sorted(product.keys()), "rating_fields": {k: v for k, v in product.items() if any(w in k.lower() for w in ("rating", "review", "star", "histogram", "distribution"))}})
+                with open("noon_tracker_price_dump.json", "w", encoding="utf-8") as _f:
+                    json.dump(_PRICE_DUMP, _f, ensure_ascii=False, indent=1, default=str)
+        except Exception:
+            pass
         row.update({
             "صاحب البوكس": buybox.get("store_name") or "",
             "كود صاحب البوكس": buybox.get("partner_code") or "",
@@ -18429,8 +18438,8 @@ def do_run(settings, log, stop=None, progress=None):
     if only:
         watch = [w for w in watch if w["sku"] in only]
     if not watch:
-        L("ℹ️ مفيش أصناف في القايمة" + (f" (مجموعة «{grp}»)" if grp else "") + " — ضيف أصناف من تاب «الأصناف والمنافسين»")
-        return {"ok": 0, "bad": 0, "comps": 0, "error": True, "msg": "مفيش أصناف في القايمة"}
+        L("ℹ️ لا توجد أصناف في القائمة" + (f" (مجموعة «{grp}»)" if grp else "") + " — ضيف أصناف من تاب «الأصناف والمنافسين»")
+        return {"ok": 0, "bad": 0, "comps": 0, "error": True, "msg": "لا توجد أصناف في القائمة"}
     ours = [w["sku"] for w in watch]
     pairs = [(w["sku"], c) for w in watch for c in w["comps"] if c != w["sku"]]
     comp_skus = []
@@ -18449,14 +18458,14 @@ def do_run(settings, log, stop=None, progress=None):
             protected = {o for o, _ in pairs} | set(comp_skus)       # اللي ليهم منافسين لازم يتسحبوا عشان المقارنة
             keep = [s for s in ours if not (s in fresh and s not in protected)]
             if len(ours) - len(keep):
-                L(f"⏭ اتخطّيت {len(ours) - len(keep)} صنف اتحدّثوا من أقل من {hours:g} ساعة")
+                L(f"⏭ تم تخطّي {len(ours) - len(keep)} صنف حُدّثت منذ أقل من {hours:g} ساعة")
             ours = keep
         except Exception as e:
-            L(f"⚠️ تعذّر فحص «اتحدّث قريب» من Neon: {str(e)[:120]} — هسحب الكل")
+            L(f"⚠️ تعذّر فحص «حُدّث مؤخراً» من Neon: {str(e)[:120]} — سيتم سحب الكل")
 
     jobs = [("our", s) for s in ours] + [("comp", s) for s in comp_skus]
     if not jobs:
-        L("✅ كل الأصناف اتحدّثت من وقت قريب — مفيش حاجة تتسحب")
+        L("✅ كل الأصناف حُدّثت مؤخراً — لا يوجد ما يُسحب")
         return {"ok": 0, "bad": 0, "comps": 0, "msg": "كله محدّث"}
     skus = [s for _, s in jobs]
     kind_of = {}
@@ -18573,14 +18582,14 @@ def do_run(settings, log, stop=None, progress=None):
     if aborted:
         return {"ok": ok, "bad": bad, "comps": 0, "error": True, "msg": aborted}
     if not (products or comps) or ok == 0:
-        L("ℹ️ مفيش بيانات سليمة اتسحبت — ما اتكتبش حاجة على Neon")
-        return {"ok": ok, "bad": bad, "comps": len(comps), "error": ok == 0, "msg": "مفيش بيانات سليمة"}
+        L("ℹ️ لم يتم سحب بيانات سليمة — لم تتم الكتابة على Neon")
+        return {"ok": ok, "bad": bad, "comps": len(comps), "error": ok == 0, "msg": "لا توجد بيانات سليمة"}
     hist_flush(force=True)
     try:
         tt_push_results(products, offers, comps, L)
-        L("🐘 اتحفظت النتايج على Neon")
+        L("🐘 تم حفظ النتائج على Neon")
     except Exception as e:
-        L(f"❌ فشل حفظ النتايج على Neon: {str(e)[:200]}")
+        L(f"❌ فشل حفظ النتائج على Neon: {str(e)[:200]}")
         return {"ok": ok, "bad": bad, "comps": len(comps), "error": True, "msg": "فشل الحفظ على Neon"}
     return {"ok": ok, "bad": bad, "comps": len(comps), "msg": "", "use_visible": bool(headless and fetcher and not fetcher.headless)}
 
@@ -18640,7 +18649,7 @@ class App(tk.Frame):
         self.nb.add(run, text="  ▶ التشغيل  ")
         self.nb.add(lst, text="  📋 الأصناف والمنافسين  ")
         res = ttk.Frame(self.nb, padding=10)
-        self.nb.add(res, text="  📊 النتايج  ")
+        self.nb.add(res, text="  📊 النتائج  ")
         self._build_res(res)
         self.nb.bind("<<NotebookTabChanged>>", lambda e: self.load_results() if self.nb.index("current") == 2 else None)
         self._build_run(run)
@@ -18670,7 +18679,7 @@ class App(tk.Frame):
         self.btn.pack(side="left")
         self.stop_btn = ttk.Button(bar, text="⏹ إيقاف", command=self.stop)
         self.stop_btn.pack(side="left", padx=6)
-        ttk.Button(bar, text="🧹 مسح النتايج القديمة", command=self.clear_results).pack(side="right")
+        ttk.Button(bar, text="🧹 مسح النتائج القديمة", command=self.clear_results).pack(side="right")
         ttk.Checkbutton(bar, text="👁 أظهر المتصفح", variable=self.show).pack(side="left", padx=10)
         ttk.Checkbutton(bar, text="🔁 متواصل (يلف تاني أول ما يخلص)", variable=self.loop, command=self.toggle_loop).pack(side="left", padx=10)
         self.prog = ttk.Label(bar, text="")
@@ -18695,7 +18704,7 @@ class App(tk.Frame):
         ttk.Label(a, text="تهدئة بين الدفعات (ث):").grid(row=r, column=2, sticky="e", padx=(12, 0))
         ttk.Spinbox(a, from_=0.2, to=10, increment=0.2, width=5, textvariable=self.delay).grid(row=r, column=3, sticky="w")
         r += 1
-        ttk.Checkbutton(a, text="⏭ تخطّى الأصناف اللي اتحدّثت من أقل من", variable=self.skip_fresh).grid(row=r, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(a, text="⏭ تخطّي الأصناف التي حُدّثت منذ أقل من", variable=self.skip_fresh).grid(row=r, column=0, columnspan=3, sticky="w")
         ttk.Spinbox(a, from_=1, to=168, width=5, textvariable=self.fresh_hours).grid(row=r, column=3, sticky="w")
         ttk.Label(a, text="ساعة (اللي ليهم منافسين بيتسحبوا دايماً)").grid(row=r, column=4, sticky="w", padx=4)
         r += 1
@@ -18757,7 +18766,7 @@ class App(tk.Frame):
         self.tv.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
-    # ---------- تاب النتايج ----------
+    # ---------- تاب النتائج ----------
     RES_VIEWS = {
         "مقارنة المنافسين": (TAB_COMPS, ["SKU تبعنا", "اسم منتجنا", "سعرنا", "SKU المنافس", "بائع المنافس", "سعر المنافس",
                                           "الفرق (المنافس - إحنا)", "أرخص من مين", "الحالة", STAMP_COL]),
@@ -18786,7 +18795,7 @@ class App(tk.Frame):
         self.rq.trace_add("write", lambda *a: self._res_filter())
         ttk.Button(tb, text="🔄 تحديث", command=self.load_results).pack(side="left", padx=6)
         ttk.Button(tb, text="📤 تصدير إكسيل", command=self.export_results).pack(side="left")
-        self.rsum = ttk.Label(p, text="اضغط 🔄 تحديث لعرض آخر نتايج على Neon", anchor="w")
+        self.rsum = ttk.Label(p, text="اضغط 🔄 تحديث لعرض آخر النتائج من Neon", anchor="w")
         self.rsum.pack(fill="x", pady=4)
         wrap = ttk.Frame(p)
         wrap.pack(fill="both", expand=True)
@@ -18807,7 +18816,7 @@ class App(tk.Frame):
 
         def get():
             return tt_read_changes() if tab == "__changes__" else tt_read_tab(tab)
-        self.bg(get, lambda r: self._res_loaded(r, cols), "قراءة النتايج")
+        self.bg(get, lambda r: self._res_loaded(r, cols), "قراءة النتائج")
 
     def _res_loaded(self, r, cols):
         hdr, rows = r
@@ -18844,13 +18853,13 @@ class App(tk.Frame):
             n += 1
         last = max((str(d.get(STAMP_COL, "")) for d in self.rrows), default="")
         self.rsum.configure(text=f"المعروض {n} من {len(self.rrows)}"
-                            + (f" • المنافس أرخص: {red} • إحنا أرخص: {green}" if self.rview.get() == "مقارنة المنافسين" else "")
+                            + (f" • المنافس أقل سعراً: {red} • سعرنا أقل: {green}" if self.rview.get() == "مقارنة المنافسين" else "")
                             + (f" • زاد: {red} • نقص: {green}" if self.rview.get() == "سجل التغييرات" else "")
                             + (f" • آخر تحديث: {last}" if last else ""))
 
     def export_results(self):
         if not getattr(self, "rcols", None) or not self.rrows:
-            messagebox.showinfo("", "مفيش نتايج معروضة — اضغط 🔄 تحديث الأول")
+            messagebox.showinfo("", "لا توجد نتائج معروضة — اضغط 🔄 تحديث أولاً")
             return
         path = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[("Excel", "*.xlsx")],
                                             initialfile=f"Noon_{self.rview.get()}_{datetime.now():%Y%m%d_%H%M}.xlsx")
@@ -18938,7 +18947,7 @@ class App(tk.Frame):
 
     def _added(self, r):
         a, u = r
-        messagebox.showinfo("تم", f"اتضاف {a} صنف جديد • اتحدّث {u}")
+        messagebox.showinfo("تم", f"تمت إضافة {a} صنف جديد • تم تحديث {u}")
         self.refresh_list()
 
     def dlg_add(self):
@@ -18978,7 +18987,7 @@ class App(tk.Frame):
         def save():
             rows = tt_parse_text(txt.get("1.0", "end"), grp.get().strip())
             if not rows:
-                messagebox.showwarning("", "مفيش أصناف مفهومة في النص", parent=d)
+                messagebox.showwarning("", "لا توجد أصناف مفهومة في النص", parent=d)
                 return
             d.destroy()
             self.bg(lambda: tt_add_many(rows), self._added, "الإضافة")
@@ -19065,7 +19074,7 @@ class App(tk.Frame):
     def dlg_comps(self):
         sel = self._selected()
         if len(sel) != 1:
-            messagebox.showinfo("", "حدّد صنف واحد بس عشان تعدّل منافسينه")
+            messagebox.showinfo("", "حدّد صنفاً واحداً فقط لتعديل منافسيه")
             return
         sku = sel[0]
         cur = next((w["comps"] for w in self.watch if w["sku"] == sku), [])
@@ -19086,7 +19095,7 @@ class App(tk.Frame):
         if not sel:
             messagebox.showinfo("", "حدّد صنف أو أكتر الأول")
             return
-        if not messagebox.askyesno("تأكيد", f"تمسح {len(sel)} صنف من القايمة؟\n(النتايج القديمة بتاعتهم في Neon بتفضل زي ما هي)"):
+        if not messagebox.askyesno("تأكيد", f"هل تريد حذف {len(sel)} صنف من القائمة؟\n(النتائج القديمة الخاصة بها في Neon بتفضل زي ما هي)"):
             return
         self.bg(lambda: tt_delete(sel), lambda r: self.refresh_list(), "الحذف")
 
@@ -19208,7 +19217,7 @@ class App(tk.Frame):
 
     def toggle_loop(self):
         if self.loop.get():
-            self.note("🔁 الوضع المتواصل: هيلف تاني أول ما يخلص" + (" (بدأ دلوقتي)" if not self.running else ""))
+            self.note("🔁 الوضع المتواصل: سيبدأ لفّة جديدة فور انتهاء الحالية" + (" (بدأ الآن)" if not self.running else ""))
             self.save_settings()
             if not self.running:
                 self._loop_kick()
@@ -19253,9 +19262,9 @@ class App(tk.Frame):
         if self.running:
             messagebox.showinfo("", "استنى لحد ما التحديث الشغّال يخلص")
             return
-        if not messagebox.askyesno("تأكيد", "تمسح كل نتايج المنافسين القديمة من Neon؟\n(قايمة الأصناف والمنافسين بتفضل زي ما هي، والنتايج هتتبني من جديد في أول تحديث)"):
+        if not messagebox.askyesno("تأكيد", "هل تريد حذف كل نتائج المنافسين القديمة من Neon؟\n(قائمة الأصناف والمنافسين بتفضل زي ما هي، والنتايج هتتبني من جديد في أول تحديث)"):
             return
-        self.bg(tt_clear_results, lambda n: messagebox.showinfo("تم", f"اتمسح {n} جدول نتايج"), "المسح")
+        self.bg(tt_clear_results, lambda n: messagebox.showinfo("تم", f"تم حذف {n} جدول نتائج"), "المسح")
 
     def run_selected(self):
         sel = self._selected()
@@ -19263,7 +19272,7 @@ class App(tk.Frame):
             messagebox.showinfo("", "حدّد صنف أو أكتر من الجدول الأول (Ctrl أو Shift للتحديد المتعدد)")
             return
         if self.running:
-            messagebox.showinfo("", "فيه تحديث شغّال دلوقتي")
+            messagebox.showinfo("", "يوجد تحديث قيد التشغيل الآن")
             return
         self._only = sel
         self.nb.select(0)

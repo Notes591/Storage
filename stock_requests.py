@@ -12128,7 +12128,7 @@ def _cmp_priority(df):
             "منافسين أرخص مننا": cheaper, "المنافسين الأرخص": _names, "رابط 1": (_ln[0] if len(_ln) > 0 else None), "رابط 2": (_ln[1] if len(_ln) > 1 else None), "رابط 3": (_ln[2] if len(_ln) > 2 else None),
             "وسيط أسعار المنافسين": round(float(g["سعر المنافس"].median()), 2),
             "كل المنافسين": len(g),
-            "الموقف": ("🔴 المنافس أرخص" if (diff is not None and diff < 0) else ("🟢 إحنا أرخص" if (diff is not None and diff > 0) else "⚪ نفس السعر")),
+            "الموقف": ("🔴 المنافس أقل سعراً" if (diff is not None and diff < 0) else ("🟢 سعرنا أقل" if (diff is not None and diff > 0) else "⚪ نفس السعر")),
         })
     res = pd.DataFrame(out)
     if not res.empty:
@@ -12242,7 +12242,8 @@ def _cmp_cheaper_cards(v, df, imgs, links, lim, only_cheaper=True):
         rows = []
         for _, c in g.iterrows():
             u = str(c.get("الرابط") or "")
-            lk = f'<a href="{_h.escape(u)}" target="_blank" style="color:#fca5a5;">افتح ↗</a>' if u.startswith("http") else "—"
+            lk = (f'<a href="{_h.escape(u)}" target="_blank" style="color:#fca5a5;">افتح ↗</a> · '
+              f'<a href="{_h.escape(u)}#reviews" target="_blank" style="color:#fde68a;">⭐ الريفيو ↗</a>') if u.startswith("http") else "—"
             ci = str(c.get("الصورة") or "")
             cimg = (f'<img src="{_h.escape(ci)}" style="width:52px;height:52px;object-fit:contain;border-radius:6px;background:#fff;">'
                     if ci.startswith("http") else '<div style="width:52px;height:52px;border-radius:6px;background:#1e293b;"></div>')
@@ -12298,12 +12299,12 @@ def _cmp_alerts_body():
         lim = st.selectbox("العدد", [8, 20, 50], key="cmp_al_lim", label_visibility="collapsed")
     with a4:
         sound = st.toggle("🔊 صوت", value=True, key="cmp_sound")
-        if st.button("🔔 جرّب الصوت", key="cmp_sound_test", use_container_width=True):
+        if st.button("🔔 تجربة الصوت", key="cmp_sound_test", use_container_width=True):
             _cmp_play_beep(_components)
     days = {"آخر 24 ساعة": 1, "آخر 3 أيام": 3, "آخر 7 أيام": 7}[per]
     allch = _cmp_changes()
     if allch.empty:
-        st.caption("لسه مفيش تغييرات متسجلة — أول تشغيل للبوت بيحفظ القيم بس، والتنبيهات بتبدأ من التشغيل التاني.")
+        st.caption("لا توجد تغييرات مسجلة بعد — التشغيل الأول للبوت يحفظ القيم الحالية فقط، وتبدأ التنبيهات من التشغيل الثاني.")
         return
     # تنبيه جديد؟ (صوت + إشعار)
     mx = int(allch["id"].max())
@@ -12312,7 +12313,7 @@ def _cmp_alerts_body():
     if seen is not None and mx > seen:
         n_new = int((allch["id"] > seen).sum())
         try:
-            st.toast(f"🔔 {n_new} تغيير سعر جديد", icon="🔔")
+            st.toast(f"🔔 {n_new} تغيير جديد في الأسعار", icon="🔔")
         except Exception:
             pass
         if sound:
@@ -12320,7 +12321,7 @@ def _cmp_alerts_body():
     ch = allch[(allch["الحقل"] == "سعر البوكس") & allch["الفرق"].notna()]
     ch = ch[ch["ts"] >= pd.Timestamp.now(tz="Asia/Riyadh") - pd.Timedelta(days=days)]
     if ch.empty:
-        st.success(f"مفيش تغيّر أسعار {per}.")
+        st.success(f"لا توجد تغييرات في الأسعار ({per}).")
         return
     df = _cmp_frame()
     imgs = _cmp_images(df)
@@ -12341,22 +12342,22 @@ def _cmp_alerts_body():
             mine_price = rel[0]["سعرنا"] if rel else None
             name = (rel[0]["اسم منتجنا"] if rel else c["المنتج"]) or c["المنتج"]
             who = (rel[0]["بائع المنافس"] if rel else "") or "منافس"
-            title = f"المنافس <b>{_h.escape(str(who))}</b> غيّر السعر"
-            more = f" +{len(rel) - 1} صنف تاني" if len(rel) > 1 else ""
+            title = f"المنافس <b>{_h.escape(str(who))}</b> قام بتغيير السعر"
+            more = f" +{len(rel) - 1} صنف آخر" if len(rel) > 1 else ""
             img = imgs.get(calc.noon_track_key(mine_sku)) or imgs.get(calc.noon_track_key(sku))
         else:
             mine_sku, mine_price, name = sku, new, c["المنتج"]
-            title = "<b>سعرنا إحنا</b> اتغيّر"
+            title = "تم تغيير <b>سعرنا</b>"
             more = ""
             img = imgs.get(calc.noon_track_key(sku))
         gap_html, border = "", ("#f97316" if up else "#3b82f6")
         if c["النوع"] == "منافس" and mine_price is not None and mine_price == mine_price and new == new:
             gap = round(new - mine_price, 2)
             if gap < 0:
-                gap_html = f"<span style='color:#fca5a5;font-weight:700;'>🔴 أرخص مننا بـ {abs(gap):g}</span>"
+                gap_html = f"<span style='color:#fca5a5;font-weight:700;'>🔴 أقل من سعرنا بـ {abs(gap):g}</span>"
                 border = "#ef4444"
             elif gap > 0:
-                gap_html = f"<span style='color:#86efac;font-weight:700;'>🟢 أغلى مننا بـ {gap:g}</span>"
+                gap_html = f"<span style='color:#86efac;font-weight:700;'>🟢 أعلى من سعرنا بـ {gap:g}</span>"
                 border = "#22c55e"
             else:
                 gap_html = "<span style='color:#cbd5e1;'>⚪ نفس سعرنا</span>"
@@ -12419,7 +12420,7 @@ def _cmp_page_body():
             st.rerun()
     df = _cmp_frame()
     if df.empty:
-        st.info("لسه مفيش نتايج منافسين — ضيف أصناف ومنافسين من البلات فورم (تاب «🟢 منافسين نون ← الأصناف والمنافسين») وشغّل التحديث.")
+        st.info("لا توجد نتائج للمنافسين بعد — أضف أصنافاً ومنافسين من البلات فورم (تاب «🟢 منافسين نون ← الأصناف والمنافسين») ثم شغّل التحديث.")
         return
     stamp = max((str(x) for x in df.get("آخر تحديث", []) if str(x).strip()), default="")
     n_red = int((df["أرخص من مين"] == "المنافس أرخص").sum())
@@ -12428,11 +12429,11 @@ def _cmp_page_body():
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric("أصنافنا المتابَعة", int(df["SKU تبعنا"].nunique()))
     k2.metric("مقارنات", len(df))
-    k3.metric("🔴 المنافس أرخص", n_red)
-    k4.metric("🟢 إحنا أرخص", n_green)
+    k3.metric("🔴 المنافس أقل سعراً", n_red)
+    k4.metric("🟢 سعرنا أقل", n_green)
     k5.metric("⚪ نفس السعر", n_eq)
     if stamp:
-        st.caption(f"🕒 آخر تحديث للنتايج: {stamp}")
+        st.caption(f"🕒 آخر تحديث للنتائج: {stamp}")
     _cmp_alerts_body()
     st.divider()
     view = st.radio("العرض", ["🚨 الأولويات", "⚔️ كل المقارنات", "📈 سجل تغيّر الأسعار", "🔍 تفاصيل صنف"], horizontal=True,
@@ -12442,7 +12443,7 @@ def _cmp_page_body():
     if view == "🚨 الأولويات":
         pr = _cmp_priority(df)
         if pr.empty:
-            st.info("مفيش أسعار منافسين صالحة للمقارنة لسه.")
+            st.info("لا توجد أسعار منافسين صالحة للمقارنة حالياً.")
             return
         _sl = _cmp_sales30()
         _im = _cmp_images(df)
@@ -12454,10 +12455,10 @@ def _cmp_page_body():
         st.markdown("**كل صنف مقابل أرخص منافس عليه**")
         f1, f2 = st.columns([2, 3])
         with f1:
-            only = st.radio("إظهار", ["الكل", "🔴 المنافس أرخص بس", "🟢 إحنا أرخص بس", "💡 فرصة نرفع السعر"], horizontal=True, key="cmp_prio_f")
+            only = st.radio("إظهار", ["الكل", "🔴 المنافس أقل سعراً فقط", "🟢 سعرنا أقل فقط", "💡 فرصة لرفع السعر"], horizontal=True, key="cmp_prio_f")
             _min_up = 0.0
             if only.startswith("💡"):
-                _min_up = st.slider("أقل فرق % بيننا وبين أرخص منافس (عشان تستاهل الرفع)", 1, 50, 5, key="cmp_up_min")
+                _min_up = st.slider("أدنى فرق % بيننا وبين أقل المنافسين سعراً (حتى يستحق رفع السعر)", 1, 50, 5, key="cmp_up_min")
         with f2:
             q = st.text_input("بحث (SKU / منتج / بائع)", key="cmp_prio_q").strip().lower()
         v = pr
@@ -12483,7 +12484,7 @@ def _cmp_page_body():
         for _c in ("رابط 1", "رابط 2", "رابط 3"):
             if _c in v.columns:
                 v[_c] = v[_c].fillna("")
-        st.dataframe(_cmp_style_rows(v, "الموقف", {"🔴 المنافس أرخص": RED, "🟢 إحنا أرخص": GREEN, "⚪ نفس السعر": GREY}),
+        st.dataframe(_cmp_style_rows(v, "الموقف", {"🔴 المنافس أقل سعراً": RED, "🟢 سعرنا أقل": GREEN, "⚪ نفس السعر": GREY}),
                      use_container_width=True, hide_index=True,
                      column_config={"صورة": _cmp_pin(st.column_config.ImageColumn, "صورة", width="small"),
                                     "SKU": _cmp_pin(st.column_config.TextColumn, "SKU"),
@@ -12500,13 +12501,13 @@ def _cmp_page_body():
         if only.startswith("💡"):
             st.caption("💡 «السعر المقترح» = سعر أرخص منافس (لو رفعت لحد سعره تبقى زي السوق). اتأكد الأول من صورة المنتج إنه نفس منتجك، وإن مخزونك يستحمل. وسيط أسعار كل المنافسين موجود في عمود «وسيط أسعار المنافسين».")
             if v.empty:
-                st.info("مفيش أصناف بالفرق ده — نزّل السلايدر.")
+                st.info("لا توجد أصناف بهذا الفرق — قلّل القيمة في المؤشر.")
             else:
                 st.markdown(_cmp_cheaper_cards(v, df, _im, _lk, _lim, only_cheaper=False), unsafe_allow_html=True)
             return
         _cheap = v[v["منافسين أرخص مننا"] > 0]
         if _cheap.empty:
-            st.success("✅ مفيش منافس أرخص مننا في المعروض")
+            st.success("✅ لا يوجد منافس بسعر أقل من سعرنا في القائمة المعروضة")
         else:
             st.markdown(_cmp_cheaper_cards(_cheap, df, _im, _lk, _lim), unsafe_allow_html=True)
 
@@ -12538,7 +12539,7 @@ def _cmp_page_body():
     elif view == "📈 سجل تغيّر الأسعار":
         ch = _cmp_changes()
         if ch.empty:
-            st.info("سجل التغيّر لسه فاضي — بيبدأ يتسجّل من التشغيل التاني للبوت (الأول بيحفظ القيم الحالية بس).")
+            st.info("سجل التغيّر لا يوجد سجل بعد — يبدأ التسجيل من التشغيل الثاني للبوت (الأول يحفظ القيم الحالية فقط).")
             return
         f1, f2, f3, f4 = st.columns(4)
         with f1:
@@ -12583,7 +12584,7 @@ def _cmp_page_body():
             pass
         keys = sorted(tr.keys())
         if not keys:
-            st.info("مفيش بيانات.")
+            st.info("لا توجد بيانات.")
             return
         names = {k: (tr[k]["p"].get("اسم المنتج") or "")[:50] for k in keys}
         sel = st.selectbox("الصنف", keys, format_func=lambda k: f"{k} — {names.get(k, '')}", key="cmp_detail_sku")
@@ -12633,13 +12634,13 @@ def render_noon_rivals(sku_up, our_price=None):
         e = all_tr.get(calc.noon_track_key(sku_up))
         if not e:
             if all_tr:      # البوت اشتغل بس الـ SKU ده مسحبش (مش في تاب NoonTrack_SKUs وقت التشغيل أو فشل سحبه)
-                st.caption("🔎 المنافسين: الـ SKU ده لسه مسحبش — يتسحب في تشغيلة البوت الجاية")
+                st.caption("🔎 المنافسين: لم يتم سحب هذا الصنف بعد — سيُسحب في التشغيل القادم للبوت")
             return
         h = calc.noon_track_rivals_html(e, our_price)
         if h:
             st.markdown(h, unsafe_allow_html=True)
         else:
-            st.caption("🔎 المنافسين: " + (e["p"].get("الحالة") or "مفيش بائعين على المنتج") + " — مفيش بوكس أو أسعار نقارن بيها")
+            st.caption("🔎 المنافسين: " + (e["p"].get("الحالة") or "لا يوجد بائعون على المنتج") + " — لا يوجد بوكس أو أسعار نقارن بيها")
     except AttributeError:      # calc.py قديم على GitHub
         st.caption("⚠️ ارفع calc.py الجديد مع App.py علشان تظهر كبسولات المنافسين")
 
