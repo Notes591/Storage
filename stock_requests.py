@@ -12242,8 +12242,7 @@ def _cmp_cheaper_cards(v, df, imgs, links, lim, only_cheaper=True):
         rows = []
         for _, c in g.iterrows():
             u = str(c.get("الرابط") or "")
-            lk = (f'<a href="{_h.escape(u)}" target="_blank" style="color:#fca5a5;">افتح ↗</a> · '
-              f'<a href="{_h.escape(u)}#reviews" target="_blank" style="color:#fde68a;">⭐ الريفيو ↗</a>') if u.startswith("http") else "—"
+            lk = f'<a href="{_h.escape(u)}" target="_blank" style="color:#fca5a5;">افتح ↗</a>' if u.startswith("http") else "—"
             ci = str(c.get("الصورة") or "")
             cimg = (f'<img src="{_h.escape(ci)}" style="width:52px;height:52px;object-fit:contain;border-radius:6px;background:#fff;">'
                     if ci.startswith("http") else '<div style="width:52px;height:52px;border-radius:6px;background:#1e293b;"></div>')
@@ -12385,6 +12384,69 @@ def _cmp_alerts_body():
 
 
 
+def _cmp_reviews():
+    """{SKU كبير: (نقاط الملخص, وقت الجلب)} من noontrack.reviews (ملخص نون بالذكاء الاصطناعي)."""
+    try:
+        _c, _r = _pg_q("SELECT sku, shown, points, ts FROM noontrack.reviews")
+    except Exception:
+        return {}
+    out = {}
+    for sku, shown, pts, ts in _r or []:
+        if isinstance(pts, str):
+            try:
+                pts = json.loads(pts)
+            except Exception:
+                pts = []
+        out[calc.noon_track_key(sku)] = ((pts or []) if shown else [], ts)
+    return out
+
+
+def _cmp_reviews_view(df):
+    import html as _h
+    rv = _cmp_reviews()
+    if not rv:
+        st.info("لا يوجد ملخص ريفيو بعد — يُجلب تلقائياً في نهاية أول تشغيل للبوت بالنسخة الجديدة من البلات فورم.")
+        return
+    st.caption("ملخص نون بالذكاء الاصطناعي لتقييمات العملاء (بالإنجليزية كما تعرضه نون). يُحدَّث مرة كل 24 ساعة.")
+    who = st.radio("العرض", ["منتجاتنا", "المنافسون"], horizontal=True, key="cmp_rv_who")
+    q = st.text_input("بحث (SKU / منتج / بائع)", key="cmp_rv_q").strip().lower()
+    imgs = _cmp_images(df)
+    sales = _cmp_sales30()
+    rows = []
+    if who == "منتجاتنا":
+        for sku, g in df.groupby("SKU تبعنا"):
+            k = calc.noon_track_key(sku)
+            rows.append((k, str(sku), str(g["اسم منتجنا"].iloc[0] or ""), "", sales.get(k, 0)))
+    else:
+        for sku, g in df.groupby("SKU المنافس"):
+            k = calc.noon_track_key(sku)
+            r0 = g.iloc[0]
+            rows.append((k, str(sku), str(r0.get("اسم منتج المنافس") or ""), str(r0.get("بائع المنافس") or ""), 0))
+    if q:
+        rows = [r for r in rows if q in (r[1] + " " + r[2] + " " + r[3]).lower()]
+    rows.sort(key=lambda r: (-(r[4] or 0), r[1]))
+    only = st.checkbox("إظهار الأصناف التي لها ملخص فقط", value=True, key="cmp_rv_only")
+    n = 0
+    for k, sku, name, seller, sl in rows[:60]:
+        pts = (rv.get(k) or ([], None))[0]
+        if only and not pts:
+            continue
+        n += 1
+        im = imgs.get(k)
+        img_html = f'<img src="{_h.escape(im)}" style="width:64px;height:64px;object-fit:cover;border-radius:8px;margin-left:12px;">' if im else ""
+        li = "".join(f"<li style='margin:2px 0;'>{_h.escape(x)}</li>" for x in pts) or "<li style='color:#94a3b8;'>لا يوجد ملخص لهذا الصنف</li>"
+        sub = f" • {_h.escape(seller)}" if seller else (f" • مبيع 30 يوم: {sl}" if sl else "")
+        st.markdown(
+            f'<div style="background:#0f172a;border:1px solid #334155;border-radius:12px;padding:10px 14px;margin:8px 0;direction:rtl;color:#e2e8f0;">'
+            f'<div style="display:flex;align-items:center;">{img_html}<div><b>{_h.escape(name[:90])}</b>'
+            f'<div style="font-size:12px;color:#94a3b8;" dir="ltr">{_h.escape(sku)}{sub}</div></div></div>'
+            f'<ul dir="ltr" style="text-align:left;font-size:13px;margin:8px 0 0 0;">{li}</ul></div>', unsafe_allow_html=True)
+    if n == 0:
+        st.info("لا توجد أصناف مطابقة.")
+    elif len(rows) > 60:
+        st.caption("المعروض أول 60 صنفاً — استخدم البحث لتضييق القائمة.")
+
+
 def _cmp_pin(col_cls, label, **kw):
     """عمود مثبّت (ما بيتحركش مع السكرول الأفقي) — لو نسخة Streamlit قديمة يرجع عمود عادي."""
     try:
@@ -12436,7 +12498,7 @@ def _cmp_page_body():
         st.caption(f"🕒 آخر تحديث للنتائج: {stamp}")
     _cmp_alerts_body()
     st.divider()
-    view = st.radio("العرض", ["🚨 الأولويات", "⚔️ كل المقارنات", "📈 سجل تغيّر الأسعار", "🔍 تفاصيل صنف"], horizontal=True,
+    view = st.radio("العرض", ["🚨 الأولويات", "⚔️ كل المقارنات", "📈 سجل تغيّر الأسعار", "⭐ الريفيو", "🔍 تفاصيل صنف"], horizontal=True,
                     key="cmp_view", label_visibility="collapsed")
     RED, GREEN, GREY = "rgba(239,68,68,.22)", "rgba(34,197,94,.20)", "rgba(148,163,184,.12)"
 
@@ -12535,6 +12597,9 @@ def _cmp_page_body():
                                     "سعرنا": st.column_config.NumberColumn(format="%.2f"), "سعر المنافس": st.column_config.NumberColumn(format="%.2f"),
                                     "الفرق %": st.column_config.NumberColumn(format="%.1f%%")})
         dl_btn(v[cols], "competitors_all", key="cmp_dl_all")
+
+    elif view == "⭐ الريفيو":
+        _cmp_reviews_view(df)
 
     elif view == "📈 سجل تغيّر الأسعار":
         ch = _cmp_changes()

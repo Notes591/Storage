@@ -17943,6 +17943,7 @@ def tt_db():
         cur.execute(f"CREATE TABLE IF NOT EXISTS {TT_SCHEMA}.changes (id BIGSERIAL PRIMARY KEY, ts TIMESTAMPTZ DEFAULT now(), sku TEXT, kind TEXT, "
                     "name TEXT, field TEXT, old TEXT, new TEXT, diff NUMERIC, pct NUMERIC)")
         cur.execute(f"CREATE INDEX IF NOT EXISTS changes_sku_ts ON {TT_SCHEMA}.changes (sku, ts DESC)")
+        cur.execute(f"CREATE TABLE IF NOT EXISTS {TT_SCHEMA}.reviews (sku TEXT PRIMARY KEY, shown BOOLEAN, points JSONB, ts TIMESTAMPTZ DEFAULT now())")
         c.commit()
     except Exception:
         c.rollback()
@@ -18344,6 +18345,37 @@ def tt_clear_history():
 
 
 
+def tt_reviews_fresh(hours):
+    """اسكيوهات اتجاب ملخص ريفيو بتاعتها من أقل من hours ساعة."""
+    c = tt_db()
+    try:
+        cur = c.cursor()
+        cur.execute(f"SELECT sku FROM {TT_SCHEMA}.reviews WHERE ts > now() - (%s || ' hours')::interval", (str(float(hours)),))
+        return {r[0] for r in cur.fetchall()}
+    finally:
+        c.close()
+
+
+def tt_reviews_save(rows):
+    """rows = [(sku, shown, [نقاط])] — يستبدل القديم."""
+    if not rows:
+        return 0
+    c = tt_db()
+    try:
+        cur = c.cursor()
+        for sku, shown, pts in rows:
+            cur.execute(f"INSERT INTO {TT_SCHEMA}.reviews (sku, shown, points, ts) VALUES (%s,%s,%s,now()) "
+                        f"ON CONFLICT (sku) DO UPDATE SET shown=EXCLUDED.shown, points=EXCLUDED.points, ts=now()",
+                        (sku, bool(shown), json.dumps(pts, ensure_ascii=False)))
+        c.commit()
+        return len(rows)
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+
 _DRV = {"driver": None, "headless": None}
 _POOL = []          # متصفحات إضافية مفتوحة للوضع المتواصل مع التوازي: [(driver, headless)]
 
@@ -18413,6 +18445,79 @@ def _fetch_parallel(skus, n, market, our_set, conc, delay, headless, keep, log, 
     for t in ths:
         t.join()
     return results, aborts
+
+
+REVIEWS_JS = """
+const items = arguments[0], headers = arguments[1];
+const done = arguments[arguments.length - 1];
+Promise.all(items.map(sku =>
+  fetch('/_vs/mp/mp-trust-api/product-reviews/ai-summary/get', {method: 'POST', credentials: 'include',
+        headers: Object.assign({'content-type': 'application/json'}, headers), body: JSON.stringify({sku: sku})})
+    .then(r => r.text().then(t => ({sku: sku, status: r.status, body: t})))
+    .catch(e => ({sku: sku, status: 0, body: String(e)}))
+)).then(done);
+"""
+
+
+def do_reviews(skus, market, headless, log, stop, hours=24, keep=False):
+    """ملخص الريفيو (الذكاء الاصطناعي من نون) للأصناف اللي ما اتجابش لها من أقل من hours ساعة. فشله ما بيوقفش التشغيل."""
+    L = lambda m: log_write(log, m + "\n")
+    try:
+        fresh = tt_reviews_fresh(hours)
+    except Exception as e:
+        L(f"⚠️ الريفيو: تعذّر فحص المحفوظ — {str(e)[:100]}")
+        return 0
+    todo = [x for x in dict.fromkeys(strip_variant(s_) for s_ in skus) if x and x not in fresh]
+    if not todo or stop():
+        L(f"⭐ الريفيو: كل الأصناف محدّثة ({len(fresh)} صنف)" if not todo else "")
+        return 0
+    L(f"⭐ جلب ملخص الريفيو لـ {len(todo)} صنف...")
+    driver, own = None, False
+    try:
+        if keep and _DRV.get("driver") is not None and _DRV.get("headless") == headless:
+            try:
+                _DRV["driver"].title
+                driver = _DRV["driver"]
+            except Exception:
+                driver = None
+        if driver is None:
+            driver, own = start_driver(headless), True
+        Fetcher(driver, market, headless, log, stop).open_home()
+        hdr = dict(CATALOG_HEADERS)
+        hdr["x-locale"] = market["locale"]
+        saved, codes, first_err = 0, {}, ""
+        for i in range(0, len(todo), 4):
+            if stop():
+                break
+            chunk = todo[i:i + 4]
+            res = driver.execute_async_script(REVIEWS_JS, chunk, hdr) or []
+            rows = []
+            for r in res:
+                st = (r or {}).get("status", 0)
+                codes[st] = codes.get(st, 0) + 1
+                if st != 200:
+                    first_err = first_err or str((r or {}).get("body", ""))[:120]
+                    continue
+                try:
+                    j = json.loads(r.get("body") or "{}")
+                except Exception:
+                    continue
+                pts = [str(x) for x in (j.get("reviewsSummary") or []) if str(x).strip()]
+                rows.append((r["sku"], bool(j.get("showSummary")), pts))
+            saved += tt_reviews_save(rows)
+            if i == 0 and chunk and all((x or {}).get("status", 0) != 200 for x in res):
+                L(f"⚠️ الريفيو: أول دفعة فشلت {codes} — {first_err}")
+                break
+            time.sleep(0.3)
+        L(f"⭐ تم حفظ ملخص الريفيو لـ {saved} صنف" + (f" • أكواد الرد: {codes}" if len(codes) > 1 or 200 not in codes else ""))
+        return saved
+    except Exception as e:
+        L(f"⚠️ الريفيو: {str(e)[:150]}")
+        return 0
+    finally:
+        if own and driver is not None:
+            close_driver(driver)
+
 
 
 def do_run(settings, log, stop=None, progress=None):
@@ -18585,6 +18690,12 @@ def do_run(settings, log, stop=None, progress=None):
         L("ℹ️ لم يتم سحب بيانات سليمة — لم تتم الكتابة على Neon")
         return {"ok": ok, "bad": bad, "comps": len(comps), "error": ok == 0, "msg": "لا توجد بيانات سليمة"}
     hist_flush(force=True)
+    if ok > 0 and not stop() and settings.get("reviews", True):
+        try:
+            _rv = [strip_variant(r_.get("SKU", "")) for r_ in products + list(comp_cache.values()) if r_.get("الحالة") not in FAILED_STATUSES]
+            do_reviews(_rv, market, headless, log, stop, hours=24, keep=keep)
+        except Exception as e:
+            L(f"⚠️ الريفيو: {str(e)[:120]}")
     try:
         tt_push_results(products, offers, comps, L)
         L("🐘 تم حفظ النتائج على Neon")
