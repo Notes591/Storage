@@ -17155,6 +17155,23 @@ def to_num(v):
 
 _PRICE_DUMP = []
 
+def _find_keys(obj, path="", out=None, depth=0):
+    out = {} if out is None else out
+    if depth > 8 or len(out) > 40:
+        return out
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            p = path + "/" + str(k)
+            if str(k) in ("best_price", "foupon_message", "top_slot_content", "coupon", "price_with_offers", "bank_offers"):
+                out[p] = v
+            elif isinstance(v, (dict, list)):
+                _find_keys(v, p, out, depth + 1)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj[:30]):
+            if isinstance(v, (dict, list)):
+                _find_keys(v, path + "[" + str(i) + "]", out, depth + 1)
+    return out
+
 def final_price(offer):
     sale = to_num(offer.get("sale_price"))
     return sale if sale else to_num(offer.get("price"))
@@ -17237,7 +17254,7 @@ def parse_product(sku_in, data, our_set, market_path):
         before = to_num(buybox.get("price"))
         try:
             if len(_PRICE_DUMP) < 4:
-                _PRICE_DUMP.append({"sku": sku_cfg, "buybox": buybox, "product_keys": sorted(product.keys()), "rating_fields": {k: v for k, v in product.items() if any(w in k.lower() for w in ("rating", "review", "star", "histogram", "distribution"))}})
+                _PRICE_DUMP.append({"sku": sku_cfg, "buybox": buybox, "product_keys": sorted(product.keys()), "found": _find_keys(data), "rating_fields": {k: v for k, v in product.items() if any(w in k.lower() for w in ("rating", "review", "star", "histogram", "distribution"))}})
                 with open("noon_tracker_price_dump.json", "w", encoding="utf-8") as _f:
                     json.dump(_PRICE_DUMP, _f, ensure_ascii=False, indent=1, default=str)
         except Exception:
