@@ -3081,6 +3081,7 @@ TAB_LOCK_OPTIONS = [
     ("tab_china", "🚢 شحنات الصين | China Shipments"),
     ("tab_china_orders", "📌 طلبيات الصين | China Orders"),
     ("tab_contracts", "📑 العقود | Contracts"),
+    ("tab_comp", "🔎 المنافسين | Competitors"),
     ("tab10",     "🔴 مراجعة المخزون | Stock Review"),
     ("tab11",     "🗂️ منتهية | Expired"),
     ("tab12",     "⚙️ الإعدادات | Settings"),
@@ -8820,6 +8821,7 @@ NAV_ITEMS = [
     ("tab16",    "🗂️", "مخزون بدون بيع | No Sales"),
     ("tab_ads",  "📢", "الإعلانات | Ads"),
     ("tab_camp", "🎯", "الحملات | Campaigns"),
+    ("tab_comp", "🔎", "المنافسين | Competitors"),
     ("tab_accts", "🏦", "حسابات المتاجر | Store Accounts"),
     ("tab_fin", "📒", "المالية | Finance"),
     ("tab_upload", "📤", "رفع ملف | Upload Files"),
@@ -8992,6 +8994,7 @@ tab_contracts = st.container(key="navpanel_tab_contracts")
 tab16    = st.container(key="navpanel_tab16")
 tab_ads  = st.container(key="navpanel_tab_ads")
 tab_camp = st.container(key="navpanel_tab_camp")
+tab_comp = st.container(key="navpanel_tab_comp")
 tab_accts = st.container(key="navpanel_tab_accts")
 tab_fin = st.container(key="navpanel_tab_fin")
 tab_upload = st.container(key="navpanel_tab_upload")
@@ -12049,6 +12052,12 @@ def get_noon_track(force=False):
         return c[1]
     data = {}
     try:
+        _t = [_nt_pg_tab(t) for t in calc.NOON_TRACK_TABS]       # البلات فورم بيكتب النتايج على Neon (sheet_copy) — ده المصدر الأساسي
+        if _t[0] is not None:
+            data = calc.build_noon_track(_t[0], _t[1], _t[2])
+            st.session_state["_noon_track"] = (time.time(), data)
+            _gcache()["noon_track"] = st.session_state["_noon_track"]
+            return data
         have = {w.title for w in ss.worksheets()}
         if calc.NOON_TRACK_TABS[0] in have:
             names = [t for t in calc.NOON_TRACK_TABS if t in have]
@@ -12062,11 +12071,236 @@ def get_noon_track(force=False):
     _gcache()["noon_track"] = st.session_state["_noon_track"]
     return data
 
+
+def _nt_pg_tab(title):
+    """تاب من نتايج البلات فورم على Neon بنفس شكل get_all_values (هيدر + صفوف) أو None لو مش موجود."""
+    try:
+        _c, _r = _pg_q("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", (title,))
+        if not _r:
+            return None
+        table, headers, cols = _r[0]
+        if isinstance(headers, str):
+            import json as _js
+            headers, cols = _js.loads(headers), _js.loads(cols)
+        _c2, rows = _pg_q("SELECT " + ", ".join('"%s"' % c for c in cols) + ' FROM sheet_copy."%s" ORDER BY _row' % table)
+        return [list(headers)] + [["" if v is None else v for v in r] for r in rows]
+    except Exception as _e:
+        print("noon track PG read failed for", title, "->", _e)
+        return None
+
+
+def _cmp_frame():
+    """جدول المقارنة (كل صف = صنفنا × منافس) بأرقام جاهزة."""
+    rows = _nt_pg_tab("NoonTrack_Comps")
+    if not rows or len(rows) < 2:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows[1:], columns=[str(h).strip() for h in rows[0]])
+    for c in ("سعرنا", "سعر المنافس", "الفرق (المنافس - إحنا)", "أقل سعر عند المنافس", "التقييم"):
+        if c in df.columns:
+            df[c] = df[c].map(calc._nt_num)
+    if "سعرنا" in df.columns and "الفرق (المنافس - إحنا)" in df.columns:
+        df["الفرق %"] = [round(d / m * 100, 1) if (d is not None and m) and d == d and m == m else None
+                         for d, m in zip(df["الفرق (المنافس - إحنا)"], df["سعرنا"])]
+    return df
+
+
+def _cmp_priority(df):
+    """سطر لكل صنف تبعنا: أرخص منافس وفرقه، وعدد المنافسين الأرخص مننا — الأسوأ الأول."""
+    if df.empty or "SKU تبعنا" not in df.columns:
+        return pd.DataFrame()
+    out = []
+    for sku, g in df.groupby("SKU تبعنا", sort=False):
+        g = g[g["سعر المنافس"].notna()]
+        if g.empty:
+            continue
+        r = g.sort_values("سعر المنافس").iloc[0]
+        mine = r.get("سعرنا")
+        cheaper = int((g["أرخص من مين"] == "المنافس أرخص").sum())
+        diff = r["سعر المنافس"] - mine if (mine is not None and mine == mine) else None
+        out.append({
+            "SKU": sku, "المنتج": str(r.get("اسم منتجنا") or "")[:60], "سعرنا": mine,
+            "أرخص منافس": r.get("بائع المنافس") or "—", "سعره": r["سعر المنافس"],
+            "الفرق": round(diff, 2) if diff is not None else None,
+            "الفرق %": round(diff / mine * 100, 1) if (diff is not None and mine) else None,
+            "منافسين أرخص مننا": cheaper, "كل المنافسين": len(g),
+            "الموقف": ("🔴 المنافس أرخص" if (diff is not None and diff < 0) else ("🟢 إحنا أرخص" if (diff is not None and diff > 0) else "⚪ نفس السعر")),
+        })
+    res = pd.DataFrame(out)
+    if not res.empty:
+        res = res.sort_values(["الفرق %"], na_position="last").reset_index(drop=True)
+    return res
+
+
+def _cmp_changes(days=None):
+    """سجل تغيّر الأسعار من noontrack.changes (Neon) كـ DataFrame، أو فاضي."""
+    try:
+        _c, _r = _pg_q("SELECT ts, sku, kind, name, field, old, new, diff, pct FROM noontrack.changes ORDER BY ts DESC, id DESC LIMIT 5000")
+    except Exception:
+        return pd.DataFrame()
+    if not _r:
+        return pd.DataFrame()
+    df = pd.DataFrame(_r, columns=["ts", "SKU", "النوع", "المنتج", "الحقل", "قبل", "بعد", "الفرق", "%"])
+    df["ts"] = pd.to_datetime(df["ts"], utc=True).dt.tz_convert("Asia/Riyadh")
+    df["الوقت"] = df["ts"].dt.strftime("%Y-%m-%d %H:%M")
+    for c in ("الفرق", "%"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df["الاتجاه"] = ["تغيّر" if pd.isna(d) else ("⬆ زاد" if d > 0 else "⬇ نقص") for d in df["الفرق"]]
+    if days:
+        df = df[df["ts"] >= pd.Timestamp.now(tz="Asia/Riyadh") - pd.Timedelta(days=days)]
+    return df
+
+
+def _cmp_style_rows(df, col, rules):
+    """تلوين صفوف بخلفية خفيفة حسب قيمة عمود (rules = {قيمة: لون}) — شكل داكن مريح."""
+    def f(row):
+        c = rules.get(row.get(col), "")
+        return [("background-color:%s" % c) if c else ""] * len(row)
+    return df.style.apply(f, axis=1)
+
+
+def render_competitors_page():
+    st.subheader("🔎 المنافسين | Competitors")
+    st.caption("البيانات من بوت «منافسين نون» في البلات فورم (Neon). الأسعار من صفحات noon.com العامة — سعر البوكس عند المنافس مقابل سعرنا.")
+    cc1, cc2 = st.columns([1, 6])
+    with cc1:
+        if st.button("🔄 تحديث", key="cmp_refresh", use_container_width=True):
+            st.session_state.pop("_noon_track", None)
+            _gcache().pop("noon_track", None)
+            st.cache_data.clear()
+            st.rerun()
+    df = _cmp_frame()
+    if df.empty:
+        st.info("لسه مفيش نتايج منافسين — ضيف أصناف ومنافسين من البلات فورم (تاب «🟢 منافسين نون ← الأصناف والمنافسين») وشغّل التحديث.")
+        return
+    stamp = max((str(x) for x in df.get("آخر تحديث", []) if str(x).strip()), default="")
+    n_red = int((df["أرخص من مين"] == "المنافس أرخص").sum())
+    n_green = int((df["أرخص من مين"] == "إحنا أرخص").sum())
+    n_eq = int((df["أرخص من مين"] == "نفس السعر").sum())
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("أصنافنا المتابَعة", int(df["SKU تبعنا"].nunique()))
+    k2.metric("مقارنات", len(df))
+    k3.metric("🔴 المنافس أرخص", n_red)
+    k4.metric("🟢 إحنا أرخص", n_green)
+    k5.metric("⚪ نفس السعر", n_eq)
+    if stamp:
+        st.caption(f"🕒 آخر تحديث للنتايج: {stamp}")
+    view = st.radio("العرض", ["🚨 الأولويات", "⚔️ كل المقارنات", "📈 سجل تغيّر الأسعار", "🔍 تفاصيل صنف"], horizontal=True,
+                    key="cmp_view", label_visibility="collapsed")
+    RED, GREEN, GREY = "rgba(239,68,68,.22)", "rgba(34,197,94,.20)", "rgba(148,163,184,.12)"
+
+    if view == "🚨 الأولويات":
+        pr = _cmp_priority(df)
+        if pr.empty:
+            st.info("مفيش أسعار منافسين صالحة للمقارنة لسه.")
+            return
+        st.markdown("**كل صنف مقابل أرخص منافس عليه — الأسوأ فوق**")
+        f1, f2 = st.columns([2, 3])
+        with f1:
+            only = st.radio("إظهار", ["الكل", "🔴 المنافس أرخص بس", "🟢 إحنا أرخص بس"], horizontal=True, key="cmp_prio_f")
+        with f2:
+            q = st.text_input("بحث (SKU / منتج / بائع)", key="cmp_prio_q").strip().lower()
+        v = pr
+        if only.startswith("🔴"):
+            v = v[v["الموقف"].str.startswith("🔴")]
+        elif only.startswith("🟢"):
+            v = v[v["الموقف"].str.startswith("🟢")]
+        if q:
+            m = v.apply(lambda r: q in " ".join(str(x) for x in r.values).lower(), axis=1)
+            v = v[m]
+        worst = v[v["الفرق %"].notna() & (v["الفرق %"] < 0)].head(15)
+        if not worst.empty:
+            st.markdown("**📉 أكتر 15 صنف المنافس أرخص فيهم (٪ الفرق)**")
+            st.bar_chart(worst.set_index("SKU")["الفرق %"], height=260)
+        st.dataframe(_cmp_style_rows(v, "الموقف", {"🔴 المنافس أرخص": RED, "🟢 إحنا أرخص": GREEN, "⚪ نفس السعر": GREY}),
+                     use_container_width=True, hide_index=True,
+                     column_config={"سعرنا": st.column_config.NumberColumn(format="%.2f"), "سعره": st.column_config.NumberColumn(format="%.2f"),
+                                    "الفرق": st.column_config.NumberColumn(format="%.2f"),
+                                    "الفرق %": st.column_config.NumberColumn(format="%.1f%%")})
+        dl_btn(v, "competitors_priorities", key="cmp_dl_prio")
+
+    elif view == "⚔️ كل المقارنات":
+        f1, f2 = st.columns([2, 3])
+        with f1:
+            who = st.multiselect("أرخص من مين", sorted(df["أرخص من مين"].dropna().unique()), key="cmp_all_who")
+        with f2:
+            q = st.text_input("بحث (SKU / منتج / بائع)", key="cmp_all_q").strip().lower()
+        v = df
+        if who:
+            v = v[v["أرخص من مين"].isin(who)]
+        if q:
+            v = v[v.apply(lambda r: q in " ".join(str(x) for x in r.values).lower(), axis=1)]
+        cols = [c for c in ["SKU تبعنا", "اسم منتجنا", "سعرنا", "SKU المنافس", "بائع المنافس", "سعر المنافس",
+                            "الفرق (المنافس - إحنا)", "الفرق %", "أرخص من مين", "التقييم", "FBN", "الحالة", "آخر تحديث"] if c in v.columns]
+        st.caption(f"المعروض {len(v)} من {len(df)}")
+        st.dataframe(_cmp_style_rows(v[cols], "أرخص من مين", {"المنافس أرخص": RED, "إحنا أرخص": GREEN, "نفس السعر": GREY}),
+                     use_container_width=True, hide_index=True,
+                     column_config={"سعرنا": st.column_config.NumberColumn(format="%.2f"), "سعر المنافس": st.column_config.NumberColumn(format="%.2f"),
+                                    "الفرق %": st.column_config.NumberColumn(format="%.1f%%")})
+        dl_btn(v[cols], "competitors_all", key="cmp_dl_all")
+
+    elif view == "📈 سجل تغيّر الأسعار":
+        ch = _cmp_changes()
+        if ch.empty:
+            st.info("سجل التغيّر لسه فاضي — بيبدأ يتسجّل من التشغيل التاني للبوت (الأول بيحفظ القيم الحالية بس).")
+            return
+        f1, f2, f3, f4 = st.columns(4)
+        with f1:
+            per = st.selectbox("الفترة", ["آخر 24 ساعة", "آخر 7 أيام", "آخر 30 يوم", "الكل"], index=1, key="cmp_ch_per")
+        with f2:
+            kind = st.multiselect("النوع", ["تبعنا", "منافس"], key="cmp_ch_kind")
+        with f3:
+            dr = st.multiselect("الاتجاه", ["⬆ زاد", "⬇ نقص", "تغيّر"], key="cmp_ch_dir")
+        with f4:
+            q = st.text_input("بحث SKU", key="cmp_ch_q").strip().upper()
+        days = {"آخر 24 ساعة": 1, "آخر 7 أيام": 7, "آخر 30 يوم": 30}.get(per)
+        v = _cmp_changes(days)
+        if kind:
+            v = v[v["النوع"].isin(kind)]
+        if dr:
+            v = v[v["الاتجاه"].isin(dr)]
+        if q:
+            v = v[v["SKU"].astype(str).str.upper().str.contains(q, regex=False)]
+        up = int((v["الاتجاه"] == "⬆ زاد").sum())
+        dn = int((v["الاتجاه"] == "⬇ نقص").sum())
+        st.caption(f"{len(v)} تغيير • ⬆ زاد: {up} • ⬇ نقص: {dn}")
+        show = v[["الوقت", "SKU", "النوع", "المنتج", "الحقل", "قبل", "بعد", "الفرق", "%", "الاتجاه"]]
+        st.dataframe(_cmp_style_rows(show, "الاتجاه", {"⬆ زاد": "rgba(249,115,22,.22)", "⬇ نقص": "rgba(59,130,246,.22)"}),
+                     use_container_width=True, hide_index=True,
+                     column_config={"%": st.column_config.NumberColumn(format="%.1f%%")})
+        dl_btn(show, "competitors_changes", key="cmp_dl_ch")
+        pr_ch = v[(v["الحقل"] == "سعر البوكس")]
+        skus = list(dict.fromkeys(pr_ch["SKU"]))
+        if skus:
+            sel = st.selectbox("📈 منحنى سعر البوكس لصنف", skus, key="cmp_ch_sku")
+            g = pr_ch[pr_ch["SKU"] == sel].sort_values("ts")
+            if len(g):
+                s_ = pd.concat([pd.Series([pd.to_numeric(g.iloc[0]["قبل"], errors="coerce")], index=[g.iloc[0]["ts"] - pd.Timedelta(minutes=1)]),
+                                pd.Series(pd.to_numeric(g["بعد"], errors="coerce").values, index=g["ts"].values)])
+                st.line_chart(s_.rename("سعر البوكس"), height=240)
+
+    else:
+        tr = get_noon_track()
+        try:
+            apply_noon_our_names(tr)
+        except Exception:
+            pass
+        keys = sorted(tr.keys())
+        if not keys:
+            st.info("مفيش بيانات.")
+            return
+        names = {k: (tr[k]["p"].get("اسم المنتج") or "")[:50] for k in keys}
+        sel = st.selectbox("الصنف", keys, format_func=lambda k: f"{k} — {names.get(k, '')}", key="cmp_detail_sku")
+        e = tr.get(sel)
+        if e:
+            st.markdown(calc.noon_track_html(e), unsafe_allow_html=True)
+
+
 NT_SKUS_TAB = "NoonTrack_SKUs"
 
 def publish_noon_track_skus(skus):
     """بيكتب في تاب NoonTrack_SKUs (بيتعمل أول مرة) اسكيوهات نون الظاهرة في تاب المبيعات (بدون -1)،
     والبوت المكتبي بيسحب المنافسين لنفس القايمة دي بس. بيتكتب لما القايمة تتغير أو كل ساعة على الأكتر."""
+    return      # قايمة الأصناف بقت بتتدار من البلات فورم (تاب «الأصناف والمنافسين» على Neon) — مبقاش بنكتب في الشيت
     try:
         keys = sorted({calc.noon_track_key(x) for x in skus if x})
     except AttributeError:      # calc.py قديم على GitHub — ارفع calc.py مع App.py
@@ -13513,6 +13747,11 @@ if st.session_state["nav_page"] == "tab_camp":
                              "state": "الحالة", "snapshot": "آخر سحب"})
                 st.dataframe(_dt, use_container_width=True, hide_index=True)
                 _lazy_excel("camp_xl", lambda: _dt, f"campaigns_{file_timestamp()}.xlsx")
+
+if st.session_state["nav_page"] == "tab_comp":
+    with tab_comp:
+        if _tab_gate("tab_comp", "🔎 المنافسين | Competitors"):
+            render_competitors_page()
 
 if st.session_state["nav_page"] == "tab16":
     with tab16:
