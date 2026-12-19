@@ -12117,7 +12117,7 @@ def _cmp_priority(df):
         mine = r.get("سعرنا")
         _ch = g[g["أرخص من مين"] == "المنافس أرخص"].sort_values("سعر المنافس")
         cheaper = int(len(_ch))
-        _ln = [str(u) for u in _ch.get("الرابط", pd.Series(dtype=object)).tolist() if str(u).startswith("http")]
+        _ln = [str(u) for u in g.sort_values("سعر المنافس").get("الرابط", pd.Series(dtype=object)).tolist() if str(u).startswith("http")]
         _names = " | ".join(f"{str(x.get('بائع المنافس') or '—')} ({x['سعر المنافس']:g})" for _, x in _ch.iterrows())
         diff = r["سعر المنافس"] - mine if (mine is not None and mine == mine) else None
         out.append({
@@ -12224,13 +12224,16 @@ def _cmp_our_links():
     return out
 
 
-def _cmp_cheaper_cards(v, df, imgs, links, lim):
+def _cmp_cheaper_cards(v, df, imgs, links, lim, only_cheaper=True):
     """كارت لكل صنف: منتجنا + كل المنافسين الأرخص مننا بأسمائهم وأسعارهم وروابطهم."""
     import html as _h
     out = []
     for _, r in v.head(lim).iterrows():
         sku = r["SKU"]
-        g = df[(df["SKU تبعنا"] == sku) & (df["أرخص من مين"] == "المنافس أرخص")].sort_values("سعر المنافس")
+        g = df[df["SKU تبعنا"] == sku]
+        if only_cheaper:
+            g = g[g["أرخص من مين"] == "المنافس أرخص"]
+        g = g[g["سعر المنافس"].notna()].sort_values("سعر المنافس")
         if g.empty:
             continue
         k = calc.noon_track_key(sku)
@@ -12251,7 +12254,7 @@ def _cmp_cheaper_cards(v, df, imgs, links, lim):
                         f'<td style="padding:3px 8px;" dir="ltr">{_h.escape(str(c.get("SKU المنافس") or ""))}</td>'
                         f'<td style="padding:3px 8px;">{lk}</td></tr>')
         out.append(f"""
-<div dir="rtl" style="background:#0f172a;border:1px solid #334155;border-right:5px solid #ef4444;border-radius:12px;padding:10px 12px;margin:8px 0;color:#e2e8f0;">
+<div dir="rtl" style="background:#0f172a;border:1px solid #334155;border-right:5px solid {'#ef4444' if only_cheaper else '#22c55e'};border-radius:12px;padding:10px 12px;margin:8px 0;color:#e2e8f0;">
  <div style="display:flex;gap:12px;align-items:center;">
   {('<img src="%s" style="width:72px;height:72px;object-fit:contain;border-radius:8px;background:#fff;">' % _h.escape(im)) if im else ''}
   <div style="line-height:1.6;"><b>{_h.escape(str(r.get("المنتج") or "")[:80])}</b>
@@ -12455,11 +12458,15 @@ def render_competitors_page():
             st.bar_chart(worst.set_index("SKU")["الفرق %"], height=260)
         _lk = _cmp_our_links()
         v = v.copy()
-        v.insert(2, "رابط منتجنا", v["SKU"].map(lambda k_: _lk.get(calc.noon_track_key(k_))))
+        v.insert(2, "رابط منتجنا", v["SKU"].map(lambda k_: _lk.get(calc.noon_track_key(k_)) or ""))
+        for _c in ("رابط 1", "رابط 2", "رابط 3"):
+            if _c in v.columns:
+                v[_c] = v[_c].fillna("")
         st.dataframe(_cmp_style_rows(v, "الموقف", {"🔴 المنافس أرخص": RED, "🟢 إحنا أرخص": GREEN, "⚪ نفس السعر": GREY}),
                      use_container_width=True, hide_index=True,
                      column_config={"صورة": st.column_config.ImageColumn("صورة", width="small"),
                                     "رابط منتجنا": st.column_config.LinkColumn("رابط منتجنا", display_text="افتح ↗"),
+                                    "وسيط أسعار المنافسين": st.column_config.NumberColumn(format="%.2f"),
                                     "رابط 1": st.column_config.LinkColumn("رابط منافس 1 (الأرخص)", display_text="افتح ↗"),
                                     "رابط 2": st.column_config.LinkColumn("رابط منافس 2", display_text="افتح ↗"),
                                     "رابط 3": st.column_config.LinkColumn("رابط منافس 3", display_text="افتح ↗"),
@@ -12467,9 +12474,13 @@ def render_competitors_page():
                                     "الفرق": st.column_config.NumberColumn(format="%.2f"),
                                     "الفرق %": st.column_config.NumberColumn(format="%.1f%%")})
         dl_btn(v, "competitors_priorities", key="cmp_dl_prio")
-        _lim = st.selectbox("🔗 كروت المنافسين الأرخص (بكل الأسماء والروابط)", [10, 30, 100], key="cmp_prio_cards")
+        _lim = st.selectbox("🔗 عدد الكروت (المنافسين بأسمائهم وصورهم وروابطهم)", [10, 30, 100], key="cmp_prio_cards")
         if only.startswith("💡"):
             st.caption("💡 «السعر المقترح» = سعر أرخص منافس (لو رفعت لحد سعره تبقى زي السوق). اتأكد الأول من صورة المنتج إنه نفس منتجك، وإن مخزونك يستحمل. وسيط أسعار كل المنافسين موجود في عمود «وسيط أسعار المنافسين».")
+            if v.empty:
+                st.info("مفيش أصناف بالفرق ده — نزّل السلايدر.")
+            else:
+                st.markdown(_cmp_cheaper_cards(v, df, _im, _lk, _lim, only_cheaper=False), unsafe_allow_html=True)
             return
         _cheap = v[v["منافسين أرخص مننا"] > 0]
         if _cheap.empty:
