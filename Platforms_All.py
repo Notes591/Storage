@@ -16787,7 +16787,7 @@ PRODUCT_COLS = [
     "SKU", "اسم المنتج", "البراند", "القسم", "التقييم", "عدد التقييمات",
     "ترتيب/شارات", "صاحب البوكس", "كود صاحب البوكس", "سعر البوكس",
     "السعر قبل الخصم", "نسبة الخصم %", "البوكس FBN", "مخزون البوكس", "التوصيل",
-    "عدد البائعين", "متجرنا موجود", "متاجرنا على المنتج", "سعرنا", "ترتيبنا",
+    "عدد البائعين", "الضمان", "الإرجاع", "تقييم البائع", "عدد تقييمات البائع", "متجرنا موجود", "متاجرنا على المنتج", "سعرنا", "ترتيبنا",
     "إحنا البوكس", "أقل سعر", "أقل بائع", "كود أقل بائع", "الفرق عن أقل سعر",
     "الرابط", "الصورة", "الحالة",
 ]
@@ -16796,7 +16796,7 @@ COMP_COLS = [
     "البراند", "بائع المنافس", "كود بائع المنافس", "سعر المنافس",
     "الفرق (المنافس - إحنا)", "أرخص من مين", "أقل بائع عند المنافس",
     "كود أقل بائع عند المنافس", "أقل سعر عند المنافس", "متاجرنا على منتج المنافس",
-    "التقييم", "عدد التقييمات", "عدد البائعين", "FBN", "المخزون", "ترتيب/شارات",
+    "التقييم", "عدد التقييمات", "عدد البائعين", "FBN", "المخزون", "ترتيب/شارات", "الضمان", "الإرجاع", "تقييم البائع",
     "الرابط", "الصورة", "الحالة",
 ]
 OFFER_COLS = [
@@ -17269,8 +17269,13 @@ def parse_product(sku_in, data, our_set, market_path):
             "مخزون البوكس": buybox.get("stock", ""),
             "التوصيل": strip_html(buybox.get("estimated_delivery")),
             "ترتيب/شارات": " | ".join(
-                str(n.get("text")) for n in (buybox.get("nudges") or []) if n.get("text")
+                [str(n.get("text")) for n in (buybox.get("nudges") or []) if n.get("text")]
+                + ([str((buybox.get("deal_tag") or {}).get("text"))] if (buybox.get("deal_tag") or {}).get("text") else [])
             ),
+            "الضمان": buybox.get("warranty") or "",
+            "الإرجاع": (buybox.get("return_policy") or {}).get("text") or "",
+            "تقييم البائع": (buybox.get("partner_ratings_sellerlab") or {}).get("partner_rating", ""),
+            "عدد تقييمات البائع": (buybox.get("partner_ratings_sellerlab") or {}).get("num_of_rating", ""),
         })
 
     if not offers:
@@ -17354,6 +17359,9 @@ def build_comp_row(our_sku, our_row, comp_sku, comp_row):
         "FBN": comp_row.get("البوكس FBN", ""),
         "المخزون": comp_row.get("مخزون البوكس", ""),
         "ترتيب/شارات": comp_row.get("ترتيب/شارات", ""),
+        "الضمان": comp_row.get("الضمان", ""),
+        "الإرجاع": comp_row.get("الإرجاع", ""),
+        "تقييم البائع": comp_row.get("تقييم البائع", ""),
         "الرابط": comp_row.get("الرابط", ""),
         "الصورة": comp_row.get("الصورة", ""),
         "الحالة": comp_row.get("الحالة", ""),
@@ -18476,6 +18484,52 @@ Promise.all(items.map(sku =>
 """
 
 
+PROBE_FILE = "noon_tracker_price_probe.json"
+PROBE_JS = """
+const urls = arguments[0], headers = arguments[1];
+const done = arguments[arguments.length - 1];
+Promise.all(urls.map(u =>
+  fetch(u, {method: 'GET', credentials: 'include', headers: headers})
+    .then(r => r.text().then(t => ({url: u, status: r.status, body: t})))
+    .catch(e => ({url: u, status: 0, body: String(e)}))
+)).then(done);
+"""
+
+
+def _probe_prices(driver, hdr, skus, log):
+    """تجربة لمرة واحدة: صيغ مختلفة لرابط المنتج لمعرفة أيها يرجّع best_price (سعر العرض)."""
+    L = lambda m: log_write(log, m + "\n")
+    out = []
+    for sku in skus[:2]:
+        s0 = sku.split("-")[0]
+        urls = [f"/_svc/catalog/api/v3/u/x/{s0}/p/?ps=true",
+                f"/_vs/nc/mp-customer-catalog-api/api/v3/u/x/{s0}/p/",
+                f"/_vs/nc/mp-customer-catalog-api/api/v3/u/x/{s0}/p/?ps=true",
+                f"/_vs/nc/mp-customer-catalog-api/api/v3/u/x/{s0}/p/?ps=true&o={s0.lower()}-1"]
+        res = driver.execute_async_script(PROBE_JS, urls, hdr) or []
+        for r_ in res:
+            item = {"url": r_.get("url"), "status": r_.get("status")}
+            try:
+                j = json.loads(r_.get("body") or "{}")
+                item["top_keys"] = sorted(j.keys())
+                item["best_price"] = j.get("best_price")
+                item["top_slot_content"] = j.get("top_slot_content")
+                try:
+                    prod = j.get("product") or {}
+                    ofs = ((prod.get("variants") or [{}])[0].get("offers") or [])
+                    item["offers_prices"] = [{"store": o.get("store_name"), "price": o.get("price"), "sale_price": o.get("sale_price")} for o in ofs[:3]]
+                    item["product_best_price"] = prod.get("best_price")
+                except Exception:
+                    pass
+            except Exception:
+                item["body_start"] = str(r_.get("body"))[:200]
+            out.append(item)
+    with open(PROBE_FILE, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=1, default=str)
+    L(f"🔬 تم حفظ ملف الفحص: {PROBE_FILE}")
+
+
+
 def do_reviews(skus, market, headless, log, stop, hours=24, keep=False):
     """ملخص الريفيو (الذكاء الاصطناعي من نون) للأصناف اللي ما اتجابش لها من أقل من hours ساعة. فشله ما بيوقفش التشغيل."""
     L = lambda m: log_write(log, m + "\n")
@@ -18485,10 +18539,12 @@ def do_reviews(skus, market, headless, log, stop, hours=24, keep=False):
         L(f"⚠️ الريفيو: تعذّر فحص المحفوظ — {str(e)[:100]}")
         return 0
     todo = [x for x in dict.fromkeys(strip_variant(s_) for s_ in skus) if x and x not in fresh]
-    if not todo or stop():
+    need_probe = not os.path.exists(PROBE_FILE)
+    if (not todo and not need_probe) or stop():
         L(f"⭐ الريفيو: كل الأصناف محدّثة ({len(fresh)} صنف)" if not todo else "")
         return 0
-    L(f"⭐ جلب ملخص الريفيو لـ {len(todo)} صنف...")
+    if todo:
+        L(f"⭐ جلب ملخص الريفيو لـ {len(todo)} صنف...")
     driver, own = None, False
     try:
         if keep and _DRV.get("driver") is not None and _DRV.get("headless") == headless:
@@ -18502,6 +18558,11 @@ def do_reviews(skus, market, headless, log, stop, hours=24, keep=False):
         Fetcher(driver, market, headless, log, stop).open_home()
         hdr = dict(CATALOG_HEADERS)
         hdr["x-locale"] = market["locale"]
+        if need_probe:
+            try:
+                _probe_prices(driver, hdr, list(dict.fromkeys(strip_variant(s_) for s_ in skus)), log)
+            except Exception as e:
+                L(f"⚠️ ملف الفحص: {str(e)[:100]}")
         saved, codes, first_err = 0, {}, ""
         for i in range(0, len(todo), 4):
             if stop():
