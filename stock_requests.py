@@ -12126,6 +12126,7 @@ def _cmp_priority(df):
             "الفرق": round(diff, 2) if diff is not None else None,
             "الفرق %": round(diff / mine * 100, 1) if (diff is not None and mine) else None,
             "منافسين أرخص مننا": cheaper, "المنافسين الأرخص": _names, "رابط 1": (_ln[0] if len(_ln) > 0 else None), "رابط 2": (_ln[1] if len(_ln) > 1 else None), "رابط 3": (_ln[2] if len(_ln) > 2 else None),
+            "وسيط أسعار المنافسين": round(float(g["سعر المنافس"].median()), 2),
             "كل المنافسين": len(g),
             "الموقف": ("🔴 المنافس أرخص" if (diff is not None and diff < 0) else ("🟢 إحنا أرخص" if (diff is not None and diff > 0) else "⚪ نفس السعر")),
         })
@@ -12429,7 +12430,10 @@ def render_competitors_page():
         st.markdown("**كل صنف مقابل أرخص منافس عليه**")
         f1, f2 = st.columns([2, 3])
         with f1:
-            only = st.radio("إظهار", ["الكل", "🔴 المنافس أرخص بس", "🟢 إحنا أرخص بس"], horizontal=True, key="cmp_prio_f")
+            only = st.radio("إظهار", ["الكل", "🔴 المنافس أرخص بس", "🟢 إحنا أرخص بس", "💡 فرصة نرفع السعر"], horizontal=True, key="cmp_prio_f")
+            _min_up = 0.0
+            if only.startswith("💡"):
+                _min_up = st.slider("أقل فرق % بيننا وبين أرخص منافس (عشان تستاهل الرفع)", 1, 50, 5, key="cmp_up_min")
         with f2:
             q = st.text_input("بحث (SKU / منتج / بائع)", key="cmp_prio_q").strip().lower()
         v = pr
@@ -12437,6 +12441,11 @@ def render_competitors_page():
             v = v[v["الموقف"].str.startswith("🔴")]
         elif only.startswith("🟢"):
             v = v[v["الموقف"].str.startswith("🟢")]
+        elif only.startswith("💡"):
+            v = v[v["الفرق %"].notna() & (v["الفرق %"] >= _min_up)].copy()
+            v["السعر المقترح"] = v["سعره"]
+            v["رفع ممكن"] = v["الفرق"]
+            v["رفع %"] = v["الفرق %"]
         if q:
             m = v.apply(lambda r: q in " ".join(str(x) for x in r.values).lower(), axis=1)
             v = v[m]
@@ -12459,6 +12468,9 @@ def render_competitors_page():
                                     "الفرق %": st.column_config.NumberColumn(format="%.1f%%")})
         dl_btn(v, "competitors_priorities", key="cmp_dl_prio")
         _lim = st.selectbox("🔗 كروت المنافسين الأرخص (بكل الأسماء والروابط)", [10, 30, 100], key="cmp_prio_cards")
+        if only.startswith("💡"):
+            st.caption("💡 «السعر المقترح» = سعر أرخص منافس (لو رفعت لحد سعره تبقى زي السوق). اتأكد الأول من صورة المنتج إنه نفس منتجك، وإن مخزونك يستحمل. وسيط أسعار كل المنافسين موجود في عمود «وسيط أسعار المنافسين».")
+            return
         _cheap = v[v["منافسين أرخص مننا"] > 0]
         if _cheap.empty:
             st.success("✅ مفيش منافس أرخص مننا في المعروض")
