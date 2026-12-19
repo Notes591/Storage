@@ -12095,7 +12095,7 @@ def _cmp_frame():
     if not rows or len(rows) < 2:
         return pd.DataFrame()
     df = pd.DataFrame(rows[1:], columns=[str(h).strip() for h in rows[0]])
-    for c in ("سعرنا", "سعر المنافس", "الفرق (المنافس - إحنا)", "أقل سعر عند المنافس", "التقييم"):
+    for c in ("سعرنا", "سعر المنافس", "الفرق (المنافس - إحنا)", "أقل سعر عند المنافس", "التقييم", "عدد التقييمات"):
         if c in df.columns:
             df[c] = df[c].map(calc._nt_num)
     if "سعرنا" in df.columns and "الفرق (المنافس - إحنا)" in df.columns:
@@ -12104,11 +12104,71 @@ def _cmp_frame():
     return df
 
 
+def _cmp_prod_info():
+    """{SKU كبير: {"r": تقييم, "n": عدد, "nud": شارات}} لمنتجاتنا من NoonTrack_Products."""
+    info = {}
+    try:
+        rows = _nt_pg_tab("NoonTrack_Products")
+        if rows and len(rows) > 1:
+            h = [str(x).strip() for x in rows[0]]
+            ix = {c: h.index(c) for c in ("SKU", "التقييم", "عدد التقييمات", "ترتيب/شارات") if c in h}
+            for r in rows[1:]:
+                if "SKU" in ix:
+                    info[calc.noon_track_key(r[ix["SKU"]])] = {
+                        "r": calc._nt_num(r[ix["التقييم"]]) if "التقييم" in ix else None,
+                        "n": calc._nt_num(r[ix["عدد التقييمات"]]) if "عدد التقييمات" in ix else None,
+                        "nud": str(r[ix["ترتيب/شارات"]]) if "ترتيب/شارات" in ix else ""}
+    except Exception:
+        pass
+    return info
+
+
+def _cmp_stars_txt(rating, count):
+    try:
+        if rating is None or rating != rating or float(rating) <= 0:
+            return "—"
+        c = f" ({int(float(count)):,})" if (count is not None and count == count and float(count) > 0) else ""
+        return f"{float(rating):.1f} ★{c}"
+    except Exception:
+        return "—"
+
+
+def _cmp_stars_html(rating, count):
+    import html as _h
+    t = _cmp_stars_txt(rating, count)
+    if t == "—":
+        return "<span style='color:#64748b;'>بدون تقييم</span>"
+    r = float(rating)
+    col = "#4ade80" if r >= 4 else ("#fbbf24" if r >= 3 else "#f87171")
+    return f"<span style='color:{col};font-weight:700;' dir='ltr'>{_h.escape(t)}</span>"
+
+
+def _cmp_nudges_html(text):
+    """شارات نون (مثل stream.py): 🔥 للمبيعات الأخيرة، 🏆 للتصنيف/الأكثر مبيعاً، 🟨 لباقي الشارات."""
+    import html as _h
+    out = []
+    for part in [x.strip() for x in str(text or "").split("|") if x.strip() and x.strip() != "-"]:
+        low = part.lower()
+        if "sold recently" in low or re.search(r"\d+\s*\+?\s*sold", low):
+            out.append(f"<span style='background:#ffcc80;color:#000;border-radius:6px;padding:1px 7px;font-size:11px;font-weight:700;margin:1px;display:inline-block;'>🔥 {_h.escape(part)}</span>")
+        elif "best seller" in low or re.search(r"#\s*\d+", low):
+            out.append(f"<span style='background:#bbf7d0;color:#052e16;border-radius:6px;padding:1px 7px;font-size:11px;font-weight:700;margin:1px;display:inline-block;'>🏆 {_h.escape(part)}</span>")
+        else:
+            out.append(f"<span style='background:#fff3cd;color:#000;border-radius:6px;padding:1px 7px;font-size:11px;font-weight:700;margin:1px;display:inline-block;'>🟨 {_h.escape(part)}</span>")
+    return "".join(out)
+
+
+def _cmp_nudges_txt(text):
+    parts = [x.strip() for x in str(text or "").split("|") if x.strip() and x.strip() != "-"]
+    return " | ".join(("🔥 " if ("sold" in x.lower()) else ("🏆 " if ("best seller" in x.lower() or "#" in x) else "🟨 ")) + x for x in parts)
+
+
 def _cmp_priority(df):
     """سطر لكل صنف تبعنا: أرخص منافس وفرقه، وعدد المنافسين الأرخص مننا — الأسوأ الأول."""
     if df.empty or "SKU تبعنا" not in df.columns:
         return pd.DataFrame()
     out = []
+    _pi = _cmp_prod_info()
     for sku, g in df.groupby("SKU تبعنا", sort=False):
         g = g[g["سعر المنافس"].notna()]
         if g.empty:
@@ -12125,6 +12185,10 @@ def _cmp_priority(df):
             "أرخص منافس": r.get("بائع المنافس") or "—", "سعره": r["سعر المنافس"],
             "الفرق": round(diff, 2) if diff is not None else None,
             "الفرق %": round(diff / mine * 100, 1) if (diff is not None and mine) else None,
+            "⭐ تقييمنا": _cmp_stars_txt((_pi.get(calc.noon_track_key(sku)) or {}).get("r"), (_pi.get(calc.noon_track_key(sku)) or {}).get("n")),
+            "⭐ تقييم المنافس": _cmp_stars_txt(r.get("التقييم"), r.get("عدد التقييمات")),
+            "شارات منتجنا": _cmp_nudges_txt((_pi.get(calc.noon_track_key(sku)) or {}).get("nud")),
+            "شارات المنافس": _cmp_nudges_txt(r.get("ترتيب/شارات")),
             "منافسين أرخص مننا": cheaper, "المنافسين الأرخص": _names, "رابط 1": (_ln[0] if len(_ln) > 0 else None), "رابط 2": (_ln[1] if len(_ln) > 1 else None), "رابط 3": (_ln[2] if len(_ln) > 2 else None),
             "وسيط أسعار المنافسين": round(float(g["سعر المنافس"].median()), 2),
             "كل المنافسين": len(g),
@@ -12228,6 +12292,7 @@ def _cmp_cheaper_cards(v, df, imgs, links, lim, only_cheaper=True):
     """كارت لكل صنف: منتجنا + كل المنافسين الأرخص مننا بأسمائهم وأسعارهم وروابطهم."""
     import html as _h
     out = []
+    _pinfo = _cmp_prod_info()
     for _, r in v.head(lim).iterrows():
         sku = r["SKU"]
         g = df[df["SKU تبعنا"] == sku]
@@ -12237,6 +12302,7 @@ def _cmp_cheaper_cards(v, df, imgs, links, lim, only_cheaper=True):
         if g.empty:
             continue
         k = calc.noon_track_key(sku)
+        _oi = _pinfo.get(k) or {}
         im = imgs.get(k)
         our_a = (f'<a href="{_h.escape(links[k])}" target="_blank" style="color:#7dd3fc;">افتح منتجنا ↗</a>' if links.get(k) else "")
         rows = []
@@ -12249,6 +12315,8 @@ def _cmp_cheaper_cards(v, df, imgs, links, lim, only_cheaper=True):
             rows.append(f'<tr><td style="padding:3px 8px;">{cimg}</td>'
                         f'<td style="padding:3px 8px;max-width:260px;font-size:12px;color:#cbd5e1;">{_h.escape(str(c.get("اسم منتج المنافس") or "")[:90])}</td>'
                         f'<td style="padding:3px 8px;"><b>{_h.escape(str(c.get("بائع المنافس") or "—"))}</b></td>'
+                        f'<td style="padding:3px 8px;white-space:nowrap;">{_cmp_stars_html(c.get("التقييم"), c.get("عدد التقييمات"))}</td>'
+                        f'<td style="padding:3px 8px;max-width:220px;">{_cmp_nudges_html(c.get("ترتيب/شارات"))}</td>'
                         f'<td style="padding:3px 8px;" dir="ltr">{c["سعر المنافس"]:g}</td>'
                         f'<td style="padding:3px 8px;" dir="ltr">{c["الفرق (المنافس - إحنا)"]:+g}</td>'
                         f'<td style="padding:3px 8px;" dir="ltr">{_h.escape(str(c.get("SKU المنافس") or ""))}</td>'
@@ -12259,10 +12327,10 @@ def _cmp_cheaper_cards(v, df, imgs, links, lim, only_cheaper=True):
   {('<img src="%s" style="width:72px;height:72px;object-fit:contain;border-radius:8px;background:#fff;">' % _h.escape(im)) if im else ''}
   <div style="line-height:1.6;"><b>{_h.escape(str(r.get("المنتج") or "")[:80])}</b>
    <span style="color:#64748b;" dir="ltr"> ({_h.escape(str(sku))})</span><br>
-   سعرنا: <b><bdi>{r["سعرنا"]:g}</bdi></b> &nbsp; 🔥 مبيع 30 يوم: <b>{int(r.get("مبيع 30 يوم", 0) or 0)}</b> &nbsp; {our_a}</div>
+   سعرنا: <b><bdi>{r["سعرنا"]:g}</bdi></b> &nbsp; 🔥 مبيع 30 يوم: <b>{int(r.get("مبيع 30 يوم", 0) or 0)}</b> &nbsp; تقييمنا: {_cmp_stars_html(_oi.get("r"), _oi.get("n"))} &nbsp; {our_a}<br>{_cmp_nudges_html(_oi.get("nud"))}</div>
  </div>
  <table style="width:100%;margin-top:6px;font-size:13px;border-collapse:collapse;color:#e2e8f0;">
-  <tr style="color:#94a3b8;"><th style="text-align:right;padding:3px 8px;">صورته</th><th style="text-align:right;padding:3px 8px;">منتج المنافس</th><th style="text-align:right;padding:3px 8px;">المنافس</th><th style="text-align:right;padding:3px 8px;">سعره</th>
+  <tr style="color:#94a3b8;"><th style="text-align:right;padding:3px 8px;">صورته</th><th style="text-align:right;padding:3px 8px;">منتج المنافس</th><th style="text-align:right;padding:3px 8px;">المنافس</th><th style="text-align:right;padding:3px 8px;">التقييم</th><th style="text-align:right;padding:3px 8px;">الشارات</th><th style="text-align:right;padding:3px 8px;">سعره</th>
    <th style="text-align:right;padding:3px 8px;">الفرق</th><th style="text-align:right;padding:3px 8px;">SKU</th><th style="text-align:right;padding:3px 8px;">الرابط</th></tr>
   {"".join(rows)}
  </table>
@@ -12445,6 +12513,7 @@ def _cmp_reviews_view(df):
         return
     imgs = _cmp_images(df)
     sales = _cmp_sales30()
+    _pinfo_rv = _cmp_prod_info()
     try:
         import deep_translator  # noqa: F401
         _can_ar = True
@@ -12467,10 +12536,17 @@ def _cmp_reviews_view(df):
     if theme_map:
         tb = []
         for th, d in sorted(theme_map.items(), key=lambda x: -len(x[1])):
-            top = sorted(d.values(), key=lambda x: -(x[2] or 0))[:3]
-            tb.append({"الشكوى": th, "عدد منتجاتنا": len(d),
-                       "أمثلة (الأكثر مبيعاً)": " | ".join(f"{x[0]}" for x in top)})
-        st.dataframe(pd.DataFrame(tb), use_container_width=True, hide_index=True)
+            top = sorted(d.items(), key=lambda x: -(x[1][2] or 0))[:3]
+            row = {"الشكوى": th, "عدد منتجاتنا": len(d)}
+            for i_ in range(3):
+                row[f"صورة {i_ + 1}"] = imgs.get(top[i_][0]) if i_ < len(top) else None
+            row["أمثلة (الأكثر مبيعاً)"] = " | ".join(f"{x[1][1][:38]} ({x[1][0]})" for x in top)
+            tb.append(row)
+        _cfg = {f"صورة {i_}": st.column_config.ImageColumn(f"صورة {i_}", width="small") for i_ in (1, 2, 3)}
+        try:
+            st.dataframe(pd.DataFrame(tb), use_container_width=True, hide_index=True, column_config=_cfg, row_height=64)
+        except TypeError:
+            st.dataframe(pd.DataFrame(tb), use_container_width=True, hide_index=True, column_config=_cfg)
         st.caption("التصنيف تلقائي بالكلمات المفتاحية من ملخص نون، فهو تقريبي. اختر شكوى من القائمة تحت لعرض المنتجات المتأثرة.")
     else:
         st.success("لا توجد شكاوى ظاهرة في ملخصات منتجاتنا الحالية.")
@@ -12538,11 +12614,19 @@ def _cmp_reviews_view(df):
         if not li:
             li = "<div style='color:#94a3b8;'>لا يوجد ملخص لهذا الصنف</div>"
         sub = f" • {_h.escape(seller)}" if seller else (f" • مبيع 30 يوم: {sl}" if sl else "")
+        _pi_ = _pinfo_rv.get(k)
+        if _pi_ is None and who == "المنافسون":
+            _g_ = df[df["SKU المنافس"] == sku]
+            _pi_ = {"r": _g_["التقييم"].iloc[0], "n": _g_["عدد التقييمات"].iloc[0] if "عدد التقييمات" in _g_.columns else None,
+                    "nud": _g_["ترتيب/شارات"].iloc[0] if "ترتيب/شارات" in _g_.columns else ""} if not _g_.empty else {}
+        _pi_ = _pi_ or {}
+        _stars_nud = _cmp_stars_html(_pi_.get("r"), _pi_.get("n")) + " &nbsp; " + _cmp_nudges_html(_pi_.get("nud"))
         badge = f"<span style='background:#7f1d1d;color:#fecaca;border-radius:8px;padding:1px 8px;font-size:12px;margin-right:8px;'>⚠️ {nn} ملاحظة سلبية</span>" if nn else ""
         st.markdown(
             f'<div style="background:#0f172a;border:1px solid {"#7f1d1d" if nn >= 2 else "#334155"};border-radius:12px;padding:10px 14px;margin:8px 0;direction:rtl;color:#e2e8f0;">'
             f'<div style="display:flex;align-items:center;">{img_html}<div><b dir="ltr" style="display:block;text-align:left;">{_h.escape(name[:90])}</b>'
-            f'<div style="font-size:12px;color:#94a3b8;" dir="ltr">{_h.escape(sku)}{sub}{badge}</div></div></div>'
+            f'<div style="font-size:12px;color:#94a3b8;" dir="ltr">{_h.escape(sku)}{sub}{badge}</div>'
+            f'<div style="margin-top:4px;">{_stars_nud}</div></div></div>'
             f'<div style="font-size:12px;color:#fbbf24;margin-top:8px;">⭐ ملخص التقييمات من نون (بالذكاء الاصطناعي)</div>'
             f'{li}</div>', unsafe_allow_html=True)
     if n == 0:
@@ -12693,7 +12777,7 @@ def _cmp_page_body():
         v["مبيع 30 يوم"] = v["SKU تبعنا"].map(lambda k: _sl.get(calc.noon_track_key(k), 0))
         v = v.sort_values(["مبيع 30 يوم", "الفرق %"], ascending=[False, True], na_position="last")
         cols = [c for c in ["الصورة", "SKU تبعنا", "اسم منتجنا", "مبيع 30 يوم", "سعرنا", "SKU المنافس", "بائع المنافس", "سعر المنافس",
-                            "الفرق (المنافس - إحنا)", "الفرق %", "أرخص من مين", "التقييم", "FBN", "الحالة", "آخر تحديث"] if c in v.columns]
+                            "الفرق (المنافس - إحنا)", "الفرق %", "أرخص من مين", "التقييم", "عدد التقييمات", "ترتيب/شارات", "FBN", "الحالة", "آخر تحديث"] if c in v.columns]
         st.caption(f"المعروض {len(v)} من {len(df)}")
         st.dataframe(_cmp_style_rows(v[cols], "أرخص من مين", {"المنافس أرخص": RED, "إحنا أرخص": GREEN, "نفس السعر": GREY}),
                      use_container_width=True, hide_index=True,
