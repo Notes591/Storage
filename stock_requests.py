@@ -682,6 +682,88 @@ def _build_npc():
             st.markdown("**كل دفعة وشهور الأوردرات اللي غطّتها**")
             st.dataframe(pays.style.format({"إجمالي المدفوع": "{:,.0f}"}), use_container_width=True, hide_index=True)
 
+    # ══ ملخص شهر التسليم: كام اتسلّم وكام اتدفع وكام لسه (تجميع جوه SQL — عدّ بس من غير سحب صفوف) ══
+    def delivered_month_summary(q, pd, stores, month, not_sale, rc):
+        ctx = _sr_ctx(q)
+        fin = _fin_ctx(q)
+        if not ctx or not fin:
+            return None
+        t, c = ctx
+        ft, fc = fin
+        if "Item Nr" not in fc:
+            return None
+        sql = ("""
+WITH sr AS (
+  SELECT "{st}" AS store, btrim("{it}") AS item, upper(btrim(COALESCE("{ss}",''))) AS status, {gmv} AS gmv
+  FROM sheet_copy."{t}"
+  WHERE (%(st)s::text[] IS NULL OR "{st}" = ANY(%(st)s)) AND left(btrim(COALESCE("{dt}",'')),7) = %(m)s
+),
+fi AS (
+  SELECT btrim("{fit}") AS item,
+         (array_agg(btrim(COALESCE("{fref}",'')) ORDER BY ("{fty}" <> 'order'), btrim(COALESCE("{fd}",''))) FILTER (WHERE btrim(COALESCE("{fref}",'')) LIKE 'PS-%%'))[1] AS ref
+  FROM sheet_copy."{ft}" WHERE "{fty}" IN ('order','order_update') AND btrim(COALESCE("{fit}",'')) IN (SELECT item FROM sr) GROUP BY 1
+)
+SELECT sr.store, sr.status, fi.ref, (fi.item IS NOT NULL) AS seen, count(*) AS n, COALESCE(sum(sr.gmv),0) AS gmv
+FROM sr LEFT JOIN fi ON fi.item = sr.item GROUP BY 1,2,3,4
+""").format(st=c["store"], it=c["item_nr"], ss=c["status"], gmv=_nt('"%s"' % c["gmv_lcy"]), t=t, dt=c["delivered_timestamp"],
+            ft=ft, fit=fc["Item Nr"], fref=fc["Reference Nr"], fty=fc["Transaction Type"], fd=fc["Transaction Date"])
+        cc, rr = q(sql, {"st": list(stores) if stores else None, "m": month})
+        df = pd.DataFrame(rr, columns=cc)
+        if df.empty:
+            return df
+        df["gmv"] = pd.to_numeric(df["gmv"], errors="coerce").fillna(0.0)
+        df["ref"] = df["ref"].where(df["ref"].notna(), "").astype(str).replace({"None": "", "nan": ""})
+        paid = {}
+        if rc is not None and not rc.empty:
+            for _, x in rc.iterrows():
+                paid[(x["المتجر"], x["الكشف"])] = str(x["الحالة"]).startswith("✅")
+        ns = set(not_sale)
+
+        def one(r):
+            if r["status"] in ns:
+                return "↩️ مرتجع/ملغي (مش بيع)"
+            if r["ref"]:
+                return "✅ اتسلّم وظهر واتدفع" if paid.get((r["store"], r["ref"])) else "🟡 اتسلّم وظهر في كشف ولسه ماتحوّلش"
+            if r["seen"]:
+                return "🟡 ظهر في الدفتر من غير كشف"
+            return "🔴 اتسلّم ولسه ماظهرش في أي كشف"
+        df["الموقف"] = df.apply(one, axis=1)
+        out = df.groupby("الموقف").agg(**{"عدد": ("n", "sum"), "قيمة البيع": ("gmv", "sum")}).reset_index()
+        order = ["✅ اتسلّم وظهر واتدفع", "🟡 اتسلّم وظهر في كشف ولسه ماتحوّلش", "🟡 ظهر في الدفتر من غير كشف", "🔴 اتسلّم ولسه ماظهرش في أي كشف", "↩️ مرتجع/ملغي (مش بيع)"]
+        out["_o"] = out["الموقف"].map({k: i for i, k in enumerate(order)})
+        return out.sort_values("_o").drop(columns="_o").reset_index(drop=True)
+
+    def render_delivered_month(st, pd, q, stores, rc, not_sale):
+        import datetime as _dt
+        st.markdown("**📆 اللي اتسلّم في شهر معين: اتدفع وكام لسه**")
+        today = _dt.date.today()
+        ml, y, m = [], today.year, today.month
+        for _ in range(14):
+            ml.append(f"{y:04d}-{m:02d}")
+            m -= 1
+            if m == 0:
+                y, m = y - 1, 12
+        c1, c2 = st.columns([1, 2])
+        mon = c1.selectbox("شهر التسليم", ml, index=min(1, len(ml) - 1), key="dm_month")
+        if not c2.button("📥 احسب الشهر ده", key="dm_go"):
+            return
+        with st.spinner("بحسب..."):
+            try:
+                res = delivered_month_summary(q, pd, stores, mon, not_sale, rc)
+            except Exception as e:
+                st.error(f"تعذّر الحساب: {e}")
+                return
+        if res is None:
+            st.warning("تقرير المبيعات أو الدفتر مش لاقي أعمدتهم.")
+            return
+        if res.empty:
+            st.info("مفيش أوردرات اتسلّمت في الشهر ده.")
+            return
+        tot = int(res["عدد"].sum())
+        st.dataframe(res.style.format({"عدد": "{:,.0f}", "قيمة البيع": "{:,.0f}"}), use_container_width=True, hide_index=True)
+        st.caption(f"إجمالي {tot:,} صنف اتسلّم في {mon}. «قيمة البيع» = سعر البيع في تقرير المبيعات شامل الضريبة (مش اللي نون هتحوّله بعد الرسوم). "
+                   "«اتدفع» = كشفه اتحوّل بالكامل حسب «تسوية الكشوف والدفعات»؛ «لسه ماتحوّلش» = كشفه اتحوّل جزء أو ما اتحوّلش.")
+
     import types as _types
     return _types.SimpleNamespace(**{k: v for k, v in locals().items() if not k.startswith("__") and k != "_types"})
 
@@ -16490,6 +16572,13 @@ if st.session_state["nav_page"] == "tab_accts":
                                            + (f" · الدفتر بيبدأ من {_ls} فاللي اتسلّم قبله مش محسوب." if _ls else ""))
                                 _show = [c for c in ("order_nr", "item_nr", "sku", "delivered_at", "أيام من التسليم", "الحالة", "حالة تقرير المبيعات", "Store") if c in _pd_.columns]
                                 st.dataframe(_pd_[_show], use_container_width=True, hide_index=True)
+                            if _lok and _npc is not None:
+                                st.markdown("---")
+                                try:
+                                    _npc.render_delivered_month(st, pd, _pg_q, tuple(_sel) if _sel else None, _rc,
+                                                                st.session_state.get("acct_pend_notsale") or [])
+                                except Exception as _e:
+                                    st.warning(f"تعذّر عرض ملخص الشهر: {_e}")
                         else:
                             _raw_df = _S["df"].drop(columns=[c for c in ("_d",) if c in _S["df"].columns])
                             st.dataframe(_raw_df, use_container_width=True, hide_index=True)
