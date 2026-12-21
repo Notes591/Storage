@@ -683,176 +683,6 @@ def _build_npc():
             st.markdown("**كل دفعة وشهور الأوردرات اللي غطّتها**")
             st.dataframe(pays.style.format({"إجمالي المدفوع": "{:,.0f}"}), use_container_width=True, hide_index=True)
 
-
-    # ══ 3) المباع (تقرير المبيعات) وموقفه من الدفع ═══════════════════════════════════════════════
-    def sold_items(q, stores, m_from, m_to):
-        """أصناف تقرير المبيعات في شهور الأوردر المختارة + أول كشف PS- ظهرت فيه + هل ظهرت في الدفتر أصلاً."""
-        ctx = _sr_ctx(q)
-        fin = _fin_ctx(q)
-        if not ctx or not fin:
-            return None
-        t, c = ctx
-        ft, fc = fin
-        if "Item Nr" not in fc:
-            return None
-        sql = ("""
-    WITH sr AS (
-      SELECT "{st}" AS store, btrim("{it}") AS item_nr, btrim(COALESCE("{sku}",'')) AS sku, upper(btrim(COALESCE("{ss}",''))) AS status,
-             {gmv} AS gmv, left(btrim(COALESCE("{ot}",'')),7) AS om, btrim(COALESCE("{dt}",'')) AS dlv
-      FROM sheet_copy."{t}"
-      WHERE (%(st)s::text[] IS NULL OR "{st}" = ANY(%(st)s)) AND left(btrim(COALESCE("{ot}",'')),7) BETWEEN %(m1)s AND %(m2)s
-    ),
-    fi AS (
-      SELECT btrim("{fit}") AS item,
-             (array_agg(btrim(COALESCE("{fref}",'')) ORDER BY ("{fty}" <> 'order'), btrim(COALESCE("{fd}",''))) FILTER (WHERE btrim(COALESCE("{fref}",'')) LIKE 'PS-%%'))[1] AS ref
-      FROM sheet_copy."{ft}" WHERE btrim(COALESCE("{fit}",'')) <> '' AND "{fty}" IN ('order','order_update') GROUP BY 1
-    )
-    SELECT sr.*, (fi.item IS NOT NULL) AS seen, fi.ref FROM sr LEFT JOIN fi ON fi.item = sr.item_nr
-    """).format(st=c["store"], it=c["item_nr"], sku=c.get("sku", c["item_nr"]), ss=c["status"], gmv=_nt('"%s"' % c["gmv_lcy"]), ot=c["order_timestamp"],
-                dt=c["delivered_timestamp"], t=t, ft=ft, fit=fc["Item Nr"], fref=fc["Reference Nr"], fty=fc["Transaction Type"], fd=fc["Transaction Date"])
-        cc, rr = q(sql, {"st": list(stores) if stores else None, "m1": m_from, "m2": m_to})
-        return cc, rr
-
-
-    def first_statement_date(q, stores):
-        fin = _fin_ctx(q)
-        if not fin:
-            return None
-        ft, fc = fin
-        cc, rr = q('SELECT MIN(left(btrim("%s"),10)) FROM sheet_copy."%s" WHERE btrim(COALESCE("%s",\'\')) LIKE \'PS-%%%%\' AND btrim("%s") ~ \'^[0-9]{4}-\' AND (%%(st)s::text[] IS NULL OR "%s" = ANY(%%(st)s))'
-                   % (fc["Transaction Date"], ft, fc["Reference Nr"], fc["Transaction Date"], fc["Store"]), {"st": list(stores) if stores else None})
-        return rr[0][0] if rr and rr[0][0] else None
-
-
-    CLASSES = ["✅ اتدفع", "🟡 في كشف ولسه ماتحوّلش", "🔴 لسه ماظهرش في كشف", "⚪ كشفه قبل أقدم كشف محمّل", "📦 لسه ماتسلّمش", "↩️ مرتجع/ملغي (مش بيع)"]
-
-
-    def classify(pd, cc, rr, rc, not_sale, first_stmt):
-        from datetime import datetime, timedelta
-        df = pd.DataFrame(rr, columns=cc)
-        if df.empty:
-            return df
-        df["gmv"] = pd.to_numeric(df["gmv"], errors="coerce").fillna(0.0)
-        df["ref"] = df["ref"].where(df["ref"].notna(), "").astype(str).replace({"None": "", "nan": ""})
-        df["seen"] = df["seen"].fillna(False).astype(bool)
-        paid = {}
-        if rc is not None and not rc.empty:
-            for _, x in rc.iterrows():
-                paid[(x["المتجر"], x["الكشف"])] = (str(x["الحالة"]), float(x["المتبقي"]), float(x["قيمة الكشف"]))
-        cut = None
-        if first_stmt:
-            try:
-                cut = datetime.fromisoformat(str(first_stmt)[:10]) - timedelta(days=BEFORE_STMT_DAYS)
-            except Exception:
-                cut = None
-        ns = set(not_sale)
-
-        def one(r):
-            if r["status"] in ns:
-                return CLASSES[5]
-            if not r["dlv"]:
-                return CLASSES[4]
-            if r["ref"]:
-                p = paid.get((r["store"], r["ref"]))
-                if p and p[0].startswith("✅"):
-                    return CLASSES[0]
-                return CLASSES[1]
-            if r["seen"]:
-                return CLASSES[1]
-            if cut is not None:
-                try:
-                    if datetime.fromisoformat(str(r["dlv"]).replace(" UTC", "")[:19].replace("T", " ")) < cut:
-                        return CLASSES[3]
-                except Exception:
-                    pass
-            return CLASSES[2]
-        df["الموقف"] = df.apply(one, axis=1)
-        return df
-
-
-    def month_summary(pd, df):
-        if df.empty:
-            return pd.DataFrame()
-        n = df.pivot_table(index="om", columns="الموقف", values="item_nr", aggfunc="count", fill_value=0)
-        v = df.pivot_table(index="om", columns="الموقف", values="gmv", aggfunc="sum", fill_value=0.0)
-        cols = [c for c in CLASSES if c in n.columns]
-        out = pd.DataFrame({"شهر الأوردر": n.index})
-        for c in cols:
-            out[c + " (عدد)"] = n[c].values
-            out[c + " (قيمة)"] = v[c].values
-        return out
-
-
-    def render_sold_unpaid(st, pd, q, stores, rc, ver=0):
-        st.markdown("**💰 اللي اتباع (حسب تقرير المبيعات) وموقفه من الدفع**")
-        ctx = _sr_ctx(q)
-        if not ctx:
-            st.warning("تاب Noon_SalesReport_API مش موجود في PostgreSQL أو أعمدته مختلفة.")
-            return
-        counts = sales_status_counts(q, stores)
-        if not counts:
-            st.info("تقرير المبيعات فاضي للمتاجر دي.")
-            return
-        dflt = default_not_sale(list(counts.keys()))
-        c1, c2, c3 = st.columns([2, 1, 1])
-        not_sale = c1.multiselect("حالات تقرير المبيعات اللي مش بيع (مرتجع/ملغي)", list(counts.keys()), default=dflt, key="sup_notsale",
-                                  format_func=lambda s: f"{s} ({counts[s]:,})",
-                                  help="CIR = مرتجع من العميل. غيّر الاختيار لو في حالة تانية تعتبرها مرتجع. الحالات الموجودة عندك مع عددها ظاهرة.")
-        import datetime as _dt
-        today = _dt.date.today()
-        mlist = []
-        y, m = today.year, today.month
-        for _ in range(14):
-            mlist.append(f"{y:04d}-{m:02d}")
-            m -= 1
-            if m == 0:
-                y, m = y - 1, 12
-        mlist = sorted(mlist)
-        m1 = c2.selectbox("من شهر الأوردر", mlist, index=0, key="sup_m1")
-        m2 = c3.selectbox("لحد شهر", mlist, index=len(mlist) - 1, key="sup_m2")
-        if m1 > m2:
-            m1, m2 = m2, m1
-        if not st.button("📥 احسب", key="sup_go"):
-            st.caption("اضغط «احسب» (بيقرا تقرير المبيعات ويقارنه بكشوف نون).")
-            return
-        with st.spinner("بقارن تقرير المبيعات بالكشوف..."):
-            try:
-                res = sold_items(q, stores, m1, m2)
-                if res is None:
-                    st.warning("أعمدة الدفتر (Item Nr / Reference Nr) مش لاقيها.")
-                    return
-                df = classify(pd, res[0], res[1], rc, not_sale, first_statement_date(q, stores))
-            except Exception as e:
-                st.error(f"تعذّر الحساب: {e}")
-                return
-        if df.empty:
-            st.info("مفيش أصناف في الشهور دي.")
-            return
-        summ = month_summary(pd, df)
-        tot = df.groupby("الموقف").agg(عدد=("item_nr", "count"), قيمة=("gmv", "sum")).reindex(CLASSES).fillna(0)
-        st.markdown("**الإجمالي**")
-        st.dataframe(tot.reset_index().rename(columns={"الموقف": "الموقف"}).style.format({"عدد": "{:,.0f}", "قيمة": "{:,.0f}"}), use_container_width=True, hide_index=True)
-        st.markdown("**بالشهر**")
-        st.dataframe(summ.style.format({c: "{:,.0f}" for c in summ.columns if c != "شهر الأوردر"}), use_container_width=True, hide_index=True)
-        st.caption("«القيمة» = سعر البيع في تقرير المبيعات (gmv_lcy) شامل الضريبة، مش اللي نون هتدفعه بعد العمولة. "
-                   "🔴 = اتسلّم ومالوش أي صف في الدفتر (ده اللي يتفتح له تذكرة لو عدّى أسبوعين). ⚪ = اتسلّم قبل أقدم كشف عندنا بأكتر من 14 يوم، يعني كشفه ما اتحمّلش، مش بالضرورة ما اتدفعش. "
-                   "🟡 = ظهر في كشف بس الكشف لسه ماتحوّلش (من «تسوية الكشوف والدفعات»).")
-        show = st.multiselect("اعرض الأصناف اللي موقفها", CLASSES[1:4], default=[CLASSES[2]], key="sup_show")
-        d2 = df[df["الموقف"].isin(show)].copy()
-        if not d2.empty:
-            d2 = d2[["store", "item_nr", "sku", "status", "om", "dlv", "gmv", "ref", "الموقف"]].rename(columns={"store": "المتجر", "om": "شهر الأوردر", "dlv": "اتسلّم", "gmv": "السعر", "ref": "الكشف"})
-            st.dataframe(d2.sort_values(["شهر الأوردر", "اتسلّم"]), use_container_width=True, hide_index=True)
-            try:
-                import io
-                buf = io.BytesIO()
-                with pd.ExcelWriter(buf, engine="openpyxl") as w:
-                    summ.to_excel(w, sheet_name="بالشهر", index=False)
-                    d2.to_excel(w, sheet_name="الأصناف", index=False)
-                st.download_button("⬇️ تحميل (Excel)", data=buf.getvalue(), file_name=f"noon_sold_unpaid_{m1}_{m2}.xlsx",
-                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="sup_dl")
-            except Exception:
-                pass
-
     import types as _types
     return _types.SimpleNamespace(**{k: v for k, v in locals().items() if not k.startswith("__") and k != "_types"})
 
@@ -15884,8 +15714,8 @@ if st.session_state["nav_page"] == "tab_accts":
                         st.caption((f"الرصيد = المستحق (شامل الضريبة {_k['earned']:,.0f}) − المدفوع = {_bal:,.0f} " if _vk > 1 else f"الرصيد = المستحق − المدفوع = {_bal:,.0f} ") +
                                    f"({'مدفوع أكتر من المستحق في الفترة دي — غالباً رصيد من قبل 1/10' if _bal < 0 else 'لسه مستحق لك'}). "
                                    f"ملحوظة: بيان الفترة من تاريخ أول كشف تم سحبه فقط. "
-                                   + ("الدفعات دي غطّت أوردرات أنهي شهور؟ شوف «🧾 الكشوف والدفعات». واللي اتباع ولسه ماتدفعش: «💰 المباع ولسه ماتدفعش»." if _bal < 0 else ""))
-                        _sub = st.radio("العرض", ["📊 ملخص زي نون", "💹 ربحية المنتجات", "🆕 آخر أوردر", "🏷️ العمولة والتوصيل", "🧾 الكشوف والدفعات", "🧮 تسوية الكشوف والدفعات", "🔔 تعديلات رجعية", "📑 مطابقة العقود", "🔎 تحليل دفعات", "💰 المباع ولسه ماتدفعش", "📦 حسب الصنف (SKU)", "📅 يومي", "⏳ اتسلّمت ولسه ماظهرتش", "📄 كل الصفوف", "⚡ نون مينتس"],
+                                   + ("الدفعات دي غطّت أوردرات أنهي شهور؟ شوف «🧾 الكشوف والدفعات»." if _bal < 0 else ""))
+                        _sub = st.radio("العرض", ["📊 ملخص زي نون", "💹 ربحية المنتجات", "🆕 آخر أوردر", "🏷️ العمولة والتوصيل", "🧾 الكشوف والدفعات", "🧮 تسوية الكشوف والدفعات", "🔔 تعديلات رجعية", "📑 مطابقة العقود", "🔎 تحليل دفعات", "📦 حسب الصنف (SKU)", "📅 يومي", "⏳ اتسلّمت ولسه ماظهرتش", "📄 كل الصفوف", "⚡ نون مينتس"],
                                         horizontal=True, key="acct_noon_view", label_visibility="collapsed")
                         if _sub.startswith("⚡"):
                             render_noon_minutes_accounts()
@@ -16611,11 +16441,6 @@ if st.session_state["nav_page"] == "tab_accts":
                                     if not _rd["n"]:
                                         st.warning("الرقم ده مش موجود في دفتر نون (Noon_Finance_API).")
                                 st.caption("بيطلّع كل صفوف الدفتر اللي رقم الكشف بتاعها = الرقم ده، بنفس أعمدة الدفتر (شاملة الضريبة).")
-                        elif _sub.startswith("💰"):
-                            if not _lok or _npc is None:
-                                st.info("التاب ده محتاج PostgreSQL (الملخص السريع شغال) وملف noon_paycheck.py جنب البرنامج.")
-                            else:
-                                _npc.render_sold_unpaid(st, pd, _pg_q, tuple(_sel) if _sel else None, _rc, _nver)
                         elif _sub.startswith("📦"):
                             _sk = _S["skus"]
                             _q = st.text_input("🔍 بحث SKU", key="acct_noon_skuq")
