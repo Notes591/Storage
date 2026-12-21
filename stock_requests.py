@@ -517,6 +517,11 @@ def _pg_iter(title, chunk=15000):
 # ═══════════════ نون: ملخص الدفتر محسوب جوه PostgreSQL (بدل ما نحمّل 179 ألف صف) ═══════════════
 # استعلامات SQL (في ملف acct_sql.py جنب التطبيق) — بنحمّل كل أسمائها هنا
 import acct_sql as _asql
+try:
+    import noon_paycheck as _npc      # ربط تقرير المبيعات بالكشوف والدفعات (ملف جنب البرنامج)
+except Exception as _npc_e:
+    _npc = None
+    print('noon_paycheck import failed ->', _npc_e)
 globals().update({_k: _v for _k, _v in vars(_asql).items() if _k.startswith("NOON_") or _k in ("_N_TYPED", "_nt", "_EARN")})
 
 
@@ -15538,8 +15543,9 @@ if st.session_state["nav_page"] == "tab_accts":
                         _bal = _k["balance"]
                         st.caption((f"الرصيد = المستحق (شامل الضريبة {_k['earned']:,.0f}) − المدفوع = {_bal:,.0f} " if _vk > 1 else f"الرصيد = المستحق − المدفوع = {_bal:,.0f} ") +
                                    f"({'مدفوع أكتر من المستحق في الفترة دي — غالباً رصيد من قبل 1/10' if _bal < 0 else 'لسه مستحق لك'}). "
-                                   f"ملحوظة: بيان الفترة من تاريخ أول كشف تم سحبه فقط.")
-                        _sub = st.radio("العرض", ["📊 ملخص زي نون", "💹 ربحية المنتجات", "🆕 آخر أوردر", "🏷️ العمولة والتوصيل", "🧾 الكشوف والدفعات", "🧮 تسوية الكشوف والدفعات", "🔔 تعديلات رجعية", "📑 مطابقة العقود", "🔎 تحليل دفعات", "📦 حسب الصنف (SKU)", "📅 يومي", "⏳ اتسلّمت ولسه ماظهرتش", "📄 كل الصفوف", "⚡ نون مينتس"],
+                                   f"ملحوظة: بيان الفترة من تاريخ أول كشف تم سحبه فقط. "
+                                   + ("الدفعات دي غطّت أوردرات أنهي شهور؟ شوف «🧾 الكشوف والدفعات». واللي اتباع ولسه ماتدفعش: «💰 المباع ولسه ماتدفعش»." if _bal < 0 else ""))
+                        _sub = st.radio("العرض", ["📊 ملخص زي نون", "💹 ربحية المنتجات", "🆕 آخر أوردر", "🏷️ العمولة والتوصيل", "🧾 الكشوف والدفعات", "🧮 تسوية الكشوف والدفعات", "🔔 تعديلات رجعية", "📑 مطابقة العقود", "🔎 تحليل دفعات", "💰 المباع ولسه ماتدفعش", "📦 حسب الصنف (SKU)", "📅 يومي", "⏳ اتسلّمت ولسه ماظهرتش", "📄 كل الصفوف", "⚡ نون مينتس"],
                                         horizontal=True, key="acct_noon_view", label_visibility="collapsed")
                         if _sub.startswith("⚡"):
                             render_noon_minutes_accounts()
@@ -16239,6 +16245,9 @@ if st.session_state["nav_page"] == "tab_accts":
                             _pm = _S["payments"]
                             if not _pm.empty:
                                 st.dataframe(_pm, use_container_width=True, hide_index=True, column_config=_acct_fmt(_pm))
+                            if _lok and _npc is not None:
+                                st.markdown("---")
+                                _npc.render_pay_months(st, pd, _pg_q, tuple(_sel) if _sel else None, _rc)
                             st.markdown("**⬇️ تحميل كشف / دفعة (Excel)**")
                             _refs = []
                             for _d_ in (_stm, _pm):
@@ -16262,6 +16271,11 @@ if st.session_state["nav_page"] == "tab_accts":
                                     if not _rd["n"]:
                                         st.warning("الرقم ده مش موجود في دفتر نون (Noon_Finance_API).")
                                 st.caption("بيطلّع كل صفوف الدفتر اللي رقم الكشف بتاعها = الرقم ده، بنفس أعمدة الدفتر (شاملة الضريبة).")
+                        elif _sub.startswith("💰"):
+                            if not _lok or _npc is None:
+                                st.info("التاب ده محتاج PostgreSQL (الملخص السريع شغال) وملف noon_paycheck.py جنب البرنامج.")
+                            else:
+                                _npc.render_sold_unpaid(st, pd, _pg_q, tuple(_sel) if _sel else None, _rc, _nver)
                         elif _sub.startswith("📦"):
                             _sk = _S["skus"]
                             _q = st.text_input("🔍 بحث SKU", key="acct_noon_skuq")
@@ -16289,6 +16303,19 @@ if st.session_state["nav_page"] == "tab_accts":
                                 _f, _ord_all = _noon_full_load()
                                 _o = _ord_all[_ord_all["Store"].isin(_sel)] if _ord_all is not None and not _ord_all.empty and "Store" in _ord_all.columns and _sel else _ord_all
                                 _pd_ = calc.acct_noon_pending(_f, _o) if _o is not None else pd.DataFrame()
+                            _sr_drop = 0
+                            if _pd_ is not None and not _pd_.empty and _lok and _npc is not None:
+                                try:      # نستبعد اللي حالته في تقرير المبيعات مرتجع/ملغي (زي CIR) — مفيش فلوس جاية له
+                                    _cnt_ = _npc.sales_status_counts(_pg_q, tuple(_sel) if _sel else None)
+                                    _ns_ = st.multiselect("حالات تقرير المبيعات اللي مش بيع (بتتشال من القايمة دي)", list(_cnt_.keys()),
+                                                          default=_npc.default_not_sale(list(_cnt_.keys())), key="acct_pend_notsale",
+                                                          format_func=lambda s_: f"{s_} ({_cnt_[s_]:,})",
+                                                          help="CIR = مرتجع من العميل. الأوردر المرتجع نون مش بتدفع مبيعته فمش متأخر.")
+                                    _pd_, _sr_drop = _npc.apply_sales_status(_pg_q, pd, _pd_, tuple(_sel) if _sel else None, _ns_)
+                                except Exception as _e:
+                                    print("sales-status filter failed ->", _e)
+                            if _sr_drop:
+                                st.caption(f"↩️ اتشال {_sr_drop:,} صنف حالته في تقرير المبيعات مرتجع/ملغي.")
                             if _pd_ is None or _pd_.empty:
                                 st.success("كل الأوردرات المسلّمة ظاهرة في كشوف المالية ✅")
                             else:
@@ -16296,7 +16323,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                 _ls = _pd_.attrs.get("ledger_start")
                                 st.caption(f"{len(_pd_):,} صنف اتسلّم ومالوش صف مالي: ⚠️ متأخر (أكتر من أسبوع) {_late:,} · عادي (أقل من أسبوع، نون بتضيفه في الكشف الجاي) {len(_pd_) - _late:,}"
                                            + (f" · الدفتر بيبدأ من {_ls} فاللي اتسلّم قبله مش محسوب." if _ls else ""))
-                                _show = [c for c in ("order_nr", "item_nr", "sku", "delivered_at", "أيام من التسليم", "الحالة", "Store") if c in _pd_.columns]
+                                _show = [c for c in ("order_nr", "item_nr", "sku", "delivered_at", "أيام من التسليم", "الحالة", "حالة تقرير المبيعات", "Store") if c in _pd_.columns]
                                 st.dataframe(_pd_[_show], use_container_width=True, hide_index=True)
                         else:
                             _raw_df = _S["df"].drop(columns=[c for c in ("_d",) if c in _S["df"].columns])
