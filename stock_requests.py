@@ -703,7 +703,7 @@ fi AS (
          (array_agg(btrim(COALESCE("{fref}",'')) ORDER BY ("{fty}" <> 'order'), btrim(COALESCE("{fd}",''))) FILTER (WHERE btrim(COALESCE("{fref}",'')) LIKE 'PS-%%'))[1] AS ref
   FROM sheet_copy."{ft}" WHERE "{fty}" IN ('order','order_update') AND btrim(COALESCE("{fit}",'')) IN (SELECT item FROM sr) GROUP BY 1
 )
-SELECT sr.store, sr.status, fi.ref, (fi.item IS NOT NULL) AS seen, count(*) AS n, COALESCE(sum(sr.gmv),0) AS gmv
+SELECT sr.store, sr.status, fi.ref, (fi.item IS NOT NULL) AS seen, count(*) AS n, count(DISTINCT regexp_replace(sr.item, '-[0-9]+$', '')) AS orders, COALESCE(sum(sr.gmv),0) AS gmv
 FROM sr LEFT JOIN fi ON fi.item = sr.item GROUP BY 1,2,3,4
 """).format(st=c["store"], it=c["item_nr"], ss=c["status"], gmv=_nt('"%s"' % c["gmv_lcy"]), t=t, dt=c["delivered_timestamp"],
             ft=ft, fit=fc["Item Nr"], fref=fc["Reference Nr"], fty=fc["Transaction Type"], fd=fc["Transaction Date"])
@@ -728,7 +728,7 @@ FROM sr LEFT JOIN fi ON fi.item = sr.item GROUP BY 1,2,3,4
                 return "🟡 ظهر في الدفتر من غير كشف"
             return "🔴 اتسلّم ولسه ماظهرش في أي كشف"
         df["الموقف"] = df.apply(one, axis=1)
-        out = df.groupby("الموقف").agg(**{"عدد": ("n", "sum"), "قيمة البيع": ("gmv", "sum")}).reset_index()
+        out = df.groupby("الموقف").agg(**{"عدد الأصناف": ("n", "sum"), "عدد الطلبات": ("orders", "sum"), "قيمة البيع": ("gmv", "sum")}).reset_index()
         order = ["✅ اتسلّم وظهر واتدفع", "🟡 اتسلّم وظهر في كشف ولسه ماتحوّلش", "🟡 ظهر في الدفتر من غير كشف", "🔴 اتسلّم ولسه ماظهرش في أي كشف", "↩️ مرتجع/ملغي (مش بيع)"]
         out["_o"] = out["الموقف"].map({k: i for i, k in enumerate(order)})
         return out.sort_values("_o").drop(columns="_o").reset_index(drop=True)
@@ -759,9 +759,10 @@ FROM sr LEFT JOIN fi ON fi.item = sr.item GROUP BY 1,2,3,4
         if res.empty:
             st.info("مفيش أوردرات اتسلّمت في الشهر ده.")
             return
-        tot = int(res["عدد"].sum())
-        st.dataframe(res.style.format({"عدد": "{:,.0f}", "قيمة البيع": "{:,.0f}"}), use_container_width=True, hide_index=True)
-        st.caption(f"إجمالي {tot:,} صنف اتسلّم في {mon}. «قيمة البيع» = سعر البيع في تقرير المبيعات شامل الضريبة (مش اللي نون هتحوّله بعد الرسوم). "
+        tot = int(res["عدد الأصناف"].sum())
+        tot_o = int(res["عدد الطلبات"].sum())
+        st.dataframe(res.style.format({"عدد الأصناف": "{:,.0f}", "عدد الطلبات": "{:,.0f}", "قيمة البيع": "{:,.0f}"}), use_container_width=True, hide_index=True)
+        st.caption(f"إجمالي {tot:,} صنف في حوالي {tot_o:,} طلب اتسلّم في {mon} (الطلب اللي أصنافه في أكتر من حالة بيتعدّ في كل حالة). «قيمة البيع» = سعر البيع في تقرير المبيعات شامل الضريبة (مش اللي نون هتحوّله بعد الرسوم). "
                    "«اتدفع» = كشفه اتحوّل بالكامل حسب «تسوية الكشوف والدفعات»؛ «لسه ماتحوّلش» = كشفه اتحوّل جزء أو ما اتحوّلش.")
 
     import types as _types
