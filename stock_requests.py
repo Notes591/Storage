@@ -549,7 +549,12 @@ def _build_npc():
             h = json.loads(h)
         if isinstance(cn, str):
             cn = json.loads(cn)
-        return t, {str(a).strip(): b for a, b in zip(h, cn)}
+        d = {}
+        for a, b in zip(h, cn):
+            a = str(a).strip()
+            for k in (a, a.lower(), b):
+                d.setdefault(k, b)
+        return t, d
 
 
     def _sr_ctx(q):
@@ -16642,6 +16647,8 @@ if st.session_state["nav_page"] == "tab_accts":
                             if _pd_ is not None and not _pd_.empty and _lok and _npc is not None:
                                 try:      # نستبعد اللي حالته في تقرير المبيعات مرتجع/ملغي (زي CIR) — مفيش فلوس جاية له
                                     _cnt_ = _npc.sales_status_counts(_pg_q, tuple(_sel) if _sel else None)
+                                    if not _cnt_:
+                                        st.caption("⚠️ مش لاقي حالات في Noon_SalesReport_API للمتاجر دي (التاب فاضي أو أسماء الأعمدة مختلفة) — القايمة من غير فلتر المرتجع.")
                                     _ns_ = st.multiselect("حالات تقرير المبيعات اللي مش بيع (بتتشال من القايمة دي)", list(_cnt_.keys()),
                                                           default=_npc.default_not_sale(list(_cnt_.keys())), key="acct_pend_notsale",
                                                           format_func=lambda s_: f"{s_} ({_cnt_[s_]:,})",
