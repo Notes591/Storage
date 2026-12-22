@@ -2820,6 +2820,19 @@ def _noon_light_last(stores, d_from, d_to, chan, ver=0):
 
 
 @st.cache_data(ttl=900, show_spinner=False)
+def _npc_status_counts_c(stores, ver=0):
+    """عدد الأصناف لكل حالة في تقرير المبيعات — بنخزّنه 15 دقيقة بدل ما يتحسب في كل ضغطة."""
+    return _npc.sales_status_counts(_pg_q, stores) if _npc is not None else {}
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _npc_apply_status_c(df, stores, not_sale, ver=0):
+    """نفس _npc.apply_sales_status بس متخزّن (نفس القايمة + نفس الحالات = من غير استعلام جديد)."""
+    out, n = _npc.apply_sales_status(_pg_q, pd, df, stores, list(not_sale))
+    return out, n
+
+
+@st.cache_data(ttl=900, show_spinner=False)
 def _noon_light_pending(stores, today_iso, ver=0):
     return _asql.noon_pending(_pg_q, stores, datetime.fromisoformat(today_iso).date())
 
@@ -16561,6 +16574,8 @@ if st.session_state["nav_page"] == "tab_accts":
                                 st.dataframe(_dl, use_container_width=True, hide_index=True, column_config=_acct_fmt(_dl))
                         elif _sub.startswith("⏳"):
                             _pd_ = None
+                            _tm_ = {"pend": 0.0, "stat": 0.0, "apply": 0.0}
+                            _t0_ = time.time()
                             if _lok:
                                 try:
                                     _pd_ = _noon_light_pending(tuple(_sel) if _sel else None, datetime.now().date().isoformat(), _nver)
@@ -16571,19 +16586,28 @@ if st.session_state["nav_page"] == "tab_accts":
                                 _f, _ord_all = _noon_full_load()
                                 _o = _ord_all[_ord_all["Store"].isin(_sel)] if _ord_all is not None and not _ord_all.empty and "Store" in _ord_all.columns and _sel else _ord_all
                                 _pd_ = calc.acct_noon_pending(_f, _o) if _o is not None else pd.DataFrame()
+                            _tm_["pend"] = time.time() - _t0_
                             _sr_drop = 0
                             if _pd_ is not None and not _pd_.empty and _lok and _npc is not None:
                                 try:      # نستبعد اللي حالته في تقرير المبيعات مرتجع/ملغي (زي CIR) — مفيش فلوس جاية له
-                                    _cnt_ = _npc.sales_status_counts(_pg_q, tuple(_sel) if _sel else None)
+                                    _t1_ = time.time()
+                                    _cnt_ = _npc_status_counts_c(tuple(_sel) if _sel else None, _nver)
+                                    _tm_["stat"] = time.time() - _t1_
                                     if not _cnt_:
                                         st.caption("⚠️ مش لاقي حالات في Noon_SalesReport_API للمتاجر دي (التاب فاضي أو أسماء الأعمدة مختلفة) — القايمة من غير فلتر المرتجع.")
                                     _ns_ = st.multiselect("حالات تقرير المبيعات اللي مش بيع (بتتشال من القايمة دي)", list(_cnt_.keys()),
                                                           default=_npc.default_not_sale(list(_cnt_.keys())), key="acct_pend_notsale",
                                                           format_func=lambda s_: f"{s_} ({_cnt_[s_]:,})",
                                                           help="CIR = مرتجع من العميل. الأوردر المرتجع نون مش بتدفع مبيعته فمش متأخر.")
-                                    _pd_, _sr_drop = _npc.apply_sales_status(_pg_q, pd, _pd_, tuple(_sel) if _sel else None, _ns_)
+                                    _t2_ = time.time()
+                                    _at_ = dict(_pd_.attrs)
+                                    _pd_, _sr_drop = _npc_apply_status_c(_pd_, tuple(_sel) if _sel else None, tuple(_ns_), _nver)
+                                    _pd_ = _pd_.copy()
+                                    _pd_.attrs.update(_at_)
+                                    _tm_["apply"] = time.time() - _t2_
                                 except Exception as _e:
                                     print("sales-status filter failed ->", _e)
+                            st.caption(f"⏱️ القايمة {_tm_['pend']:.1f} ث · حالات المبيعات {_tm_['stat']:.1f} ث · الاستبعاد {_tm_['apply']:.1f} ث (قريب من 0 = من الكاش)")
                             if _sr_drop:
                                 st.caption(f"↩️ اتشال {_sr_drop:,} صنف حالته في تقرير المبيعات مرتجع/ملغي.")
                             if _pd_ is None or _pd_.empty:
