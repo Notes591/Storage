@@ -521,7 +521,7 @@ import acct_sql as _asql
 def _build_npc():
     # -*- coding: utf-8 -*-
     """noon_paycheck.py — ربط تقرير المبيعات (Noon_SalesReport_API) بكشوف نون ودفعاتها.
-      1) apply_sales_status(): بيشيل من «اتسلّمت ولسه ماظهرتش» الأوردرات اللي حالتها في تقرير المبيعات مرتجع/ملغي (زي CIR).
+      1) apply_sales_status(): بيشيل من «تم التسليم ولم يظهر في كشف» الأوردرات اللي حالتها في تقرير المبيعات مرتجع/ملغي (زي CIR).
       2) render_pay_months(): كل كشف/دفعة غطّت أوردرات أنهي شهور.
       3) render_sold_unpaid(): اللي اتباع (حسب تقرير المبيعات) وموقفه من الدفع، بالشهر.
     كل الدوال بتاخد q = _pg_q بتاعة التطبيق (بترجّع (أعمدة، صفوف)). مفيش كتابة في القاعدة."""
@@ -580,7 +580,7 @@ def _build_npc():
         return [s for s in statuses if s and DEFAULT_NOT_SALE_RE.search(s)]
 
 
-    # ══ 1) استبعاد المرتجع من «اتسلّمت ولسه ماظهرتش» ══════════════════════════════════════════════
+    # ══ 1) استبعاد المرتجع من «تم التسليم ولم يظهر في كشف» ══════════════════════════════════════════════
     def apply_sales_status(q, pd, df, stores, not_sale):
         """df = ناتج المتأخرين (فيه item_nr). بيضيف عمود «حالة تقرير المبيعات» وبيشيل الأصناف اللي حالتها في not_sale.
         بيرجّع (df جديد، عدد المستبعد). لو التقرير مش موجود بيرجّع df زي ما هو."""
@@ -726,10 +726,10 @@ FROM sr LEFT JOIN fi ON fi.item = sr.item GROUP BY 1,2,3,4
                 return "✅ اتسلّم وظهر واتدفع" if paid.get((r["store"], r["ref"])) else "🟡 اتسلّم وظهر في كشف ولسه ماتحوّلش"
             if r["seen"]:
                 return "🟡 ظهر في الدفتر من غير كشف"
-            return "🔴 اتسلّم ولسه ماظهرش في أي كشف"
+            return "🔴 تم التسليم ولم يظهر في أي كشف"
         df["الموقف"] = df.apply(one, axis=1)
         out = df.groupby("الموقف").agg(**{"عدد الأصناف": ("n", "sum"), "عدد الطلبات": ("orders", "sum"), "قيمة البيع": ("gmv", "sum")}).reset_index()
-        order = ["✅ اتسلّم وظهر واتدفع", "🟡 اتسلّم وظهر في كشف ولسه ماتحوّلش", "🟡 ظهر في الدفتر من غير كشف", "🔴 اتسلّم ولسه ماظهرش في أي كشف", "↩️ مرتجع/ملغي (مش بيع)"]
+        order = ["✅ اتسلّم وظهر واتدفع", "🟡 اتسلّم وظهر في كشف ولسه ماتحوّلش", "🟡 ظهر في الدفتر من غير كشف", "🔴 تم التسليم ولم يظهر في أي كشف", "↩️ مرتجع/ملغي (مش بيع)"]
         out["_o"] = out["الموقف"].map({k: i for i, k in enumerate(order)})
         return out.sort_values("_o").drop(columns="_o").reset_index(drop=True)
 
@@ -2284,6 +2284,30 @@ _AR_MONTHS = ["", "يناير", "فبراير", "مارس", "أبريل", "ما�
 _NOON_RETRO_CUTOFF = "2026-07-01"   # بداية العقد: التعديل على أوردرات قبله مش بتاع العقد
 
 
+_AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
+
+
+def _month_range_pick(col_a, col_b, dmin, dmax, key):
+    """اختيار فترة بالشهور (من شهر / إلى شهر): اسم الشهر ورقمه وسنته. الافتراضي آخر شهر مكتمل (أو آخر شهر في البيانات لو مفيش).
+    بيرجّع (تاريخ البداية، تاريخ النهاية) بحدود البيانات."""
+    import calendar as _cal
+    ms, (y, m) = [], (dmax.year, dmax.month)
+    while (y, m) >= (dmin.year, dmin.month):
+        ms.append((y, m))
+        y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+    lab = lambda ym: f"{_AR_MONTHS[ym[1] - 1]} {ym[0]} (شهر {ym[1]})"
+    _t = datetime.now().date().replace(day=1) - timedelta(days=1)
+    _dflt = (_t.year, _t.month)
+    ix = ms.index(_dflt) if _dflt in ms else 0
+    a = col_a.selectbox("من شهر", ms, index=ix, format_func=lab, key=key + "_m1")
+    b = col_b.selectbox("إلى شهر", ms, index=ix, format_func=lab, key=key + "_m2")
+    if a > b:
+        a, b = b, a
+    d1 = max(dmin, datetime(a[0], a[1], 1).date())
+    d2 = min(dmax, datetime(b[0], b[1], _cal.monthrange(b[0], b[1])[1]).date())
+    return d1, d2
+
+
 @st.cache_data(ttl=10800, show_spinner=False)
 def _noon_changes_alert(ver=0, min_orders=20, months=12, fmt=5):
     """تنبيه تلقائي: تعديلات نون الرجعية (order_update) الكبيرة لكل شهر ومتجر ومنتج — محسوبة جوه PostgreSQL من غير تحميل الدفتر.
@@ -2394,7 +2418,7 @@ def _noon_changes_banner(ver=0, fin=None):
                      "أكبر منتج": best[0], "خصم المنتج": round(best[1])})
     if st.session_state.get("_noon_chg_secs", 0) > 1:
         st.caption(f"⏱ حساب التنبيه أخد {st.session_state['_noon_chg_secs']:.1f} ث (مرة واحدة في الجلسة)")
-    st.error("🔔 **نون عدّلت رسوم أوردرات قديمة بأثر رجعي** — الأكبر الأول (المبالغ شاملة الضريبة). افتح عرض «🔔 تعديلات رجعية» للتفاصيل واطلب من الدعم سبب التغيير.")
+    st.error("🔔 **نون عدّلت رسوم أوردرات قديمة بأثر رجعي** — الأكبر الأول (المبالغ شاملة الضريبة). افتح عرض «🔔 تعديلات رجعية» للتفاصيل.")
     _df = pd.DataFrame(recs)
     st.dataframe(_df, use_container_width=True, hide_index=True,
                  column_config={"الخصم الرجعي (ريال)": st.column_config.NumberColumn(format="%d"),
@@ -15086,8 +15110,7 @@ if st.session_state["nav_page"] == "tab_accts":
                     _tsel = _t1.multiselect("المتجر | Store", _tys, default=_tys, key="acct_ty_stores")
                     _tdates = _fin_ty["_transactionDate"].dropna().dt.date
                     _tmin, _tmax = _tdates.min(), _tdates.max()
-                    _tf = _t2.date_input("من (تاريخ المعاملة)", value=_tmin, min_value=_tmin, max_value=_tmax, key="acct_ty_from")
-                    _tt = _t3.date_input("إلى", value=_tmax, min_value=_tmin, max_value=_tmax, key="acct_ty_to")
+                    _tf, _tt = _month_range_pick(_t2, _t3, _tmin, _tmax, "acct_ty")
                     _ft = _fin_ty[_fin_ty["Store"].isin(_tsel)] if "Store" in _fin_ty.columns and _tsel else _fin_ty
                     _TS = calc.acct_ty_summary(_ft, _tf, _tt)
                     _tk = _TS["kpi"]
@@ -15165,7 +15188,7 @@ if st.session_state["nav_page"] == "tab_accts":
 
                         _lazy_excel("acct_ty_disc_dl", None, f"trendyol_basket_discount_{file_timestamp()}.xlsx",
                                     label="⬇️ تحميل خصم السلة (Excel)", custom=_ty_disc_xlsx)
-                        _tsub = st.radio("العرض", ["💹 ربحية المنتجات", "🏷️ العمولة والتوصيل", "🧮 تسوية أوامر الدفع", "⏳ غير المدفوع", "🕓 اتسلّمت ولسه ماظهرتش", "⚠️ الغرامات والفواتير", "📅 يومي", "📄 كل الصفوف"],
+                        _tsub = st.radio("العرض", ["💹 ربحية المنتجات", "🏷️ العمولة والتوصيل", "🧮 تسوية أوامر الدفع", "⏳ غير المدفوع", "🕓 تم التسليم ولم يظهر في كشف", "⚠️ الغرامات والفواتير", "📅 يومي", "📄 كل الصفوف"],
                                          horizontal=True, key="acct_ty_view", label_visibility="collapsed")
                         if _tsub.startswith("💹"):
                             _tpm = {}
@@ -15394,7 +15417,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                        "in" if (_pp_a + _ac_a) >= 0 else "out", help_="ربح المنتجات + بنود الحساب (بدون ضريبة).")
                         except Exception as _e:
                             print("outer amz profit failed ->", _e)
-                        _asub = st.radio("العرض", ["💹 ربحية المنتجات", "🏷️ العمولة والتوصيل", "🧮 تسوية الدفعات", "🔒 المحجوز", "🕓 اتشحنت ولسه ماظهرتش", "🧾 الأوردرات", "📣 إعلانات ورسوم", "📅 يومي", "📄 كل الصفوف"],
+                        _asub = st.radio("العرض", ["💹 ربحية المنتجات", "🏷️ العمولة والتوصيل", "🧮 تسوية الدفعات", "🔒 المحجوز", "🕓 تم الشحن ولم يظهر في كشف", "🧾 الأوردرات", "📣 إعلانات ورسوم", "📅 يومي", "📄 كل الصفوف"],
                                          horizontal=True, key="acct_amz_view", label_visibility="collapsed")
                         if _asub.startswith("💹"):
                             def _a_cost(su, au):
@@ -15640,8 +15663,7 @@ if st.session_state["nav_page"] == "tab_accts":
                     else:
                         _dmin = pd.to_datetime(_fin_all["Transaction Date"], errors="coerce").dt.date.min()
                         _dmax = pd.to_datetime(_fin_all["Transaction Date"], errors="coerce").dt.date.max()
-                    _df_from = _c2.date_input("من (تاريخ المعاملة)", value=max(_dmin, _dmax - timedelta(days=62)), min_value=_dmin, max_value=_dmax, key="acct_noon_from")
-                    _df_to = _c3.date_input("إلى", value=_dmax, min_value=_dmin, max_value=_dmax, key="acct_noon_to")
+                    _df_from, _df_to = _month_range_pick(_c2, _c3, _dmin, _dmax, "acct_noon")
                     _f = None if _lmeta is not None else (_fin_all[_fin_all["Store"].isin(_sel)] if "Store" in _fin_all.columns and _sel else _fin_all)
                     _o = _ord_all
                     if _o is not None and not _o.empty and "Store" in _o.columns and _sel:
@@ -15796,7 +15818,7 @@ if st.session_state["nav_page"] == "tab_accts":
                         st.caption((f"الرصيد = المستحق (شامل الضريبة {_k['earned']:,.0f}) − المدفوع = {_bal:,.0f} " if _vk > 1 else f"الرصيد = المستحق − المدفوع = {_bal:,.0f} ") +
                                    f"({'مدفوع أكتر من المستحق في الفترة دي — غالباً رصيد من قبل 1/10' if _bal < 0 else 'لسه مستحق لك'}). "
                                    f"ملحوظة: بيان الفترة من تاريخ أول كشف تم سحبه فقط. ")
-                        _sub = st.radio("العرض", ["📊 ملخص زي نون", "💹 ربحية المنتجات", "🆕 آخر أوردر", "🏷️ العمولة والتوصيل", "🧾 الكشوف والدفعات", "🧮 تسوية الكشوف والدفعات", "🔔 تعديلات رجعية", "📑 مطابقة العقود", "🔎 تحليل دفعات", "📦 حسب الصنف (SKU)", "📅 يومي", "⏳ اتسلّمت ولسه ماظهرتش", "📄 كل الصفوف", "⚡ نون مينتس"],
+                        _sub = st.radio("العرض", ["📊 ملخص زي نون", "💹 ربحية المنتجات", "🆕 آخر أوردر", "🏷️ العمولة والتوصيل", "🧾 الكشوف والدفعات", "🧮 تسوية الكشوف والدفعات", "🔔 تعديلات رجعية", "📑 مطابقة العقود", "🔎 تحليل دفعات", "📦 حسب الصنف (SKU)", "📅 يومي", "⏳ تم التسليم ولم يظهر في كشف", "📄 كل الصفوف", "⚡ نون مينتس"],
                                         horizontal=True, key="acct_noon_view", label_visibility="collapsed")
                         if _sub.startswith("⚡"):
                             render_noon_minutes_accounts()
