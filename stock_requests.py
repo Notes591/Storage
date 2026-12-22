@@ -2288,7 +2288,7 @@ _AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو"
 
 
 def _month_range_pick(col_a, col_b, dmin, dmax, key):
-    """اختيار فترة بالشهور (من شهر / إلى شهر): اسم الشهر ورقمه وسنته. الافتراضي آخر شهر مكتمل (أو آخر شهر في البيانات لو مفيش).
+    """اختيار شهر أو أكتر (اسم الشهر ورقمه وسنته) والبرنامج بيحسب أول وآخر يوم من أقدم لآخر شهر مختار. الافتراضي آخر شهر مكتمل (أو آخر شهر في البيانات لو مفيش).
     بيرجّع (تاريخ البداية، تاريخ النهاية) بحدود البيانات."""
     import calendar as _cal
     ms, (y, m) = [], (dmax.year, dmax.month)
@@ -2299,12 +2299,12 @@ def _month_range_pick(col_a, col_b, dmin, dmax, key):
     _t = datetime.now().date().replace(day=1) - timedelta(days=1)
     _dflt = (_t.year, _t.month)
     ix = ms.index(_dflt) if _dflt in ms else 0
-    a = col_a.selectbox("من شهر", ms, index=ix, format_func=lab, key=key + "_m1")
-    b = col_b.selectbox("إلى شهر", ms, index=ix, format_func=lab, key=key + "_m2")
-    if a > b:
-        a, b = b, a
+    sel = col_a.multiselect("الشهر (تقدر تختار أكتر من شهر)", ms, default=[ms[ix]], format_func=lab, key=key + "_mm")
+    if not sel:
+        sel = [ms[ix]]
+    a, z = min(sel), max(sel)            # من أقدم شهر مختار لحد آخر شهر مختار (متصلة)
     d1 = max(dmin, datetime(a[0], a[1], 1).date())
-    d2 = min(dmax, datetime(b[0], b[1], _cal.monthrange(b[0], b[1])[1]).date())
+    d2 = min(dmax, datetime(z[0], z[1], _cal.monthrange(z[0], z[1])[1]).date())
     return d1, d2
 
 
