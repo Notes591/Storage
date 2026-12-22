@@ -2299,7 +2299,7 @@ def _month_range_pick(col_a, col_b, dmin, dmax, key):
     _t = datetime.now().date().replace(day=1) - timedelta(days=1)
     _dflt = (_t.year, _t.month)
     ix = ms.index(_dflt) if _dflt in ms else 0
-    sel = col_a.multiselect("الشهر (تقدر تختار أكتر من شهر)", ms, default=[ms[ix]], format_func=lab, key=key + "_mm")
+    sel = col_a.multiselect("الشهر", ms, default=[ms[ix]], format_func=lab, key=key + "_mm")
     if not sel:
         sel = [ms[ix]]
     a, z = min(sel), max(sel)            # من أقدم شهر مختار لحد آخر شهر مختار (متصلة)
