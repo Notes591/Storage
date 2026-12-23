@@ -14969,7 +14969,7 @@ if st.session_state["nav_page"] == "tab_ads":
 
 
 # ═══════════════ 📒 المالية | Finance ═══════════════
-# ميزان المراجعة + جرد المخزون من ملف المالية — بيتخزّن في ملف جوجل شيت منفصل «Finance» (finance_tb.py).
+# ميزان المراجعة + الجرد + القوائم المالية — بتتقرا من قاعدة Neon (سكيما alameen_finance القادمة من الأمين) عن طريق finance_tb.py، للقراءة فقط.
 if st.session_state["nav_page"] == "tab_fin":
     with tab_fin:
         if _tab_gate("tab_fin", "📒 المالية | Finance"):
@@ -14978,7 +14978,7 @@ if st.session_state["nav_page"] == "tab_fin":
             except Exception as _fe:
                 st.error(f"ملف finance_tb.py مش موجود جنب stock_requests.py: {str(_fe)[:150]}")
             else:
-                finance_tb.render(st, client, pd)
+                finance_tb.render(st, client, pd, _pg_q)
 
 
 # ═══════════════ 🏦 حسابات المتاجر | Store Accounts ═══════════════
