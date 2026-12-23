@@ -6,6 +6,7 @@ finance_tb.py — تاب 📒 المالية: يقرأ مباشرة من قاع�
 الجداول المستخدمة:
   fin_101_tbl_trial_balance_monthly  ← ميزان المراجعة      fin_201_tbl_inventory_closing ← جرد المخزون
   fin_001_tbl_fiscal_years           ← بداية السنة المالية   fin_102/103/307/308 (views)  ← القوائم والنقدية
+  fin_301 + noon_finance_api         ← مطابقة دفعات نون مع قيود الأمين
   fin_704/906/901                    ← المتابعة والتنبيهات
 
 ملف واحد فقط: لوحة القيادة (كانت finance_dash.py) موجودة في آخر هذا الملف — يمكن حذف finance_dash.py.
@@ -16,6 +17,11 @@ import datetime as dt
 
 SCHEMA = "alameen_finance"
 OPENING = "Opening"
+
+# ربط متاجر نون بحساباتها في الأمين (غيّره من هنا لو أضفت متجر): "كود المتجر في دفتر نون": ("كود حساب الأمين", "اسم للعرض")
+NOON_PAY = {"noon14163": ("12201401", "فايف ستار"), "noon21164": ("12202202", "عالم الرشاقة"), "noon40627": ("122035", "هوم لمسات")}
+PAY_TOL = 0.10        # فرق مقبول بالمبلغ (تقريب هللات)
+DAYS_TOL = 3          # فرق مقبول بالأيام بين تحويل نون وقيد الأمين
 
 try:
     import streamlit as _st
@@ -165,7 +171,7 @@ def render(st, client, pd, q=None):
         st.info("لا توجد بيانات ميزان مراجعة في القاعدة بعد.")
         return
 
-    t_dash, t_tb, t_inv, t_st, t_chk = st.tabs(["🧭 لوحة القيادة", "📒 ميزان المراجعة", "📦 جرد المخزون", "📊 القوائم المالية", "🔎 المتابعة"])
+    t_dash, t_tb, t_inv, t_st, t_pay, t_chk = st.tabs(["🧭 لوحة القيادة", "📒 ميزان المراجعة", "📦 جرد المخزون", "📊 القوائم المالية", "🤝 مطابقة الدفعات", "🔎 المتابعة"])
     with t_dash:
         try:
             _render_dash(st, pd, tb_df, inv_df)
@@ -177,6 +183,8 @@ def render(st, client, pd, q=None):
         _render_inv(st, pd, inv_df)
     with t_st:
         _render_statements(st, pd, q, fy)
+    with t_pay:
+        _render_pay(st, pd, q)
     with t_chk:
         _render_checks(st, pd, q, tb_df, chk)
 
@@ -301,6 +309,132 @@ def _render_checks(st, pd, q, tb, chk):
         st.dataframe(chk.rename(columns={"rows": "عدد الصفوف", "unmapped": "غير محوّل"}), use_container_width=True)
         sm = tb[tb["Period"] != OPENING].groupby("Year")["Period"].agg(["min", "max", "nunique"]).rename(columns={"min": "أول شهر", "max": "آخر شهر", "nunique": "عدد الشهور"})
         st.dataframe(sm, use_container_width=True)
+
+
+# ═══════════════════════ 🤝 مطابقة دفعات نون مع الأمين ═══════════════════════
+def load_pay(pd, q, start):
+    """تحويلات نون الفعلية (صفوف «Bank Transfer» في دفتر نون) + استلامات الأمين لحسابات المتاجر، من تاريخ start."""
+    stores, accts = list(NOON_PAY), [a for a, _ in NOON_PAY.values()]
+    n = _df(pd, q, """SELECT store, btrim(transaction_date) AS d, reference_nr,
+                             -sum(NULLIF(btrim(total), '')::numeric) AS amt
+                      FROM sheet_copy.noon_finance_api
+                      WHERE store = ANY(%s) AND reference_nr ILIKE %s AND btrim(transaction_date) >= %s
+                      GROUP BY 1, 2, 3""", (tuple(stores), "%Bank Transfer%", start.isoformat()))
+    a = _df(pd, q, f"""SELECT source_account_code::text AS acct, entry_date::date AS d, amount, left(notes, 90) AS notes
+                       FROM {_t('fin_301_tbl_cash_receipts')}
+                       WHERE source_account_code::text = ANY(%s) AND entry_date::date >= %s::date""", (tuple(accts), start.isoformat()))
+    n["d"] = pd.to_datetime(n["d"], errors="coerce").dt.date
+    n["acct"] = n["store"].map(lambda s: NOON_PAY[s][0])
+    a["d"] = pd.to_datetime(a["d"], errors="coerce").dt.date
+    n["amt"] = pd.to_numeric(n["amt"], errors="coerce").fillna(0.0)
+    a["amount"] = pd.to_numeric(a["amount"], errors="coerce").fillna(0.0)
+    return n.dropna(subset=["d"]), a.dropna(subset=["d"])
+
+
+def match_pay(pd, n, a):
+    """يطابق كل تحويل نون بقيد (أو قيود نفس اليوم) في الأمين بنفس المبلغ وبفارق أيام قليل. بيرجع (تحويلات بلا قيد، قيود بلا تحويل)."""
+    shop = {acct: nm for acct, nm in NOON_PAY.values()}
+    g = (a.groupby(["acct", "d"], as_index=False).agg(amount=("amount", "sum"), notes=("notes", lambda s: " | ".join(dict.fromkeys(str(x) for x in s if x)))))
+    g["used"] = False
+    miss_n = []
+    for r in n.sort_values(["acct", "d"]).itertuples():
+        cand = g[(g["acct"] == r.acct) & (~g["used"]) & ((g["amount"] - r.amt).abs() <= PAY_TOL)]
+        cand = cand[[abs((x - r.d).days) <= DAYS_TOL for x in cand["d"]]]
+        if cand.empty:
+            miss_n.append({"المتجر": shop[r.acct], "تاريخ تحويل نون": r.d, "المبلغ": round(r.amt, 2), "المرجع في دفتر نون": r.reference_nr})
+        else:
+            i = min(cand.index, key=lambda k: abs((g.at[k, "d"] - r.d).days))
+            g.at[i, "used"] = True
+    miss_a = [{"المتجر": shop[r.acct], "تاريخ القيد": r.d, "المبلغ": round(r.amount, 2), "البيان": r.notes} for r in g[~g["used"]].itertuples()]
+    cols_n, cols_a = ["المتجر", "تاريخ تحويل نون", "المبلغ", "المرجع في دفتر نون"], ["المتجر", "تاريخ القيد", "المبلغ", "البيان"]
+    return pd.DataFrame(miss_n, columns=cols_n), pd.DataFrame(miss_a, columns=cols_a)
+
+
+def _render_pay(st, pd, q):
+    st.caption("يقارن تحويلات نون الفعلية (صفوف Bank Transfer في دفتر نون) باستلامات الأمين في حسابات المتاجر. التحويل يُعتبر مطابقاً إذا وُجد قيد بنفس المبلغ "
+               f"(فرق حتى {PAY_TOL:g} ريال) خلال {DAYS_TOL} أيام، وقد يكون القيد مقسوماً على أكثر من سطر في نفس اليوم.")
+    back = st.selectbox("الفترة", [3, 6, 12, 24], index=1, format_func=lambda x: f"آخر {x} شهر", key="fin_pay_back")
+    today = dt.date.today()
+    idx = today.year * 12 + today.month - 1 - back
+    start = dt.date(idx // 12, idx % 12 + 1, 1)
+    try:
+        n, a = load_pay(pd, q, start)
+    except Exception as e:
+        st.error(f"تعذّر تحميل بيانات المطابقة: {type(e).__name__}: {str(e)[:250]}")
+        return
+    if n.empty and a.empty:
+        st.info("لا توجد بيانات في هذه الفترة.")
+        return
+    shop = {acct: nm for acct, nm in NOON_PAY.values()}
+    n["mon"], a["mon"] = n["d"].map(lambda x: str(x)[:7]), a["d"].map(lambda x: str(x)[:7])
+    mn = n.groupby(["acct", "mon"]).agg(noon=("amt", "sum"), n_noon=("amt", "size"))
+    ma = a.groupby(["acct", "mon"]).agg(amin=("amount", "sum"), n_amin=("amount", "size"))
+    m = mn.join(ma, how="outer").fillna(0.0).reset_index()
+    m["diff"] = (m["noon"] - m["amin"]).round(2)
+    m["الحالة"] = m["diff"].map(lambda x: "✅ متطابق" if abs(x) <= 0.5 else ("⚠️ نون دفعت أكثر (ناقص قيد)" if x > 0 else "⚠️ الأمين أكثر (قيد زائد)"))
+    m["المتجر"] = m["acct"].map(shop)
+    miss_n, miss_a = match_pay(pd, n, a)
+    k = st.columns(4)
+    k[0].metric("تحويلات نون في الفترة", f"{n['amt'].sum():,.0f}")
+    k[1].metric("استلامات الأمين", f"{a['amount'].sum():,.0f}")
+    k[2].metric("تحويلات بلا قيد", f"{len(miss_n)}", f"{miss_n['المبلغ'].sum():,.2f}" if len(miss_n) else None, delta_color="off")
+    k[3].metric("قيود بلا تحويل", f"{len(miss_a)}", f"{miss_a['المبلغ'].sum():,.2f}" if len(miss_a) else None, delta_color="off")
+    if miss_n.empty and miss_a.empty:
+        st.success("✅ كل تحويلات نون مقيّدة في الأمين، ولا يوجد قيد بلا تحويل.")
+    if not miss_n.empty:
+        st.markdown("**🔴 تحويلات نون لم تُقيَّد في الأمين** (تُرسل للمحاسب)")
+        st.dataframe(miss_n.sort_values("تاريخ تحويل نون", ascending=False), use_container_width=True, hide_index=True,
+                     column_config={"المبلغ": st.column_config.NumberColumn(format="%.2f")})
+    if not miss_a.empty:
+        st.markdown("**🟠 قيود في الأمين بلا تحويل مقابل في دفتر نون** (تُراجع على كشف البنك)")
+        st.dataframe(miss_a.sort_values("تاريخ القيد", ascending=False), use_container_width=True, hide_index=True,
+                     column_config={"المبلغ": st.column_config.NumberColumn(format="%.2f")})
+    if len(miss_n) or len(miss_a):
+        b = io.BytesIO()
+        with pd.ExcelWriter(b, engine="openpyxl") as w:
+            miss_n.to_excel(w, sheet_name="تحويلات نون بلا قيد", index=False)
+            miss_a.to_excel(w, sheet_name="قيود بلا تحويل", index=False)
+        st.download_button("⬇️ تحميل الفروق للمحاسب (Excel)", data=b.getvalue(), key="fin_pay_dl", file_name="noon_payments_gaps.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    st.markdown("**المقارنة الشهرية**")
+    show = m.sort_values(["المتجر", "mon"], ascending=[True, False])[["المتجر", "mon", "noon", "amin", "diff", "n_noon", "n_amin", "الحالة"]]
+    show = show.rename(columns={"mon": "الشهر", "noon": "تحويلات نون", "amin": "استلامات الأمين", "diff": "الفرق", "n_noon": "عدد تحويلات نون", "n_amin": "عدد قيود الأمين"})
+    st.dataframe(show, use_container_width=True, hide_index=True,
+                 column_config={c: st.column_config.NumberColumn(c, format="%.2f") for c in ("تحويلات نون", "استلامات الأمين", "الفرق")})
+
+
+def payment_marks(pd, q, pm):
+    """للاستخدام من صفحة «حسابات المتاجر»: بياخد جدول الدفعات والتحويلات (أعمدة «Reference Nr» و«التاريخ» و«Total») ويرجّع Series بنفس ترتيبه:
+    «✔ مقيَّد في الأمين» أو «✖ غير مقيَّد» للتحويلات البنكية (Bank Transfer)، وفارغ لباقي الصفوف. بيرجّع None لو مفيش تحويلات بنكية أو حصل خطأ."""
+    try:
+        if pm is None or pm.empty or not {"Reference Nr", "التاريخ", "Total"} <= set(pm.columns):
+            return None
+        is_bt = pm["Reference Nr"].astype(str).str.contains("Bank Transfer", case=False, na=False)
+        if not is_bt.any():
+            return None
+        d = pd.to_datetime(pm["التاريخ"], errors="coerce").dt.date
+        amt = pd.to_numeric(pm["Total"], errors="coerce").abs()
+        ok = is_bt & d.notna() & amt.notna()
+        start = min(d[ok]) - dt.timedelta(days=DAYS_TOL + 2)
+        accts = tuple(a for a, _ in NOON_PAY.values())
+        a = _df(pd, q, f"""SELECT entry_date::date AS d, amount FROM {_t('fin_301_tbl_cash_receipts')}
+                           WHERE source_account_code::text = ANY(%s) AND entry_date::date >= %s::date""", (accts, start.isoformat()))
+        a["d"] = pd.to_datetime(a["d"], errors="coerce").dt.date
+        a["amount"] = pd.to_numeric(a["amount"], errors="coerce").fillna(0.0)
+        day = a.groupby("d")["amount"].sum()
+
+        def near(x, dd):
+            return any(abs((k - dd).days) <= DAYS_TOL and abs(v - x) <= PAY_TOL for k, v in day.items()) or \
+                any(abs((k - dd).days) <= DAYS_TOL and abs(v - x) <= PAY_TOL for k, v in zip(a["d"], a["amount"]))
+        res = pd.Series("", index=pm.index, dtype=object)
+        # تحويلات نفس المرجع (نفس اليوم) بتتجمّع: قد يكون القيد واحد بمجموعها أو منفصل لكل سطر
+        for ref, g in pm[ok].groupby(pm["Reference Nr"].astype(str)):
+            dd = d[g.index[0]]
+            all_ok = near(float(amt[g.index].sum()), dd) or all(near(float(amt[i]), d[i]) for i in g.index)
+            res[g.index] = "✔ مقيَّد في الأمين" if all_ok else "✖ غير مقيَّد"
+        return res
+    except Exception:
+        return None
 
 
 # ═══════════════════════ 🧭 لوحة القيادة (كانت في finance_dash.py — اندمجت هنا) ═══════════════════════
