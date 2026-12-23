@@ -374,14 +374,20 @@ def _match_core(nl, gl):
     return un, ug
 
 
-def match_pay(pd, n, a):
-    """يطابق تحويلات نون بقيود الأمين (واحد بواحد، أو تحويلين بقيد، أو تحويل بقيدين). بيرجع (تحويلات بلا قيد، قيود بلا تحويل)."""
-    shop = {acct: nm for acct, nm in NOON_PAY.values()}
+def _match_flags(pd, n, a):
+    """نفس المطابقة لكن بترجّع التفاصيل: (تحويلات نون مرتّبة، فهارس المطابق منها، قيود الأمين مجمّعة باليوم، فهارس المطابق منها)."""
     g = (a.groupby(["acct", "d"], as_index=False).agg(amount=("amount", "sum"), notes=("notes", lambda s: " | ".join(dict.fromkeys(str(x) for x in s if x)))))
     nn = n.sort_values(["acct", "d"]).reset_index(drop=True)
     nl = [{"acct": r.acct, "d": r.d, "amt": float(r.amt)} for r in nn.itertuples()]
     gl = [{"acct": r.acct, "d": r.d, "amt": float(r.amount)} for r in g.itertuples()]
     un, ug = _match_core(nl, gl)
+    return nn, un, g, ug
+
+
+def match_pay(pd, n, a):
+    """يطابق تحويلات نون بقيود الأمين (واحد بواحد، أو تحويلين بقيد، أو تحويل بقيدين). بيرجع (تحويلات بلا قيد، قيود بلا تحويل)."""
+    shop = {acct: nm for acct, nm in NOON_PAY.values()}
+    nn, un, g, ug = _match_flags(pd, n, a)
     miss_n = [{"المتجر": shop[r.acct], "تاريخ تحويل نون": r.d, "المبلغ": round(float(r.amt), 2), "المرجع في دفتر نون": r.reference_nr} for i, r in enumerate(nn.itertuples()) if i not in un]
     miss_a = [{"المتجر": shop[r.acct], "تاريخ القيد": r.d, "المبلغ": round(float(r.amount), 2), "البيان": r.notes} for j, r in enumerate(g.itertuples()) if j not in ug]
     cols_n, cols_a = ["المتجر", "تاريخ تحويل نون", "المبلغ", "المرجع في دفتر نون"], ["المتجر", "تاريخ القيد", "المبلغ", "البيان"]
@@ -443,7 +449,8 @@ def _render_pay(st, pd, q):
 
 def payment_marks(pd, q, pm):
     """للاستخدام من صفحة «حسابات المتاجر»: بياخد جدول الدفعات والتحويلات (أعمدة «Reference Nr» و«التاريخ» و«Total») ويرجّع Series بنفس ترتيبه:
-    «✔ مقيَّد في الأمين» أو «✖ غير مقيَّد» للتحويلات البنكية (Bank Transfer)، وفارغ لباقي الصفوف. بيرجّع None لو مفيش تحويلات بنكية أو حصل خطأ."""
+    «✔ مقيَّد في الأمين» أو «✖ غير مقيَّد» للتحويلات البنكية (Bank Transfer)، و«—» لو متجرها مش مربوط بحساب في الأمين، وفاضي لباقي الصفوف.
+    المتجر بيتجاب من دفتر نون نفسه (جدول الدفعات مفيهوش عمود متجر). بيرجّع None لو مفيش تحويلات بنكية أو حصل خطأ."""
     try:
         if pm is None or pm.empty or not {"Reference Nr", "التاريخ", "Total"} <= set(pm.columns):
             return None
@@ -451,24 +458,29 @@ def payment_marks(pd, q, pm):
         if not is_bt.any():
             return None
         d = pd.to_datetime(pm["التاريخ"], errors="coerce").dt.date
-        amt = pd.to_numeric(pm["Total"], errors="coerce").abs()
+        amt = pd.to_numeric(pm["Total"], errors="coerce").abs().round(2)
         ok = is_bt & d.notna() & amt.notna()
-        start = min(d[ok]) - dt.timedelta(days=DAYS_TOL + 2)
-        accts = tuple(a for a, _ in NOON_PAY.values())
-        a = _df(pd, q, f"""SELECT source_account_code::text AS acct, entry_date::date AS d, amount FROM {_t('fin_301_tbl_cash_receipts')}
-                           WHERE source_account_code::text = ANY(%s) AND entry_date::date >= %s::date""", (accts, start.isoformat()))
-        a["d"] = pd.to_datetime(a["d"], errors="coerce").dt.date
-        a["amount"] = pd.to_numeric(a["amount"], errors="coerce").fillna(0.0)
+        start = min(d[ok]) - dt.timedelta(days=DAYS_TOL + 3)
+        # المتجر لكل صف: من دفتر نون بنفس (المرجع، المبلغ)
+        lk = _df(pd, q, """SELECT store, reference_nr, round(abs(NULLIF(btrim(total), '')::numeric), 2) AS t
+                           FROM sheet_copy.noon_finance_api
+                           WHERE reference_nr ILIKE %s AND btrim(transaction_date) >= %s""", ("%Bank Transfer%", start.isoformat()))
+        store_of = {}
+        for r in lk.itertuples():
+            store_of.setdefault((str(r.reference_nr), float(r.t)), r.store)
+        n, a = load_pay(pd, q, start)
+        nn, un, _g, _ug = _match_flags(pd, n, a)
+        matched = {(r.store, r.reference_nr) for i, r in enumerate(nn.itertuples()) if i in un}
         res = pd.Series("", index=pm.index, dtype=object)
-        grp = [(ref, gg) for ref, gg in pm[ok].groupby(pm["Reference Nr"].astype(str))]
-        un = set()
-        for ac in accts:          # جدول الدفعات مفيهوش المتجر، فبنجرّب التحويل على قيود كل حساب لوحده
-            ga = a[a["acct"] == ac].groupby("d", as_index=False)["amount"].sum()
-            gl = [{"acct": ac, "d": r.d, "amt": float(r.amount)} for r in ga.itertuples()]
-            nl = [{"acct": ac, "d": d[gg.index[0]], "amt": float(amt[gg.index].sum())} for _, gg in grp]
-            un |= _match_core(nl, gl)[0]
-        for k, (_ref, gg) in enumerate(grp):
-            res[gg.index] = "✔ مقيَّد في الأمين" if k in un else "✖ غير مقيَّد"
+        for idx in pm.index[ok]:
+            ref = str(pm.at[idx, "Reference Nr"])
+            store = store_of.get((ref, float(amt[idx])))
+            if store is None:
+                res[idx] = "؟"
+            elif store not in NOON_PAY:
+                res[idx] = "— غير مربوط بحساب"
+            else:
+                res[idx] = "✔ مقيَّد في الأمين" if (store, ref) in matched else "✖ غير مقيَّد"
         return res
     except Exception:
         return None

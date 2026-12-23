@@ -16949,7 +16949,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                         _pm_show = _pm.copy()
                                         _pm_show["قيد الأمين"] = _mk
                                         _nmiss = int((_mk == "✖ غير مقيَّد").sum())
-                                        st.caption("✔ = التحويل البنكي مقيّد في الأمين بنفس المبلغ (خلال 7 أيام). ✖ = لم يُقيَّد بعد — " + (f"**{_nmiss} تحويل غير مقيّد**، التفاصيل في تاب «المالية» ثم «مطابقة الدفعات»." if _nmiss else "لا توجد تحويلات غير مقيّدة."))
+                                        st.caption("✔ = التحويل البنكي مقيّد في الأمين بنفس المبلغ (خلال 7 أيام). ✖ = لم يُقيَّد بعد. «—» = متجر غير مربوط بحساب في الأمين — " + (f"**{_nmiss} تحويل غير مقيّد**، التفاصيل في تاب «المالية» ثم «مطابقة الدفعات»." if _nmiss else "لا توجد تحويلات غير مقيّدة."))
                                 except Exception:
                                     _pm_show = _pm
                                 st.dataframe(_pm_show, use_container_width=True, hide_index=True, column_config=_acct_fmt(_pm_show))
