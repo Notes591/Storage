@@ -1455,10 +1455,10 @@ _CT_FAM_SPECS = [
 ]
 
 
-def _ct_lookup_joins(tabfn, keyexprs, prefix="lk", ci=False):
+def _ct_lookup_joins(tabfn, keyexprs, prefix="lk", ci=False, specs=None):
     """joins بتجيب القسم من كل المصادر (_CT_FAM_SPECS) لمفاتيح (keyexprs: نوع → تعبير SQL). بيرجّع (joins, [aliases]) والقسم في alias.fam."""
     joins, als, n = "", [], 0
-    for title, famh, kinds in _CT_FAM_SPECS:
+    for title, famh, kinds in (specs or _CT_FAM_SPECS):
         tb, cc = tabfn(title)
         if not tb or famh not in cc:
             continue
@@ -6957,7 +6957,8 @@ def _catp_fam_map(skus, pskus):
                 return None, {}
             return m_[0], {str(h).strip(): cn for h, cn in zip(m_[1], m_[2])}
         cur.execute(_CT_SKUFAM_DDL)
-        lj, la = _ct_lookup_joins(_tf, {"sku": "upper(btrim(k.s))", "psku": "upper(btrim(k.p))"}, "cf", ci=True)
+        lj, la = _ct_lookup_joins(_tf, {"sku": "upper(btrim(k.s))", "psku": "upper(btrim(k.p))"}, "cf", ci=True,
+                                 specs=_CT_FAM_SPECS + [("Noon_SalesReport_API", "family", {"sku": ["sku"], "psku": ["partner_sku"]})])
         parts = ["lower(btrim(m1.family))", "lower(btrim(m2.family))"] + ["%s.fam" % a_ for a_ in la]
         co = "coalesce(" + ", ".join("nullif(%s, '')" % p_ for p_ in parts) + ", '')"
         cur.execute("SELECT k.s, " + co + " FROM (SELECT unnest(%s::text[]) AS s, unnest(%s::text[]) AS p) k "
