@@ -1455,7 +1455,7 @@ _CT_FAM_SPECS = [
 ]
 
 
-def _ct_lookup_joins(tabfn, keyexprs, prefix="lk"):
+def _ct_lookup_joins(tabfn, keyexprs, prefix="lk", ci=False):
     """joins بتجيب القسم من كل المصادر (_CT_FAM_SPECS) لمفاتيح (keyexprs: نوع → تعبير SQL). بيرجّع (joins, [aliases]) والقسم في alias.fam."""
     joins, als, n = "", [], 0
     for title, famh, kinds in _CT_FAM_SPECS:
@@ -1470,8 +1470,9 @@ def _ct_lookup_joins(tabfn, keyexprs, prefix="lk"):
                     continue
                 n += 1
                 al = "%s%d" % (prefix, n)
-                joins += (' LEFT JOIN (SELECT btrim("%s") AS k, mode() WITHIN GROUP (ORDER BY lower(btrim("%s"))) AS fam FROM sheet_copy."%s" '
-                          'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = %s '
+                _kx = 'upper(btrim("%s"))' if ci else 'btrim("%s")'
+                joins += ((' LEFT JOIN (SELECT ' + _kx + ' AS k, mode() WITHIN GROUP (ORDER BY lower(btrim("%s"))) AS fam FROM sheet_copy."%s" '
+                           'WHERE btrim(coalesce("%s", \'\')) <> \'\' AND btrim(coalesce("%s", \'\')) <> \'\' GROUP BY 1) %s ON %s.k = %s ')
                           % (cc[h], cc[famh], tb, cc[famh], cc[h], al, al, keyexprs[kind]))
                 als.append(al)
     return joins, als
@@ -6956,11 +6957,11 @@ def _catp_fam_map(skus, pskus):
                 return None, {}
             return m_[0], {str(h).strip(): cn for h, cn in zip(m_[1], m_[2])}
         cur.execute(_CT_SKUFAM_DDL)
-        lj, la = _ct_lookup_joins(_tf, {"sku": "btrim(k.s)", "psku": "btrim(k.p)"}, "cf")
+        lj, la = _ct_lookup_joins(_tf, {"sku": "upper(btrim(k.s))", "psku": "upper(btrim(k.p))"}, "cf", ci=True)
         parts = ["lower(btrim(m1.family))", "lower(btrim(m2.family))"] + ["%s.fam" % a_ for a_ in la]
         co = "coalesce(" + ", ".join("nullif(%s, '')" % p_ for p_ in parts) + ", '')"
         cur.execute("SELECT k.s, " + co + " FROM (SELECT unnest(%s::text[]) AS s, unnest(%s::text[]) AS p) k "
-                    "LEFT JOIN app_sku_family m1 ON m1.k = btrim(k.p) LEFT JOIN app_sku_family m2 ON m2.k = btrim(k.s) " + lj,
+                    "LEFT JOIN app_sku_family m1 ON upper(m1.k) = upper(btrim(k.p)) LEFT JOIN app_sku_family m2 ON upper(m2.k) = upper(btrim(k.s)) " + lj,
                     (list(skus), list(pskus)))
         return {str(a): (str(b).strip() or _CATP_NOFAM) for a, b in cur.fetchall()}
     try:
@@ -6978,14 +6979,14 @@ def _catp_month(_cost_fn, _load, ym, stores, vat, stor_on, cs_on, ver, bump):
     nxt = datetime(y + (m == 12), m % 12 + 1, 1).date()
     b = min(nxt - timedelta(days=1), datetime.now().date())
     if b < a:
-        return pd.DataFrame(), 0.0, 0
+        return pd.DataFrame(), 0.0, pd.DataFrame()
     cf = _cost_fn
     if cs_on:
         cf = _cs_cost_fn(ym, lambda su, pu: [("S", su), ("S", su.rsplit("-", 1)[0] if "-" in su else su), ("S", pu)], _cost_fn)
     pp, e_tot, _a_tot = _noon_light_profit(stores, a, b, ver)
     g = calc.acct_noon_profit_finish(pp, cf, None, vat, True, _noon_pg_order_items)
     if g is None or g.empty:
-        return pd.DataFrame(), 0.0, 0
+        return pd.DataFrame(), 0.0, pd.DataFrame()
     g = g.copy()
     g["التخزين"] = 0.0
     stor_un = 0.0
@@ -7012,7 +7013,13 @@ def _catp_month(_cost_fn, _load, ym, stores, vat, stor_on, cs_on, ver, bump):
                      "التخزين": float(d["التخزين"].sum()), "الربح": float(k["الربح"].sum()),
                      "مبيعات محسوبة التكلفة": float(k["صافي المبيعات"].sum()),
                      "منتجات تكلفتها ناقصة": int(len(mi)), "صافي الناقص": float(mi["الصافي بعد الرسوم"].sum())})
-    return pd.DataFrame(rows), out - stor_un, int((g["القسم"] == _CATP_NOFAM).sum())
+    _uc = g[g["القسم"] == _CATP_NOFAM]
+    _tc = next((c_ for c_ in ("اسم المنتج", "المنتج", "العنوان", "Title", "title") if c_ in _uc.columns), None)
+    _ud = pd.DataFrame({"SKU": _uc["SKU"].astype(str), "Partner SKU": _uc["Partner SKU"].astype(str),
+                        "اسم المنتج": _uc[_tc].astype(str) if _tc else "",
+                        "الشهر": ym, "صافي الكمية": _uc["صافي الكمية"].astype(float), "صافي المبيعات": _uc["صافي المبيعات"].astype(float),
+                        "الربح": _uc["الربح"].where(~_uc["تكلفة ناقصة"], 0.0).astype(float), "تكلفة ناقصة": _uc["تكلفة ناقصة"].astype(bool)})
+    return pd.DataFrame(rows), out - stor_un, _ud
 
 
 def render_noon_cat_profit(sel, nver, vat, p_cost, stor_on, d_from, d_to, acct_load):
@@ -7048,7 +7055,7 @@ def render_noon_cat_profit(sel, nver, vat, p_cost, stor_on, d_from, d_to, acct_l
         st.rerun()
     if go and cm:
         bar = st.progress(0.0, text="بحسب الأقسام…")
-        frames, unal, nofam = [], {}, 0
+        frames, unal, nofam = [], {}, []
         try:
             for i, ym in enumerate(sorted(cm)):
                 bar.progress(i / max(len(cm), 1), text=f"بحسب شهر {ym}…")
@@ -7056,13 +7063,15 @@ def render_noon_cat_profit(sel, nver, vat, p_cost, stor_on, d_from, d_to, acct_l
                 if d is not None and not d.empty:
                     frames.append(d.assign(**{"الشهر": ym}))
                 unal[ym] = un
-                nofam += nf
+                if nf is not None and not nf.empty:
+                    nofam.append(nf)
         except Exception as e:
             bar.empty()
             st.error(f"تعذّر حساب الأقسام: {str(e)[:200]}")
             return
         bar.empty()
-        st.session_state["acct_catp_res"] = (sig, pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(), unal, nofam)
+        st.session_state["acct_catp_res"] = (sig, pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(), unal,
+                                             pd.concat(nofam, ignore_index=True) if nofam else pd.DataFrame())
     elif go:
         st.warning("اختار شهر واحد على الأقل.")
     res = st.session_state.get("acct_catp_res")
@@ -7117,8 +7126,20 @@ def render_noon_cat_profit(sel, nver, vat, p_cost, stor_on, d_from, d_to, acct_l
     if miss:
         st.warning(f"⚠️ {miss} منتج (في الشهور والأقسام المعروضة) تكلفته غير مسجلة — مش داخل في الربح فوق. صافيهم بعد الرسوم {float(sh['صافي الناقص'].sum()):,.0f}. "
                    "شوفهم من فلتر «⚠️ تكلفة ناقصة» في جدول المنتجات فوق.")
-    if nofam:
-        st.caption(f"ℹ️ {nofam} منتج مالوش قسم معروف ظاهر تحت «{_CATP_NOFAM}». تقدر تصنّفهم من رفع التصنيفات اليدوية (SKU → قسم) في تاب العقود.")
+    if nofam is not None and not nofam.empty:
+        _nf = nofam.groupby(["SKU", "Partner SKU"], as_index=False).agg(
+            **{"اسم المنتج": ("اسم المنتج", "first"), "صافي الكمية": ("صافي الكمية", "sum"), "صافي المبيعات": ("صافي المبيعات", "sum"),
+               "الربح": ("الربح", "sum"), "الشهور": ("الشهر", lambda x_: "، ".join(sorted(set(x_)))), "تكلفة ناقصة": ("تكلفة ناقصة", "max")}
+        ).sort_values("صافي المبيعات", ascending=False)
+        with st.expander(f"🔎 منتجات «{_CATP_NOFAM}» ({len(_nf):,} منتج — مبيعاتها {float(_nf['صافي المبيعات'].sum()):,.0f})", expanded=False):
+            st.caption("دي منتجات مالهاش قسم في أي مصدر (تاب Sales / الأوردرات / المخزون / الكتالوج / التصنيف اليدوي). املا عمود «القسم» في الملف وارفعه من «رفع التصنيفات اليدوية» في تاب العقود، وبعدها ادوس «🔄 تحديث من الأول».")
+            st.dataframe(_nf, use_container_width=True, hide_index=True,
+                         column_config={c: st.column_config.NumberColumn(c, format="%.0f") for c in ("صافي الكمية", "صافي المبيعات", "الربح")})
+            _nx = _nf.copy()
+            _nx.insert(2, "القسم", "")
+            st.download_button("⬇️ تحميل المنتجات غير المصنفة (Excel — املا عمود القسم)", data=to_excel(_nx),
+                               file_name=f"noon_unclassified_{file_timestamp()}.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_catp_nofam_dl")
     det = sh.sort_values(["الشهر", "الربح"], ascending=[True, False])[["الشهر", "القسم", "صافي الكمية", "صافي المبيعات", "الصافي بعد الرسوم", "إجمالي التكلفة", "التخزين",
                                                                          "الربح", "مبيعات محسوبة التكلفة", "منتجات تكلفتها ناقصة", "صافي الناقص"]].copy()
     det["هامش %"] = (det["الربح"] / det["مبيعات محسوبة التكلفة"].where(det["مبيعات محسوبة التكلفة"] != 0) * 100).fillna(0.0)
