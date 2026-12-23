@@ -6936,6 +6936,200 @@ def _pl_by_month(compute, d_from, d_to, mk_cost, default_cost, keycols, base_fn)
         return compute(d_from, d_to, default_cost)
     return _pl_merge(frames, keycols, base_fn)
 
+# ══ ربحية أقسام نون شهر شهر (تحت «💹 ربحية المنتجات» في حسابات المتاجر → نون) ══
+# نفس حساب «💹 ربحية المنتجات» بالظبط لكل شهر (تكلفة الشهر المثبّتة + التخزين)، لكن مجمّع على قسم المنتج.
+_CATP_NOFAM = "غير مصنف"
+_CATP_NUM = ("صافي الكمية", "صافي المبيعات", "الصافي بعد الرسوم", "إجمالي التكلفة", "التخزين", "الربح", "مبيعات محسوبة التكلفة", "صافي الناقص")
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _catp_fam_map(skus, pskus):
+    """SKU → القسم. الأولوية: التصنيف اليدوي (app_sku_family) ثم أوردرات/مخزون/كتالوج (نفس مصادر العقود). مفتاح مالوش قسم = غير مصنف."""
+    if not skus:
+        return {}
+
+    def f(cur):
+        def _tf(title):
+            cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", (title,))
+            m_ = cur.fetchone()
+            if not m_:
+                return None, {}
+            return m_[0], {str(h).strip(): cn for h, cn in zip(m_[1], m_[2])}
+        cur.execute(_CT_SKUFAM_DDL)
+        lj, la = _ct_lookup_joins(_tf, {"sku": "btrim(k.s)", "psku": "btrim(k.p)"}, "cf")
+        parts = ["lower(btrim(m1.family))", "lower(btrim(m2.family))"] + ["%s.fam" % a_ for a_ in la]
+        co = "coalesce(" + ", ".join("nullif(%s, '')" % p_ for p_ in parts) + ", '')"
+        cur.execute("SELECT k.s, " + co + " FROM (SELECT unnest(%s::text[]) AS s, unnest(%s::text[]) AS p) k "
+                    "LEFT JOIN app_sku_family m1 ON m1.k = btrim(k.p) LEFT JOIN app_sku_family m2 ON m2.k = btrim(k.s) " + lj,
+                    (list(skus), list(pskus)))
+        return {str(a): (str(b).strip() or _CATP_NOFAM) for a, b in cur.fetchall()}
+    try:
+        return _ct_pg(f)
+    except Exception as e:
+        print("catp family map failed ->", e)
+        return {}
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _catp_month(_cost_fn, _load, ym, stores, vat, stor_on, cs_on, ver, bump):
+    """ربحية شهر واحد مجمّعة على القسم. بيرجّع (جدول لكل قسم، «غير موزّع على قسم» = رسوم/إعلانات برا المنتجات − تخزين مش مربوط بمنتج، عدد منتجات بلا قسم)."""
+    y, m = int(ym[:4]), int(ym[5:7])
+    a = datetime(y, m, 1).date()
+    nxt = datetime(y + (m == 12), m % 12 + 1, 1).date()
+    b = min(nxt - timedelta(days=1), datetime.now().date())
+    if b < a:
+        return pd.DataFrame(), 0.0, 0
+    cf = _cost_fn
+    if cs_on:
+        cf = _cs_cost_fn(ym, lambda su, pu: [("S", su), ("S", su.rsplit("-", 1)[0] if "-" in su else su), ("S", pu)], _cost_fn)
+    pp, e_tot, _a_tot = _noon_light_profit(stores, a, b, ver)
+    g = calc.acct_noon_profit_finish(pp, cf, None, vat, True, _noon_pg_order_items)
+    if g is None or g.empty:
+        return pd.DataFrame(), 0.0, 0
+    g = g.copy()
+    g["التخزين"] = 0.0
+    stor_un = 0.0
+    if stor_on and hasattr(calc, "acct_noon_storage"):
+        try:
+            sg, stt = calc.acct_noon_storage(_load("Noon_Storage_API"), list(stores) if stores else None, a, b, vat)
+            if stt and (stt["net"] != 0 or stt["charge"] != 0):
+                sm = sg.set_index("SKU")["الصافي"]
+                g["التخزين"] = g["SKU"].astype(str).str.strip().str.upper().map(sm).fillna(0.0)
+                g["الربح"] = g["الربح"] - g["التخزين"]
+                stor_un = float(stt["net"]) - float(g["التخزين"].sum())
+        except Exception as e:
+            print("catp storage failed ->", e)
+    vv = vat if (vat and vat > 1) else 1.0
+    out = float(e_tot or 0) / vv - float(g["الصافي بعد الرسوم"].sum())
+    ks = g[["SKU", "Partner SKU"]].astype(str).apply(lambda c_: c_.str.strip()).drop_duplicates("SKU")
+    fm = _catp_fam_map(tuple(ks["SKU"]), tuple(ks["Partner SKU"]))
+    g["القسم"] = g["SKU"].astype(str).str.strip().map(fm).fillna(_CATP_NOFAM)
+    rows = []
+    for fam, d in g.groupby("القسم"):
+        k, mi = d[~d["تكلفة ناقصة"]], d[d["تكلفة ناقصة"]]
+        rows.append({"القسم": fam, "صافي الكمية": float(d["صافي الكمية"].sum()), "صافي المبيعات": float(d["صافي المبيعات"].sum()),
+                     "الصافي بعد الرسوم": float(d["الصافي بعد الرسوم"].sum()), "إجمالي التكلفة": float(k["إجمالي التكلفة"].sum()),
+                     "التخزين": float(d["التخزين"].sum()), "الربح": float(k["الربح"].sum()),
+                     "مبيعات محسوبة التكلفة": float(k["صافي المبيعات"].sum()),
+                     "منتجات تكلفتها ناقصة": int(len(mi)), "صافي الناقص": float(mi["الصافي بعد الرسوم"].sum())})
+    return pd.DataFrame(rows), out - stor_un, int((g["القسم"] == _CATP_NOFAM).sum())
+
+
+def render_noon_cat_profit(sel, nver, vat, p_cost, stor_on, d_from, d_to, acct_load):
+    """قسم «📊 ربحية الأقسام شهر بشهر» تحت جدول ربحية المنتجات. نفس الإعدادات (المتاجر / بدون ضريبة / التخزين) والتكلفة المثبّتة لكل شهر."""
+    st.markdown("---")
+    st.markdown("### 📊 ربحية الأقسام شهر بشهر")
+    st.caption("نفس حساب «💹 ربحية المنتجات» لكل شهر (تكلفة الشهر المثبّتة + التخزين) لكن مجمّع على قسم المنتج. اختار الشهور والأقسام وادوس «احسب». "
+               "الربح = الصافي بعد رسوم نون − تكلفة البضاعة − التخزين، للمنتجات اللي تكلفتها مسجلة بس. إعلانات الكشف والرسوم اللي مش على منتج بتتعرض في صف لوحدها.")
+    now_ym = datetime.now().strftime("%Y-%m")
+    y0 = min((d_from.year if d_from else 2026), 2026)
+    opts, y, m = [], y0, 1
+    while f"{y}-{m:02d}" <= now_ym:
+        opts.append(f"{y}-{m:02d}")
+        m += 1
+        if m > 12:
+            y, m = y + 1, 1
+    dflt = [o for o in opts if d_from and d_to and d_from.strftime("%Y-%m") <= o <= d_to.strftime("%Y-%m")] or opts[-3:]
+    if "acct_catp_months" in st.session_state:
+        st.session_state["acct_catp_months"] = [x for x in st.session_state["acct_catp_months"] if x in opts]
+        cm = st.multiselect("📅 الشهور", opts, key="acct_catp_months")
+    else:
+        cm = st.multiselect("📅 الشهور", opts, default=dflt, key="acct_catp_months")
+    stores = tuple(sel) if sel else None
+    cs_all = _cs_months() if st.session_state.get("acct_cs_use", True) else []
+    sig = (tuple(sorted(cm)), stores, round(float(vat), 4), bool(stor_on), nver, tuple(cs_all))
+    bump = int(st.session_state.get("acct_catp_bump", 0))
+    c1, c2 = st.columns([1, 1])
+    go = c1.button("📊 احسب الأقسام", key="acct_catp_go", type="primary")
+    if c2.button("🔄 تحديث من الأول (بعد تعديل تكلفة)", key="acct_catp_refresh"):
+        st.session_state["acct_catp_bump"] = bump + 1
+        st.session_state.pop("acct_catp_res", None)
+        _catp_month.clear()
+        st.rerun()
+    if go and cm:
+        bar = st.progress(0.0, text="بحسب الأقسام…")
+        frames, unal, nofam = [], {}, 0
+        try:
+            for i, ym in enumerate(sorted(cm)):
+                bar.progress(i / max(len(cm), 1), text=f"بحسب شهر {ym}…")
+                d, un, nf = _catp_month(p_cost, acct_load, ym, stores, float(vat), bool(stor_on), ym in cs_all, nver, bump)
+                if d is not None and not d.empty:
+                    frames.append(d.assign(**{"الشهر": ym}))
+                unal[ym] = un
+                nofam += nf
+        except Exception as e:
+            bar.empty()
+            st.error(f"تعذّر حساب الأقسام: {str(e)[:200]}")
+            return
+        bar.empty()
+        st.session_state["acct_catp_res"] = (sig, pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(), unal, nofam)
+    elif go:
+        st.warning("اختار شهر واحد على الأقل.")
+    res = st.session_state.get("acct_catp_res")
+    if not res:
+        return
+    if res[0] != sig:
+        st.info("غيّرت الشهور أو الإعدادات بعد آخر حساب — ادوس «📊 احسب الأقسام» تاني عشان الأرقام تتحدّث. (اللي تحت من آخر حساب)")
+    _sig, df, unal, nofam = res
+    if df.empty:
+        st.info("مفيش مبيعات في الشهور المختارة.")
+        return
+    cats = sorted(df["القسم"].unique())
+    if "acct_catp_cats" in st.session_state:
+        st.session_state["acct_catp_cats"] = [x for x in st.session_state["acct_catp_cats"] if x in cats]
+    pick = st.multiselect("🗂️ الأقسام (فارغ = كلها)", cats, key="acct_catp_cats")
+    sh = df[df["القسم"].isin(pick)] if pick else df
+    all_cats = not pick
+    metric = st.radio("اعرض", ["الربح", "هامش %", "صافي المبيعات", "الصافي بعد الرسوم", "إجمالي التكلفة", "صافي الكمية"], horizontal=True, key="acct_catp_metric")
+    months = sorted(sh["الشهر"].unique())
+    if metric == "هامش %":
+        pr = sh.pivot_table(index="القسم", columns="الشهر", values="الربح", aggfunc="sum", fill_value=0.0)
+        bs = sh.pivot_table(index="القسم", columns="الشهر", values="مبيعات محسوبة التكلفة", aggfunc="sum", fill_value=0.0)
+        pv = (pr / bs.where(bs != 0) * 100).fillna(0.0)
+        pv["الإجمالي"] = (pr.sum(axis=1) / bs.sum(axis=1).where(bs.sum(axis=1) != 0) * 100).fillna(0.0)
+        tot_row = (pr.sum(axis=0) / bs.sum(axis=0).where(bs.sum(axis=0) != 0) * 100).fillna(0.0)
+        tot_row["الإجمالي"] = float(pr.values.sum() / bs.values.sum() * 100) if bs.values.sum() else 0.0
+        pv.loc["الإجمالي (الأقسام المختارة)" if not all_cats else "إجمالي الأقسام"] = tot_row
+        fmt = "%.1f"
+    else:
+        pv = sh.pivot_table(index="القسم", columns="الشهر", values=metric, aggfunc="sum", fill_value=0.0)
+        pv["الإجمالي"] = pv.sum(axis=1)
+        if metric == "الربح" and all_cats:
+            pv.loc["إجمالي الأقسام"] = pv.sum(axis=0)
+            un = pd.Series({ym: float(unal.get(ym, 0.0)) for ym in months})
+            un["الإجمالي"] = float(un.sum())
+            pv.loc["⚙️ غير موزّع على قسم (إعلانات ورسوم برا المنتجات)"] = un
+            pv.loc["✅ الربح بعد كل الرسوم"] = pv.loc["إجمالي الأقسام"] + un
+        else:
+            pv.loc["الإجمالي (الأقسام المختارة)" if not all_cats else "الإجمالي"] = pv.sum(axis=0)
+        fmt = "%.0f"
+    pv = pv.reset_index().rename(columns={"index": "القسم"})
+    st.dataframe(pv, use_container_width=True, hide_index=True,
+                 column_config={c: st.column_config.NumberColumn(c, format=fmt) for c in pv.columns if c != "القسم"})
+    tp = float(sh["الربح"].sum())
+    tb = float(sh["مبيعات محسوبة التكلفة"].sum())
+    mc = st.columns(4)
+    mc[0].metric("✅ ربح الأقسام" if tp >= 0 else "🔻 خسارة الأقسام", f"{tp:,.0f}")
+    mc[1].metric("📈 الهامش", f"{(tp / tb * 100) if tb else 0.0:,.1f}%")
+    mc[2].metric("💰 صافي المبيعات", f"{float(sh['صافي المبيعات'].sum()):,.0f}")
+    mc[3].metric("📦 الكمية", f"{int(sh['صافي الكمية'].sum()):,}")
+    miss = int(sh["منتجات تكلفتها ناقصة"].sum())
+    if miss:
+        st.warning(f"⚠️ {miss} منتج (في الشهور والأقسام المعروضة) تكلفته غير مسجلة — مش داخل في الربح فوق. صافيهم بعد الرسوم {float(sh['صافي الناقص'].sum()):,.0f}. "
+                   "شوفهم من فلتر «⚠️ تكلفة ناقصة» في جدول المنتجات فوق.")
+    if nofam:
+        st.caption(f"ℹ️ {nofam} منتج مالوش قسم معروف ظاهر تحت «{_CATP_NOFAM}». تقدر تصنّفهم من رفع التصنيفات اليدوية (SKU → قسم) في تاب العقود.")
+    det = sh.sort_values(["الشهر", "الربح"], ascending=[True, False])[["الشهر", "القسم", "صافي الكمية", "صافي المبيعات", "الصافي بعد الرسوم", "إجمالي التكلفة", "التخزين",
+                                                                         "الربح", "مبيعات محسوبة التكلفة", "منتجات تكلفتها ناقصة", "صافي الناقص"]].copy()
+    det["هامش %"] = (det["الربح"] / det["مبيعات محسوبة التكلفة"].where(det["مبيعات محسوبة التكلفة"] != 0) * 100).fillna(0.0)
+    with st.expander("📋 التفاصيل (قسم × شهر)", expanded=False):
+        st.dataframe(det, use_container_width=True, hide_index=True,
+                     column_config={c: st.column_config.NumberColumn(c, format="%.0f") for c in det.columns if c not in ("الشهر", "القسم", "هامش %")}
+                     | {"هامش %": st.column_config.NumberColumn("هامش %", format="%.1f")})
+    st.download_button("⬇️ تحميل ربحية الأقسام (Excel)", data=to_excel(det), file_name=f"noon_category_profit_{file_timestamp()}.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_catp_dl")
+
+
 def render_cost_freeze_box():
     """صندوق صغير فوق حسابات المتاجر: تثبيت التكلفة الشهرية."""
     try:
@@ -16839,6 +17033,11 @@ if st.session_state["nav_page"] == "tab_accts":
                                     _pp = st.session_state.get("acct_noon_rep_pdf")
                                     if _pp:
                                         st.download_button("⬇️ تحميل PDF", data=_pp[0], file_name=f"noon_{_pp[1]}_{file_timestamp()}.pdf", mime="application/pdf", key="acct_noon_rep_dl")
+                                # ── ربحية الأقسام شهر شهر (تحت جدول ربحية المنتجات) ──
+                                try:
+                                    render_noon_cat_profit(_sel, _nver, _vat_p, _p_cost, _stor_on, _df_from, _df_to, _acct_load)
+                                except Exception as _e:
+                                    st.error(f"تعذّر عرض ربحية الأقسام: {str(_e)[:200]}")
                         elif _sub.startswith("🆕"):
                             _lch = st.radio("نوع التنفيذ", ["الكل", "📦 تخزين نون (FBN)", "🏠 عادي (FBP / FBB)"], horizontal=True, key="acct_noon_last_ch")
                             _lkey = "FBN" if "FBN" in _lch else ("FBP" if "FBP" in _lch else "all")
