@@ -21,7 +21,7 @@ OPENING = "Opening"
 # ربط متاجر نون بحساباتها في الأمين (غيّره من هنا لو أضفت متجر): "كود المتجر في دفتر نون": ("كود حساب الأمين", "اسم للعرض")
 NOON_PAY = {"noon14163": ("12201401", "فايف ستار"), "noon21164": ("12202202", "عالم الرشاقة"), "noon40627": ("122035", "هوم لمسات")}
 PAY_TOL = 0.10        # فرق مقبول بالمبلغ (تقريب هللات)
-DAYS_TOL = 3          # فرق مقبول بالأيام بين تحويل نون وقيد الأمين
+DAYS_TOL = 7          # فرق مقبول بالأيام بين تحويل نون وقيد الأمين (المحاسب أحياناً يقيّد بعد التحويل بأيام)
 
 try:
     import streamlit as _st
@@ -331,28 +331,66 @@ def load_pay(pd, q, start):
     return n.dropna(subset=["d"]), a.dropna(subset=["d"])
 
 
+def _match_core(nl, gl):
+    """نواة المطابقة. nl = تحويلات نون [{acct,d,amt}]، gl = قيود الأمين مجمّعة باليوم [{acct,d,amt}]. بترجّع (فهارس نون المطابقة، فهارس الأمين المطابقة).
+    1) واحد بواحد: نفس الحساب والمبلغ (± PAY_TOL) وفارق الأيام ≤ DAYS_TOL.  2) تحويلان من نون = قيد واحد.  3) تحويل واحد = قيدان."""
+    un, ug = set(), set()
+    close = lambda x, y: abs(x - y) <= PAY_TOL
+    days = lambda a, b: abs((a - b).days)
+    for i in sorted(range(len(nl)), key=lambda k: (nl[k]["acct"], nl[k]["d"])):
+        c = [j for j in range(len(gl)) if j not in ug and gl[j]["acct"] == nl[i]["acct"] and days(gl[j]["d"], nl[i]["d"]) <= DAYS_TOL and close(gl[j]["amt"], nl[i]["amt"])]
+        if c:
+            j = min(c, key=lambda k: days(gl[k]["d"], nl[i]["d"]))
+            un.add(i)
+            ug.add(j)
+    rn = [i for i in range(len(nl)) if i not in un]
+    for j in [j for j in range(len(gl)) if j not in ug]:
+        done = False
+        for x in range(len(rn)):
+            for y in range(x + 1, len(rn)):
+                a, b = nl[rn[x]], nl[rn[y]]
+                if a["acct"] == b["acct"] == gl[j]["acct"] and rn[x] not in un and rn[y] not in un and close(a["amt"] + b["amt"], gl[j]["amt"]) \
+                        and days(a["d"], gl[j]["d"]) <= DAYS_TOL and days(b["d"], gl[j]["d"]) <= DAYS_TOL:
+                    un.update((rn[x], rn[y]))
+                    ug.add(j)
+                    done = True
+                    break
+            if done:
+                break
+    for i in [i for i in range(len(nl)) if i not in un]:
+        rg = [j for j in range(len(gl)) if j not in ug]
+        done = False
+        for x in range(len(rg)):
+            for y in range(x + 1, len(rg)):
+                a, b = gl[rg[x]], gl[rg[y]]
+                if a["acct"] == b["acct"] == nl[i]["acct"] and close(a["amt"] + b["amt"], nl[i]["amt"]) \
+                        and days(a["d"], nl[i]["d"]) <= DAYS_TOL and days(b["d"], nl[i]["d"]) <= DAYS_TOL:
+                    un.add(i)
+                    ug.update((rg[x], rg[y]))
+                    done = True
+                    break
+            if done:
+                break
+    return un, ug
+
+
 def match_pay(pd, n, a):
-    """يطابق كل تحويل نون بقيد (أو قيود نفس اليوم) في الأمين بنفس المبلغ وبفارق أيام قليل. بيرجع (تحويلات بلا قيد، قيود بلا تحويل)."""
+    """يطابق تحويلات نون بقيود الأمين (واحد بواحد، أو تحويلين بقيد، أو تحويل بقيدين). بيرجع (تحويلات بلا قيد، قيود بلا تحويل)."""
     shop = {acct: nm for acct, nm in NOON_PAY.values()}
     g = (a.groupby(["acct", "d"], as_index=False).agg(amount=("amount", "sum"), notes=("notes", lambda s: " | ".join(dict.fromkeys(str(x) for x in s if x)))))
-    g["used"] = False
-    miss_n = []
-    for r in n.sort_values(["acct", "d"]).itertuples():
-        cand = g[(g["acct"] == r.acct) & (~g["used"]) & ((g["amount"] - r.amt).abs() <= PAY_TOL)]
-        cand = cand[[abs((x - r.d).days) <= DAYS_TOL for x in cand["d"]]]
-        if cand.empty:
-            miss_n.append({"المتجر": shop[r.acct], "تاريخ تحويل نون": r.d, "المبلغ": round(r.amt, 2), "المرجع في دفتر نون": r.reference_nr})
-        else:
-            i = min(cand.index, key=lambda k: abs((g.at[k, "d"] - r.d).days))
-            g.at[i, "used"] = True
-    miss_a = [{"المتجر": shop[r.acct], "تاريخ القيد": r.d, "المبلغ": round(r.amount, 2), "البيان": r.notes} for r in g[~g["used"]].itertuples()]
+    nn = n.sort_values(["acct", "d"]).reset_index(drop=True)
+    nl = [{"acct": r.acct, "d": r.d, "amt": float(r.amt)} for r in nn.itertuples()]
+    gl = [{"acct": r.acct, "d": r.d, "amt": float(r.amount)} for r in g.itertuples()]
+    un, ug = _match_core(nl, gl)
+    miss_n = [{"المتجر": shop[r.acct], "تاريخ تحويل نون": r.d, "المبلغ": round(float(r.amt), 2), "المرجع في دفتر نون": r.reference_nr} for i, r in enumerate(nn.itertuples()) if i not in un]
+    miss_a = [{"المتجر": shop[r.acct], "تاريخ القيد": r.d, "المبلغ": round(float(r.amount), 2), "البيان": r.notes} for j, r in enumerate(g.itertuples()) if j not in ug]
     cols_n, cols_a = ["المتجر", "تاريخ تحويل نون", "المبلغ", "المرجع في دفتر نون"], ["المتجر", "تاريخ القيد", "المبلغ", "البيان"]
     return pd.DataFrame(miss_n, columns=cols_n), pd.DataFrame(miss_a, columns=cols_a)
 
 
 def _render_pay(st, pd, q):
     st.caption("يقارن تحويلات نون الفعلية (صفوف Bank Transfer في دفتر نون) باستلامات الأمين في حسابات المتاجر. التحويل يُعتبر مطابقاً إذا وُجد قيد بنفس المبلغ "
-               f"(فرق حتى {PAY_TOL:g} ريال) خلال {DAYS_TOL} أيام، وقد يكون القيد مقسوماً على أكثر من سطر في نفس اليوم.")
+               f"(فرق حتى {PAY_TOL:g} ريال) خلال {DAYS_TOL} أيام. ويُقبل أيضاً تحويلان من نون مقابل قيد واحد، أو تحويل واحد مقابل قيدين.")
     back = st.selectbox("الفترة", [3, 6, 12, 24], index=1, format_func=lambda x: f"آخر {x} شهر", key="fin_pay_back")
     today = dt.date.today()
     idx = today.year * 12 + today.month - 1 - back
@@ -417,21 +455,20 @@ def payment_marks(pd, q, pm):
         ok = is_bt & d.notna() & amt.notna()
         start = min(d[ok]) - dt.timedelta(days=DAYS_TOL + 2)
         accts = tuple(a for a, _ in NOON_PAY.values())
-        a = _df(pd, q, f"""SELECT entry_date::date AS d, amount FROM {_t('fin_301_tbl_cash_receipts')}
+        a = _df(pd, q, f"""SELECT source_account_code::text AS acct, entry_date::date AS d, amount FROM {_t('fin_301_tbl_cash_receipts')}
                            WHERE source_account_code::text = ANY(%s) AND entry_date::date >= %s::date""", (accts, start.isoformat()))
         a["d"] = pd.to_datetime(a["d"], errors="coerce").dt.date
         a["amount"] = pd.to_numeric(a["amount"], errors="coerce").fillna(0.0)
-        day = a.groupby("d")["amount"].sum()
-
-        def near(x, dd):
-            return any(abs((k - dd).days) <= DAYS_TOL and abs(v - x) <= PAY_TOL for k, v in day.items()) or \
-                any(abs((k - dd).days) <= DAYS_TOL and abs(v - x) <= PAY_TOL for k, v in zip(a["d"], a["amount"]))
         res = pd.Series("", index=pm.index, dtype=object)
-        # تحويلات نفس المرجع (نفس اليوم) بتتجمّع: قد يكون القيد واحد بمجموعها أو منفصل لكل سطر
-        for ref, g in pm[ok].groupby(pm["Reference Nr"].astype(str)):
-            dd = d[g.index[0]]
-            all_ok = near(float(amt[g.index].sum()), dd) or all(near(float(amt[i]), d[i]) for i in g.index)
-            res[g.index] = "✔ مقيَّد في الأمين" if all_ok else "✖ غير مقيَّد"
+        grp = [(ref, gg) for ref, gg in pm[ok].groupby(pm["Reference Nr"].astype(str))]
+        un = set()
+        for ac in accts:          # جدول الدفعات مفيهوش المتجر، فبنجرّب التحويل على قيود كل حساب لوحده
+            ga = a[a["acct"] == ac].groupby("d", as_index=False)["amount"].sum()
+            gl = [{"acct": ac, "d": r.d, "amt": float(r.amount)} for r in ga.itertuples()]
+            nl = [{"acct": ac, "d": d[gg.index[0]], "amt": float(amt[gg.index].sum())} for _, gg in grp]
+            un |= _match_core(nl, gl)[0]
+        for k, (_ref, gg) in enumerate(grp):
+            res[gg.index] = "✔ مقيَّد في الأمين" if k in un else "✖ غير مقيَّد"
         return res
     except Exception:
         return None
