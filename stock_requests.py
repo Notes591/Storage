@@ -6609,6 +6609,162 @@ def _cn_order_xlsx(items, order_no=""):
     return bf.getvalue()
 
 
+# ══════════ 💰 السيولة والعائد على رأس المال (طلبيات الصين) ══════════
+# رأس المال = كمية × تكلفة × (1+مصاريف%) · أيام البيع = كمية ÷ معدل شهري × 30 · الدورة = أيام التوريد + نص أيام البيع
+# العائد السنوي = (ربح الطلبية ÷ رأس المال) × 365 ÷ الدورة — ده مقياس الأولوية.
+import math as _math
+
+_CDL_DEFAULTS = {
+    "cash": 0.0,           # السيولة المتاحة للطلبية (0 = من غير حد)
+    "dep_pct": 30.0,       # نسبة العربون %
+    "bal_day": 45,         # يوم دفع الباقي (من تاريخ الطلب)
+    "lead_days": 75,       # أيام من الطلب لحد وصول البضاعة وجاهزيتها للبيع
+    "extra_pct": 0.0,      # مصاريف زيادة فوق تكلفة الوحدة % (شحن/جمارك لو التكلفة مش شاملاها)
+    "max_cover": 180,      # أقصى تغطية مقبولة بالأيام قبل ما نحذّر من كمية كبيرة
+}
+
+
+def _cdl_f(x, d=0.0):
+    try:
+        v = float(x)
+        if _math.isnan(v) or _math.isinf(v):
+            return d
+        return v
+    except Exception:
+        return d
+
+
+def _cdl_compute(cands, cfg=None):
+    """بيرجّع (rows, totals). rows = قايمة dicts مرتّبة بالأولوية (العائد السنوي)."""
+    c = dict(_CDL_DEFAULTS)
+    c.update(cfg or {})
+    dep = max(0.0, min(100.0, _cdl_f(c["dep_pct"]))) / 100.0
+    ex = max(0.0, _cdl_f(c["extra_pct"])) / 100.0
+    lead = max(0.0, _cdl_f(c["lead_days"]))
+    rows = []
+    for m in cands:
+        q = int(_cdl_f(m.get("qty")))
+        if q <= 0:
+            continue
+        uc = _cdl_f(m.get("unit_cost"))
+        up = _cdl_f(m.get("unit_profit"))            # قبل خصم التكلفة
+        rate = _cdl_f(m.get("rate_m"))
+        full_cost = uc * (1 + ex)
+        capital = q * full_cost
+        net_unit = up - full_cost                # ربح القطعة بعد التكلفة الكاملة
+        profit = q * net_unit
+        sell_days = (q / rate * 30.0) if rate > 0 else float("inf")
+        cycle = lead + (sell_days / 2.0 if sell_days != float("inf") else float("inf"))
+        roi = (profit / capital) if capital > 0 else 0.0
+        annual = (roi * 365.0 / cycle) if (cycle and cycle != float("inf") and cycle > 0) else 0.0
+        if uc <= 0:
+            dec = "❓ التكلفة ناقصة"
+        elif net_unit <= 0:
+            dec = "❌ لا تطلب — الربح سالب"
+        elif rate <= 0:
+            dec = "⏸ مفيش مبيعات في الفترة"
+        elif sell_days > _cdl_f(c["max_cover"]):
+            dec = f"⚠️ كمية كبيرة — تغطية {sell_days:,.0f} يوم"
+        else:
+            dec = "✅ مناسب"
+        rows.append({
+            "key": m.get("key"), "المنتج": m.get("name", ""), "المنصة": m.get("plat", ""), "الكمية": q,
+            "تكلفة الوحدة": round(full_cost, 2), "ربح القطعة": round(net_unit, 2),
+            "رأس المال": round(capital, 2), "العربون": round(capital * dep, 2), "الباقي": round(capital * (1 - dep), 2),
+            "معدل البيع/شهر": round(rate, 1),
+            "أيام البيع": (round(sell_days, 0) if sell_days != float("inf") else None),
+            "ربح الطلبية": round(profit, 2), "العائد %": round(roi * 100, 1),
+            "دورة رأس المال (يوم)": (round(cycle, 0) if cycle != float("inf") else None),
+            "العائد السنوي %": round(annual * 100, 1),
+            "القرار": dec, "_ok": dec.startswith("✅") or dec.startswith("⚠️"), "_annual": annual,
+        })
+    rows.sort(key=lambda r: (-r["_ok"], -r["_annual"]))
+    cash = _cdl_f(c["cash"])
+    run = 0.0
+    for i, r in enumerate(rows, 1):
+        r["الأولوية"] = i if r["_ok"] else None
+        if not r["_ok"]:
+            r["داخل السيولة؟"] = "—"
+        elif cash <= 0:
+            r["داخل السيولة؟"] = "بدون حد"
+        elif run + r["رأس المال"] <= cash + 1e-9:
+            run += r["رأس المال"]
+            r["داخل السيولة؟"] = "✅ داخل"
+        else:
+            r["داخل السيولة؟"] = "⛔ خارج السيولة"
+    ok = [r for r in rows if r["_ok"]]
+    inn = [r for r in ok if r["داخل السيولة؟"] in ("✅ داخل", "بدون حد")]
+    cap = sum(r["رأس المال"] for r in inn)
+    prof = sum(r["ربح الطلبية"] for r in inn)
+    cyc = [r["دورة رأس المال (يوم)"] for r in inn if r["دورة رأس المال (يوم)"]]
+    wcyc = (sum(r["رأس المال"] * r["دورة رأس المال (يوم)"] for r in inn if r["دورة رأس المال (يوم)"]) / cap) if cap and cyc else 0.0
+    tot = {
+        "رأس المال": round(cap, 2), "العربون": round(sum(r["العربون"] for r in inn), 2),
+        "الباقي": round(sum(r["الباقي"] for r in inn), 2), "ربح متوقع": round(prof, 2),
+        "العائد %": round(prof / cap * 100, 1) if cap else 0.0,
+        "الدورة (يوم)": round(wcyc, 0),
+        "العائد السنوي %": round((prof / cap) * 365.0 / wcyc * 100, 1) if cap and wcyc else 0.0,
+        "دورات في السنة": round(365.0 / wcyc, 1) if wcyc else 0.0,
+        "كل المطلوب (بدون حد)": round(sum(r["رأس المال"] for r in ok), 2),
+        "السيولة": cash, "الباقي من السيولة": round(cash - cap, 2) if cash > 0 else None,
+        "عدد داخل": len(inn), "عدد كل": len(rows),
+        "يوم الباقي": int(_cdl_f(c["bal_day"])),
+    }
+    return rows, tot
+
+
+def _cdl_render(st, pd, cands):
+    """قسم «السيولة والعائد على رأس المال» — بيتحط جوه expander في تاب طلبيات الصين."""
+    with st.expander("💰 السيولة والعائد على رأس المال (قرار الشراء)", expanded=False):
+        st.caption("بيحسب من الكميات والتكاليف اللي كتبتها في الجدول فوق + معدل بيع الفترة المختارة. "
+                   "اكتب السيولة وشروط الدفع، وهيرتّب لك المنتجات بالأولوية ويقولك إيه اللي يدخل في السيولة.")
+        c1, c2, c3 = st.columns(3)
+        cash = c1.number_input("💵 السيولة المتاحة للطلبية (ريال)", min_value=0.0, value=float(_CDL_DEFAULTS["cash"]), step=10000.0,
+                               key="cdl_cash", help="0 = من غير حد، يعرض كل المطلوب.")
+        dep = c2.number_input("📥 نسبة العربون %", min_value=0.0, max_value=100.0, value=float(_CDL_DEFAULTS["dep_pct"]), step=5.0, key="cdl_dep")
+        bal = c3.number_input("📆 الباقي بيتدفع بعد كام يوم من الطلب", min_value=0, value=int(_CDL_DEFAULTS["bal_day"]), step=5, key="cdl_bal")
+        c4, c5, c6 = st.columns(3)
+        lead = c4.number_input("🚢 أيام التوريد (من الطلب لحد الجاهزية للبيع)", min_value=0, value=int(_CDL_DEFAULTS["lead_days"]), step=5, key="cdl_lead")
+        ex = c5.number_input("➕ مصاريف زيادة على التكلفة %", min_value=0.0, value=float(_CDL_DEFAULTS["extra_pct"]), step=1.0, key="cdl_extra",
+                             help="لو «تكلفة الوحدة» اللي كتبتها مش شاملة شحن وجمارك، اكتب نسبتهم هنا.")
+        mc = c6.number_input("⚠️ أقصى تغطية مقبولة (يوم)", min_value=30, value=int(_CDL_DEFAULTS["max_cover"]), step=30, key="cdl_cover")
+        rows, tot = _cdl_compute(cands, {"cash": cash, "dep_pct": dep, "bal_day": bal, "lead_days": lead, "extra_pct": ex, "max_cover": mc})
+        if not rows:
+            st.info("اكتب «كمية الطلب» وتكلفة الوحدة لمنتج واحد على الأقل في الجدول فوق.")
+            return
+        m = st.columns(4)
+        m[0].metric("💼 رأس المال المطلوب (داخل السيولة)", f"{tot['رأس المال']:,.0f}")
+        m[1].metric("📈 الربح المتوقع", f"{tot['ربح متوقع']:,.0f}", f"{tot['العائد %']:.1f}%")
+        m[2].metric("🔄 الدورة (يوم)", f"{tot['الدورة (يوم)']:,.0f}", f"{tot['دورات في السنة']:.1f} دورة/سنة")
+        m[3].metric("📊 العائد السنوي", f"{tot['العائد السنوي %']:.0f}%")
+        m2 = st.columns(3)
+        m2[0].metric("📥 العربون (يتدفع الآن)", f"{tot['العربون']:,.0f}")
+        m2[1].metric(f"📤 الباقي (بعد {tot['يوم الباقي']} يوم)", f"{tot['الباقي']:,.0f}")
+        if tot["السيولة"] > 0:
+            m2[2].metric("🏦 الباقي من السيولة", f"{tot['الباقي من السيولة']:,.0f}", f"كل المطلوب بدون حد: {tot['كل المطلوب (بدون حد)']:,.0f}")
+        else:
+            m2[2].metric("🏦 كل المطلوب (بدون حد)", f"{tot['كل المطلوب (بدون حد)']:,.0f}")
+        if tot["السيولة"] > 0 and tot["كل المطلوب (بدون حد)"] > tot["السيولة"]:
+            st.warning(f"المطلوب {tot['كل المطلوب (بدون حد)']:,.0f} أكبر من السيولة {tot['السيولة']:,.0f} — دخل {tot['عدد داخل']} منتج بس "
+                       "بحسب الأعلى عائداً سنوياً، والباقي معلّم «خارج السيولة».")
+        df = pd.DataFrame([{k: v for k, v in r.items() if not k.startswith("_") and k != "key"} for r in rows])
+        cols = ["الأولوية", "المنتج", "المنصة", "القرار", "داخل السيولة؟", "الكمية", "تكلفة الوحدة", "ربح القطعة", "رأس المال", "العربون", "الباقي",
+                "معدل البيع/شهر", "أيام البيع", "ربح الطلبية", "العائد %", "دورة رأس المال (يوم)", "العائد السنوي %"]
+        st.dataframe(df[cols], use_container_width=True, hide_index=True)
+        st.caption("العائد السنوي = (ربح الطلبية ÷ رأس المال) × 365 ÷ دورة رأس المال. الدورة = أيام التوريد + نص أيام البيع. "
+                   "الترتيب بالأعلى عائداً سنوياً. معدل البيع من الفترة المختارة فوق، ومش بيحسب مخزون موجود أو في الطريق.")
+        try:
+            import io
+            buf = io.BytesIO()
+            with pd.ExcelWriter(buf, engine="openpyxl") as w:
+                df[cols].to_excel(w, sheet_name="السيولة والعائد", index=False)
+                pd.DataFrame([tot]).to_excel(w, sheet_name="الإجمالي", index=False)
+            st.download_button("⬇️ تحميل السيولة والعائد (Excel)", data=buf.getvalue(), file_name="china_liquidity.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="cdl_dl")
+        except Exception:
+            pass
+
+
 def render_china_orders_tab():
     """غلاف: التاب كله جوه fragment — تعديل سعر/كمية أو أي خانة بيحدّث التاب ده بس، مش الصفحة."""
     try:
@@ -6861,6 +7017,22 @@ def _render_china_orders_impl():
                                 break
             if len(ship_sel) > 6:
                 st.caption(f"اتعرض أول 6 بس من {len(ship_sel)}.")
+        # ── 💰 السيولة والعائد على رأس المال ──
+        try:
+            _days = max(1, (d_to - d_from).days + 1)
+            _cc = []
+            for _i, (m, a) in enumerate(zip(items, calc_rows)):
+                _q, _pr = (vals.get(m["key"]) or (None, 0))[1], (vals.get(m["key"]) or (None, 0))[0]
+                _uc = _pr if _pr else rows[_i].get("تكلفة الوحدة")
+                _nq = float(a.get("صافي الكمية", 0) or 0) if a else 0.0
+                _up = ((float(a["الربح"]) + float(a["إجمالي التكلفة"])) / _nq) if (a and _nq > 0) else 0.0
+                _cc.append({"key": m["key"], "name": m.get("name", ""), "plat": _CN_LABEL[kind], "qty": int(_q or 0),
+                            "unit_cost": _uc, "unit_profit": _up, "rate_m": (_nq / _days * 30.0) if _nq > 0 else 0.0})
+            st.session_state.setdefault("_cn_cands", {})[kind] = _cc
+            _all = [x for _v in st.session_state["_cn_cands"].values() for x in _v]
+            _cdl_render(st, pd, _all)
+        except Exception as _e:
+            st.caption(f"تعذّر حساب السيولة: {str(_e)[:150]}")
     else:
         st.info(f"مفيش منتجات {_CN_LABEL[kind]} في طلبيات الصين لسه.")
     # ── PDF + إكسيل الطلبية (كل المنصات): صورة + كود + كمية، وليها رقم طلبية ──
