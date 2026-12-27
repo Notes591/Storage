@@ -7918,145 +7918,150 @@ def render_china_tab():
             st.rerun()
     with _cb3:
         st.caption("التعديل بيتم في الشيت مباشرة، والتطبيق بيقرأه تلقائي (كل دقيقتين أو بزرار التحديث) | Edit in the sheet; the app re-reads it automatically")
-    try:
-        _k2 = [str(c).strip() for c in _cfw.row_values(2)]
-    except Exception:
-        _k2 = []
-    if _k2 and "order_date" not in _k2 and "internal_order_no" in _k2:
-        st.warning("⚠️ عمود «تاريخ الطلبية» لسه مش موجود في شيت China.")
-        if st.button("➕ أضف عمود «تاريخ الطلبية | Order Date | 下单日期» أول الشيت", key="china_add_orderdate"):
-            try:
-                _exp = [k for k in CHINA_FLAT_KEYS if k != "order_date"]
-                _cur_keys = [k for k in _k2 if k]
-                if _cur_keys != _exp:
-                    _diff = [(a, b) for a, b in zip(_cur_keys, _exp) if a != b][:1]
-                    st.error("ما أضفتش العمود: ترتيب الأعمدة الحالي في الشيت مش هو المتوقع، وإضافة عمود ممكن تزحزح البيانات. "
-                             f"أول اختلاف (الشيت ← المتوقع): {_diff[0] if _diff else (len(_cur_keys), len(_exp))}. ابعتلي الصورة دي.")
-                    st.stop()
-                _sid = _cfw.id
-                _lab = calc._CF_LABELS_OVERRIDE.get("order_date", "Order Date")
-                _mr = int(getattr(_cfw, "row_count", 3000) or 3000)
-                _cfw.spreadsheet.batch_update({"requests": [
-                    {"insertDimension": {"range": {"sheetId": _sid, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 1}, "inheritFromBefore": False}},
-                    {"copyPaste": {"source": {"sheetId": _sid, "startRowIndex": 0, "endRowIndex": _mr, "startColumnIndex": 1, "endColumnIndex": 2},
-                                   "destination": {"sheetId": _sid, "startRowIndex": 0, "endRowIndex": _mr, "startColumnIndex": 0, "endColumnIndex": 1},
-                                   "pasteType": "PASTE_FORMAT"}},
-                    {"repeatCell": {"range": {"sheetId": _sid, "startRowIndex": 3, "endRowIndex": _mr, "startColumnIndex": 0, "endColumnIndex": 1},
-                                    "cell": {"userEnteredFormat": {"numberFormat": {"type": "DATE", "pattern": "yyyy-mm-dd"}}}, "fields": "userEnteredFormat.numberFormat"}},
-                    {"updateDimensionProperties": {"range": {"sheetId": _sid, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 1},
-                                                   "properties": {"pixelSize": 110}, "fields": "pixelSize"}},
-                ]})
-                _cfw.update(range_name="A2:A3", values=[["order_date"], [_lab]], value_input_option="RAW")
-                st.session_state.pop("china_flat_ws", None)
-                st.session_state["china_flash"] = "✅ اتضاف عمود «تاريخ الطلبية» أول شيت China. اكتب فيه تاريخ كل طلبية (2026-10-01)."
-                st.rerun()
-            except Exception as e:
-                st.error(f"فشلت الإضافة: {str(e)[:250]}")
-    with st.expander("🧹 تنضيف نسخ China الاحتياطية القديمة (بتقلّل ثقل الشيت)"):
+    _m_now, _m_jour, _m_prod, _m_ship, _m_cont, _m_map, _m_set = st.tabs([
+        "🚨 التنبيهات والملخص", "🧭 مسار الكود", "📦 المنتجات", "🧾 الشحنات", "🧱 الحاويات", "🔗 الربط بالتكويد", "⚙️ أدوات وصيانة"])
+    with _m_set:
         try:
-            _bk = sorted([w for w in ss.worksheets() if str(w.title).startswith(("China_backup_", "China_new_tmp"))], key=lambda w: str(w.title))
-        except Exception as e:
-            _bk = []
-            st.warning(f"مقدرتش أقرأ قايمة التابات: {str(e)[:120]}")
-        if not _bk:
-            st.info("مفيش نسخ احتياطية قديمة. الشيت نضيف ✅")
-        else:
-            _keep = st.checkbox("احتفظ بأحدث نسخة احتياطية واحدة (للأمان)", value=True, key="china_bk_keep")
-            _bks = [w for w in _bk if str(w.title).startswith("China_backup_")]
-            _del = [w for w in _bk if not (_keep and _bks and w is _bks[-1])]
-            st.caption(f"هيتمسح {len(_del)} تاب من {len(_bk)}: " + "، ".join(str(w.title) for w in _del[:12]) + (" …" if len(_del) > 12 else ""))
-            st.caption("شيت «China» الأساسي مش بيتمسح أبدًا — بس التابات اللي أسماؤها China_backup_… و China_new_tmp…")
-            _ok = st.checkbox("أيوه متأكد، امسحهم", key="china_bk_ok")
-            if st.button(f"🗑️ امسح {len(_del)} تاب", key="china_bk_go", disabled=not (_ok and _del)):
-                n_ok, errs = 0, []
-                for w in _del:
-                    try:
-                        ss.del_worksheet(w)
-                        n_ok += 1
-                        time.sleep(0.4)
-                    except Exception as e:
-                        errs.append(f"{w.title}: {str(e)[:60]}")
-                st.session_state["china_flash"] = f"✅ اتمسح {n_ok} تاب قديم." + (f" ⚠️ فشل {len(errs)}: " + " | ".join(errs[:3]) if errs else "")
-                st.rerun()
-    with st.expander("🗑️ مسح كل تابات Google Sheet عدا الصين والصور (البيانات كلها على PostgreSQL)"):
-        _real = getattr(ss, "real", None)
-        if _real is None:
-            st.info("النظام مش شغال بوضع PostgreSQL هنا، فالزرار ده متوقف عشان مايمسحش بيانات حقيقية.")
-        else:
+            _k2 = [str(c).strip() for c in _cfw.row_values(2)]
+        except Exception:
+            _k2 = []
+        if _k2 and "order_date" not in _k2 and "internal_order_no" in _k2:
+            st.warning("⚠️ عمود «تاريخ الطلبية» لسه مش موجود في شيت China.")
+            if st.button("➕ أضف عمود «تاريخ الطلبية | Order Date | 下单日期» أول الشيت", key="china_add_orderdate"):
+                try:
+                    _exp = [k for k in CHINA_FLAT_KEYS if k != "order_date"]
+                    _cur_keys = [k for k in _k2 if k]
+                    if _cur_keys != _exp:
+                        _diff = [(a, b) for a, b in zip(_cur_keys, _exp) if a != b][:1]
+                        st.error("ما أضفتش العمود: ترتيب الأعمدة الحالي في الشيت مش هو المتوقع، وإضافة عمود ممكن تزحزح البيانات. "
+                                 f"أول اختلاف (الشيت ← المتوقع): {_diff[0] if _diff else (len(_cur_keys), len(_exp))}. ابعتلي الصورة دي.")
+                        st.stop()
+                    _sid = _cfw.id
+                    _lab = calc._CF_LABELS_OVERRIDE.get("order_date", "Order Date")
+                    _mr = int(getattr(_cfw, "row_count", 3000) or 3000)
+                    _cfw.spreadsheet.batch_update({"requests": [
+                        {"insertDimension": {"range": {"sheetId": _sid, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 1}, "inheritFromBefore": False}},
+                        {"copyPaste": {"source": {"sheetId": _sid, "startRowIndex": 0, "endRowIndex": _mr, "startColumnIndex": 1, "endColumnIndex": 2},
+                                       "destination": {"sheetId": _sid, "startRowIndex": 0, "endRowIndex": _mr, "startColumnIndex": 0, "endColumnIndex": 1},
+                                       "pasteType": "PASTE_FORMAT"}},
+                        {"repeatCell": {"range": {"sheetId": _sid, "startRowIndex": 3, "endRowIndex": _mr, "startColumnIndex": 0, "endColumnIndex": 1},
+                                        "cell": {"userEnteredFormat": {"numberFormat": {"type": "DATE", "pattern": "yyyy-mm-dd"}}}, "fields": "userEnteredFormat.numberFormat"}},
+                        {"updateDimensionProperties": {"range": {"sheetId": _sid, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 1},
+                                                       "properties": {"pixelSize": 110}, "fields": "pixelSize"}},
+                    ]})
+                    _cfw.update(range_name="A2:A3", values=[["order_date"], [_lab]], value_input_option="RAW")
+                    st.session_state.pop("china_flat_ws", None)
+                    st.session_state["china_flash"] = "✅ اتضاف عمود «تاريخ الطلبية» أول شيت China. اكتب فيه تاريخ كل طلبية (2026-10-01)."
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"فشلت الإضافة: {str(e)[:250]}")
+        with st.expander("🧹 تنضيف نسخ China الاحتياطية القديمة (بتقلّل ثقل الشيت)"):
             try:
-                _rw = list(_real.worksheets())
+                _bk = sorted([w for w in ss.worksheets() if str(w.title).startswith(("China_backup_", "China_new_tmp"))], key=lambda w: str(w.title))
             except Exception as e:
-                _rw = []
-                st.warning(f"مقدرتش أقرأ تابات الشيت: {str(e)[:120]}")
-            _keepw = lambda t: (str(t).strip().lower().startswith("china") or any(x in str(t).lower() for x in ("link", "image", "img", "صور")))
-            _rdel = [w for w in _rw if not _keepw(w.title)]
-            _rkeep = [str(w.title) for w in _rw if _keepw(w.title) and not str(w.title).strip().lower().startswith("china")]
-            _cells = sum(int(getattr(w, "row_count", 0) or 0) * int(getattr(w, "col_count", 0) or 0) for w in _rdel)
-            if not _rdel:
-                st.info("مفيش تابات غير الصين في Google Sheet. نضيف ✅")
+                _bk = []
+                st.warning(f"مقدرتش أقرأ قايمة التابات: {str(e)[:120]}")
+            if not _bk:
+                st.info("مفيش نسخ احتياطية قديمة. الشيت نضيف ✅")
             else:
-                st.caption(f"هيتمسح {len(_rdel)} تاب من Google Sheet (حوالي {_cells:,} خلية). تابات الصين (China…) وتابات الصور مش بتتلمس، وبيانات PostgreSQL مش بتتلمس.")
-                if _rkeep:
-                    st.caption("🖼️ تابات الصور اللي هتفضل: " + "، ".join(_rkeep))
-                st.caption("التابات: " + "، ".join(str(w.title) for w in _rdel[:25]) + (" …" if len(_rdel) > 25 else ""))
-                _ok2 = st.checkbox("أيوه متأكد، امسح كل التابات دي من Google Sheet (مفيش رجوع)", key="gs_wipe_ok")
-                if st.button(f"🗑️ امسح {len(_rdel)} تاب", key="gs_wipe_go", disabled=not _ok2):
+                _keep = st.checkbox("احتفظ بأحدث نسخة احتياطية واحدة (للأمان)", value=True, key="china_bk_keep")
+                _bks = [w for w in _bk if str(w.title).startswith("China_backup_")]
+                _del = [w for w in _bk if not (_keep and _bks and w is _bks[-1])]
+                st.caption(f"هيتمسح {len(_del)} تاب من {len(_bk)}: " + "، ".join(str(w.title) for w in _del[:12]) + (" …" if len(_del) > 12 else ""))
+                st.caption("شيت «China» الأساسي مش بيتمسح أبدًا — بس التابات اللي أسماؤها China_backup_… و China_new_tmp…")
+                _ok = st.checkbox("أيوه متأكد، امسحهم", key="china_bk_ok")
+                if st.button(f"🗑️ امسح {len(_del)} تاب", key="china_bk_go", disabled=not (_ok and _del)):
                     n_ok, errs = 0, []
-                    for w in _rdel:
+                    for w in _del:
                         try:
-                            _real.del_worksheet(w)
+                            ss.del_worksheet(w)
                             n_ok += 1
                             time.sleep(0.4)
                         except Exception as e:
                             errs.append(f"{w.title}: {str(e)[:60]}")
-                    st.session_state["china_flash"] = f"✅ اتمسح {n_ok} تاب من Google Sheet." + (f" ⚠️ فشل {len(errs)}: " + " | ".join(errs[:3]) if errs else "")
-                    st.session_state.pop("china_flat_ws", None)
+                    st.session_state["china_flash"] = f"✅ اتمسح {n_ok} تاب قديم." + (f" ⚠️ فشل {len(errs)}: " + " | ".join(errs[:3]) if errs else "")
                     st.rerun()
-    _ctr = _ct_state().get("last")
-    with st.expander("🔗 مزامنة Container tracking" + (f" — آخر مرة {_ctr['time']}" if _ctr else ""),
-                     expanded=bool(_ctr and (_ctr["error"] or _ctr["notes"]))):
-        st.caption(f"اكتب في China أي مرجع (رقم الحاوية، رقم البوليصة، أو رقم الشحنة STxxxxx) والباقي بيتملا من جوجل شيت «{CT_SHEET_NAME}» "
-                   "(الختم، البوليصة، التواريخ، السفينة، الوصول الفعلي، الاستلام، والحالة بتتقدم للأمام). بيشتغل تلقائي كل 5 دقايق أو بالزرار. "
-                   "قيم التتبع بتكتب فوق قيم China — فعدّل في Container tracking مش في China.")
-        if st.button("🔄 زامن الآن | Sync now", key="ct_sync_now"):
-            china_sync_tracking(force=True)
-            st.session_state["china_flat_ts"] = 0
-            st.session_state.pop("china_bundle", None)
-            st.session_state.pop("china_bundle_src", None)
-            st.rerun()
-        if _ctr:
-            if _ctr["error"]:
-                st.warning("⚠️ " + _ctr["error"])
+        with st.expander("🗑️ مسح كل تابات Google Sheet عدا الصين والصور (البيانات كلها على PostgreSQL)"):
+            _real = getattr(ss, "real", None)
+            if _real is None:
+                st.info("النظام مش شغال بوضع PostgreSQL هنا، فالزرار ده متوقف عشان مايمسحش بيانات حقيقية.")
             else:
-                st.success(f"✅ اتحدّث {_ctr['rows']} صف ({_ctr['cells']} خلية) في آخر مزامنة")
-            for _n in _ctr["notes"]:
-                st.caption(_n)
-    with st.expander("⚡ تحديث فوري جوه الجوجل شيت (Apps Script — تركيب مرة واحدة)", expanded=False):
-        st.markdown("بدل ما تستنى فتح التطبيق: الكود ده بيملا China من Container tracking **بعد ثواني من كتابة المرجع**، وكمان لوحده كل 5 دقايق.  \n"
-                    "**التركيب:** ① في شيت China: Extensions ▸ Apps Script ② ملف جديد (+) ▸ Script ③ الصق الكود وSave "
-                    "④ اختار الدالة **ctSetup** من القايمة فوق ▸ Run ▸ وافق على الصلاحيات (بيحتاج يقرأ Container tracking من Drive). "
-                    "لو عندك السكريبت القديم (onEdit) سيبه — الأسماء مختلفة ومش بيتعارضوا.")
-        st.code(CHINA_SYNC_SCRIPT, language="javascript")
-    with st.expander("📖 دليل تعبئة الشيت للموظفة | Staff guide", expanded=False):
-        st.code(CHINA_STAFF_GUIDE, language=None)
-        st.markdown("**اختياري — سكريبت Google Apps Script** بيوحّد بيانات الحاوية على كل صفوفها وبيختم آخر تحديث تلقائي:")
-        st.code(CHINA_APPS_SCRIPT, language="javascript")
-    if bundle.get("conflicts"):
-        with st.expander(f"⚠️ {len(bundle['conflicts'])} تعارض في الشيت (نفس الحاوية/الطلب بقيم مختلفة) — راجعها", expanded=False):
-            st.caption("التطبيق أخد القيمة الأحدث (حسب «آخر تحديث») مؤقتًا. صحّح القيمة على كل صفوف نفس الحاوية/الطلب في الشيت.")
-            st.dataframe(pd.DataFrame(bundle["conflicts"]), use_container_width=True, hide_index=True)
-    st.caption("📤 رفع ملف الصين (اختياري) من تاب «رفع ملف» | China file upload is in the «Upload Files» tab")
-    _li = load_settings().get("china_last_import", "")
-    if _li:
-        st.caption(f"🕒 آخر رفع: {_li}")
+                try:
+                    _rw = list(_real.worksheets())
+                except Exception as e:
+                    _rw = []
+                    st.warning(f"مقدرتش أقرأ تابات الشيت: {str(e)[:120]}")
+                _keepw = lambda t: (str(t).strip().lower().startswith("china") or any(x in str(t).lower() for x in ("link", "image", "img", "صور")))
+                _rdel = [w for w in _rw if not _keepw(w.title)]
+                _rkeep = [str(w.title) for w in _rw if _keepw(w.title) and not str(w.title).strip().lower().startswith("china")]
+                _cells = sum(int(getattr(w, "row_count", 0) or 0) * int(getattr(w, "col_count", 0) or 0) for w in _rdel)
+                if not _rdel:
+                    st.info("مفيش تابات غير الصين في Google Sheet. نضيف ✅")
+                else:
+                    st.caption(f"هيتمسح {len(_rdel)} تاب من Google Sheet (حوالي {_cells:,} خلية). تابات الصين (China…) وتابات الصور مش بتتلمس، وبيانات PostgreSQL مش بتتلمس.")
+                    if _rkeep:
+                        st.caption("🖼️ تابات الصور اللي هتفضل: " + "، ".join(_rkeep))
+                    st.caption("التابات: " + "، ".join(str(w.title) for w in _rdel[:25]) + (" …" if len(_rdel) > 25 else ""))
+                    _ok2 = st.checkbox("أيوه متأكد، امسح كل التابات دي من Google Sheet (مفيش رجوع)", key="gs_wipe_ok")
+                    if st.button(f"🗑️ امسح {len(_rdel)} تاب", key="gs_wipe_go", disabled=not _ok2):
+                        n_ok, errs = 0, []
+                        for w in _rdel:
+                            try:
+                                _real.del_worksheet(w)
+                                n_ok += 1
+                                time.sleep(0.4)
+                            except Exception as e:
+                                errs.append(f"{w.title}: {str(e)[:60]}")
+                        st.session_state["china_flash"] = f"✅ اتمسح {n_ok} تاب من Google Sheet." + (f" ⚠️ فشل {len(errs)}: " + " | ".join(errs[:3]) if errs else "")
+                        st.session_state.pop("china_flat_ws", None)
+                        st.rerun()
+        _ctr = _ct_state().get("last")
+        with st.expander("🔗 مزامنة Container tracking" + (f" — آخر مرة {_ctr['time']}" if _ctr else ""),
+                         expanded=bool(_ctr and (_ctr["error"] or _ctr["notes"]))):
+            st.caption(f"اكتب في China أي مرجع (رقم الحاوية، رقم البوليصة، أو رقم الشحنة STxxxxx) والباقي بيتملا من جوجل شيت «{CT_SHEET_NAME}» "
+                       "(الختم، البوليصة، التواريخ، السفينة، الوصول الفعلي، الاستلام، والحالة بتتقدم للأمام). بيشتغل تلقائي كل 5 دقايق أو بالزرار. "
+                       "قيم التتبع بتكتب فوق قيم China — فعدّل في Container tracking مش في China.")
+            if st.button("🔄 زامن الآن | Sync now", key="ct_sync_now"):
+                china_sync_tracking(force=True)
+                st.session_state["china_flat_ts"] = 0
+                st.session_state.pop("china_bundle", None)
+                st.session_state.pop("china_bundle_src", None)
+                st.rerun()
+            if _ctr:
+                if _ctr["error"]:
+                    st.warning("⚠️ " + _ctr["error"])
+                else:
+                    st.success(f"✅ اتحدّث {_ctr['rows']} صف ({_ctr['cells']} خلية) في آخر مزامنة")
+                for _n in _ctr["notes"]:
+                    st.caption(_n)
+        with st.expander("⚡ تحديث فوري جوه الجوجل شيت (Apps Script — تركيب مرة واحدة)", expanded=False):
+            st.markdown("بدل ما تستنى فتح التطبيق: الكود ده بيملا China من Container tracking **بعد ثواني من كتابة المرجع**، وكمان لوحده كل 5 دقايق.  \n"
+                        "**التركيب:** ① في شيت China: Extensions ▸ Apps Script ② ملف جديد (+) ▸ Script ③ الصق الكود وSave "
+                        "④ اختار الدالة **ctSetup** من القايمة فوق ▸ Run ▸ وافق على الصلاحيات (بيحتاج يقرأ Container tracking من Drive). "
+                        "لو عندك السكريبت القديم (onEdit) سيبه — الأسماء مختلفة ومش بيتعارضوا.")
+            st.code(CHINA_SYNC_SCRIPT, language="javascript")
+        with st.expander("📖 دليل تعبئة الشيت للموظفة | Staff guide", expanded=False):
+            st.code(CHINA_STAFF_GUIDE, language=None)
+            st.markdown("**اختياري — سكريبت Google Apps Script** بيوحّد بيانات الحاوية على كل صفوفها وبيختم آخر تحديث تلقائي:")
+            st.code(CHINA_APPS_SCRIPT, language="javascript")
+        if bundle.get("conflicts"):
+            with st.expander(f"⚠️ {len(bundle['conflicts'])} تعارض في الشيت (نفس الحاوية/الطلب بقيم مختلفة) — راجعها", expanded=False):
+                st.caption("التطبيق أخد القيمة الأحدث (حسب «آخر تحديث») مؤقتًا. صحّح القيمة على كل صفوف نفس الحاوية/الطلب في الشيت.")
+                st.dataframe(pd.DataFrame(bundle["conflicts"]), use_container_width=True, hide_index=True)
+        st.caption("📤 رفع ملف الصين (اختياري) من تاب «رفع ملف» | China file upload is in the «Upload Files» tab")
+        _li = load_settings().get("china_last_import", "")
+        if _li:
+            st.caption(f"🕒 آخر رفع: {_li}")
     lines = bundle["lines"]
     if not (lines or bundle["ships"] or bundle["conts"]):
-        st.info("لا توجد بيانات صين بعد — ارفع ملف الإكسيل من تاب «رفع ملف» | No China data yet — upload the Excel file in the «Upload Files» tab")
+        with _m_now:
+            st.info("لا توجد بيانات صين بعد — ارفع ملف الإكسيل من تاب «رفع ملف» | No China data yet — upload the Excel file in the «Upload Files» tab")
         return
 
     today = datetime.now().date()
-    render_china_alerts_board(bundle, today)
-    st.divider()
+    with _m_now:
+        render_china_alerts_board(bundle, today)
+        st.divider()
     code_skus = _china_code_to_skus()
 
     def _store_skus(l):
@@ -8078,18 +8083,17 @@ def render_china_tab():
     n_ship = len({s.get("shipment_id") for s in bundle["ships"] if s.get("shipment_id")}
                  | {l["_shipment_id"] for l in lines if l["_shipment_id"]})
     n_cont = len([c for c in bundle["conts"] if c.get("container_status") != "Cancelled"])
-    k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("الطلبات | Orders", f"{n_orders:,}")
-    k2.metric("الشحنات | Shipments", f"{n_ship:,}")
-    k3.metric("الحاويات | Containers", f"{n_cont:,}")
-    k4.metric("قطع قادمة | Incoming units", f"{q_inc:,}")
-    k5.metric("قطع وصلت | Received units", f"{q_rec:,}")
-    st.caption(f"📦 من القطع القادمة: {q_ship:,} في الطريق (محمّلة/مشحونة/ميناء/تخليص) | {q_fact:,} لسه في المصنع/قبل الشحن")
-
-    render_china_lookup(bundle, today)
-    t_jour, t_prod, t_ship, t_cont, t_map = st.tabs(["🧭 مسار الكود | Code Journey", "📦 المنتجات | Products",
-                                                     "🧾 الشحنات | Shipments", "🧱 الحاويات | Containers",
-                                                     "🔗 الربط بالتكويد | Mapping"])
+    with _m_now:
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("الطلبات | Orders", f"{n_orders:,}")
+        k2.metric("الشحنات | Shipments", f"{n_ship:,}")
+        k3.metric("الحاويات | Containers", f"{n_cont:,}")
+        k4.metric("قطع قادمة | Incoming units", f"{q_inc:,}")
+        k5.metric("قطع وصلت | Received units", f"{q_rec:,}")
+        st.caption(f"📦 من القطع القادمة: {q_ship:,} في الطريق (محمّلة/مشحونة/ميناء/تخليص) | {q_fact:,} لسه في المصنع/قبل الشحن")
+    with _m_now:
+        render_china_lookup(bundle, today)
+    t_jour, t_prod, t_ship, t_cont, t_map = _m_jour, _m_prod, _m_ship, _m_cont, _m_map
 
     # ═══ مسار الكود: كل اللي حصل لكل كود من البداية للنهاية ═══
     with t_jour:
