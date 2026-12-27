@@ -6715,7 +6715,7 @@ def _cdl_compute(cands, cfg=None):
 
 def _cdl_render(st, pd, cands):
     """قسم «السيولة والعائد على رأس المال» — بيتحط جوه expander في تاب طلبيات الصين."""
-    with st.expander("💰 السيولة والعائد على رأس المال (قرار الشراء)", expanded=False):
+    with st.expander("💰 السيولة والعائد على رأس المال (قرار الشراء)", expanded=True):
         st.caption("بيحسب من الكميات والتكاليف اللي كتبتها في الجدول فوق + معدل بيع الفترة المختارة. "
                    "اكتب السيولة وشروط الدفع، وهيرتّب لك المنتجات بالأولوية ويقولك إيه اللي يدخل في السيولة.")
         c1, c2, c3 = st.columns(3)
@@ -6857,8 +6857,8 @@ def _render_china_orders_impl():
     """تاب «طلبيات الصين»: نفس «ربحية المنتجات» لكل منصة (نون / تريندول / أمازون) للمنتجات اللي اخترتها + سعر تجريبي (عرض مؤقت)
     + كمية طلب + PDF. التكلفة بتتحسب بتثبيت كل شهر زي ما في الربح والخسارة."""
     st.markdown("### 🚢 طلبيات الصين")
-    st.caption("كل منتجات «الربح والخسارة» بتظهر هنا لوحدها (من غير نقل). من هنا تشوف ربحية كل منتج بنفس حسابها، وتجرّب تكلفة وحدة، "
-               "وتحدد كمية الطلب وتطلع PDF. علّم 🙈 على اللي مش بتطلبه من الصين، وعلّم 🚢 تشوف شحنات الكود.")
+    st.caption("امشي بالترتيب: **1** شوف أداء المنتجات · **2** اكتب الكمية والتكلفة · **3** السيولة والقرار · **4** الشحنات · **5** اطلع الطلبية PDF. "
+               "اختار المنصة والفترة هنا فوق مرة واحدة وبتأثر على كل الخطوات.")
     lst = _cn_orders_load()
     today = datetime.now().date()
     pick = st.radio("المنصة", list(_CN_LABEL.values()), horizontal=True, key="cno_plat", label_visibility="collapsed")
@@ -6965,115 +6965,129 @@ def _render_china_orders_impl():
         cfg[_CN_Q] = st.column_config.NumberColumn(_CN_Q, min_value=0, step=1, format="%d", width="small")
         st.caption(f"📅 من {d_from} إلى {d_to}" + (" · بدون ضريبة" if vkk > 1 or kind == "amz" else " · شامل الضريبة")
                    + " · التكلفة المثبّتة شهريًا (لو مفعّلة في «🧊 تثبيت التكلفة») · 🟢 رابح · 🔴 خاسر · ⚠️ تكلفة ناقصة · ⚪ مفيش مبيعات في الفترة")
-        disabled = [c for c in cols if c not in (_CN_P, _CN_Q, "🚢", "🙈")]
-        ed = st.data_editor(df[cols], use_container_width=True, hide_index=True, column_config=cfg, disabled=disabled,
-                            key=f"cno_ed_{kind}_{abs(hash(tuple(m['key'] for m in items))) % 10**8}")
-        vals = st.session_state.setdefault("_cno_vals2", {})
-        hide_now, ship_sel = [], []
-        for m, pv, qv, hv, sv in zip(items, ed[_CN_P], ed[_CN_Q], ed["🙈"], ed["🚢"]):
-            vals[m["key"]] = (None if pd.isna(pv) else float(pv), 0 if pd.isna(qv) else int(qv))
-            if bool(hv) and not pd.isna(hv):
-                hide_now.append(m)
-            elif bool(sv) and not pd.isna(sv):
-                ship_sel.append(m)
-        if hide_now:                                               # علّم 🙈 → يتشال من هنا فورًا
-            for m in hide_now:
-                _cn_upsert(lst, m, hidden=True, price=vals[m["key"]][0], qty=vals[m["key"]][1])
-            _cn_orders_save(lst)
-            st.rerun(scope="fragment")
-        if st.button("💾 احفظ التكاليف التجريبية والكميات", key="cno_save_go",
-                     help="بيحفظ التكلفة التجريبية وكمية الطلب اللي كتبتها عشان تلاقيها لما ترجع تفتح الصفحة تاني. مش بيغيّر أي تكلفة فعلية في الربح والخسارة."):
-            for m in items:
-                if m["key"] in vals:
-                    _cn_upsert(lst, m, price=vals[m["key"]][0], qty=vals[m["key"]][1])
-            _cn_orders_save(lst)
-            st.success("✅ اتحفظت.")
-        if hid:
-            with st.expander(f"↩️ منتجات مخفية ({len(hid)}) — لو عايز ترجّع حاجة"):
-                _hl = {f'{m.get("code") or m["key"]} · {str(m.get("name", ""))[:45]}': m for m in hid}
-                rs = st.multiselect("اختار اللي عايز ترجّعه", list(_hl), key=f"cno_unhide_{kind}")
-                if st.button(f"↩️ رجّع المحدد ({len(rs)})", key=f"cno_unhide_go_{kind}", disabled=not rs):
-                    for h in rs:
-                        _cn_upsert(lst, _hl[h], hidden=False)
-                    _cn_orders_save(lst)
-                    st.rerun(scope="fragment")
-        # ── حالة شحنات الصين: للأكواد اللي علّمتها 🚢 بس ──
-        if ship_sel:
-            st.markdown("**🚢 حالة الشحنات للأكواد المعلّمة**")
-            for m in ship_sel[:6]:
-                ks = [k for k in (m.get("sku", ""), m.get("key", "")) if k]
-                ls = _pl_lines(ks)
-                inc = [l for l in ls if l["_status"] == "incoming"]
-                dated, undated = china_batches_for_lines(inc) if inc else ([], [])
-                nxt = _china_fmt_date(dated[0]["date"], today) if dated else ("بدون تاريخ" if undated else "")
-                with st.expander(f"🏷️ {m.get('code') or m.get('key')} · {str(m.get('name', ''))[:60]} — {_pl_china_short(ks) or 'مفيش شحنات'}", expanded=True):
-                    if not ls:
-                        st.info("مفيش شحنات صين مربوطة بالكود ده.")
-                    else:
-                        st.caption(f"قادم: {sum(l['_qty'] for l in inc):,} قطعة" + (f" · أقرب وصول للرياض: {nxt}" if nxt else ""))
-                        for k in ks:
-                            if china_lines_for_sku(k):
-                                render_china_for_sku(k)
-                                break
-            if len(ship_sel) > 6:
-                st.caption(f"اتعرض أول 6 بس من {len(ship_sel)}.")
-        # ── 💰 السيولة والعائد على رأس المال ──
-        try:
-            _days = max(1, (d_to - d_from).days + 1)
-            _cc = []
-            for _i, (m, a) in enumerate(zip(items, calc_rows)):
-                _q, _pr = (vals.get(m["key"]) or (None, 0))[1], (vals.get(m["key"]) or (None, 0))[0]
-                _uc = _pr if _pr else rows[_i].get("تكلفة الوحدة")
-                _nq = float(a.get("صافي الكمية", 0) or 0) if a else 0.0
-                _up = ((float(a["الربح"]) + float(a["إجمالي التكلفة"])) / _nq) if (a and _nq > 0) else 0.0
-                _cc.append({"key": m["key"], "name": m.get("name", ""), "plat": _CN_LABEL[kind], "qty": int(_q or 0),
-                            "unit_cost": _uc, "unit_profit": _up, "rate_m": (_nq / _days * 30.0) if _nq > 0 else 0.0})
-            st.session_state.setdefault("_cn_cands", {})[kind] = _cc
-            _all = [x for _v in st.session_state["_cn_cands"].values() for x in _v]
-            _cdl_render(st, pd, _all)
-        except Exception as _e:
-            st.caption(f"تعذّر حساب السيولة: {str(_e)[:150]}")
+        _t1, _t2, _t3, _t4, _t5 = st.tabs(["1️⃣ المنتجات والأرقام", "2️⃣ الكميات والتكلفة", "3️⃣ السيولة والقرار", "4️⃣ الشحنات", "5️⃣ الطلبية PDF"])
+        with _t1:
+            st.caption("**الخطوة 1 — شوف أداء كل منتج** (للقراءة بس). اختار المنصة والفترة فوق، وبعدين انتقل للخطوة 2 تحدد الكميات.")
+            _vcols = ["📷", "الحالة", "الكود", "المنتج"] + base + ["🔗"]
+            st.dataframe(df[_vcols], use_container_width=True, hide_index=True, column_config=cfg)
+        with _t2:
+            _ecols = ["📷", "🚢", "🙈", "الحالة", "الكود", "المنتج", "تكلفة الوحدة", _CN_P, _CN_R, _CN_Q]
+            disabled = [c for c in _ecols if c not in (_CN_P, _CN_Q, "🚢", "🙈")]
+            st.caption("اكتب هنا بس: **التكلفة التجريبية** (لو عايز تجرّب سعر) و**كمية الطلب**. 🚢 = شوف شحنات الكود (الخطوة 4) · 🙈 = شيله من هنا. "
+                       "وبعد ما تخلّص دوس «💾 احفظ». الأرقام الكاملة في الخطوة 1، والقرار في الخطوة 3.")
+            ed = st.data_editor(df[_ecols], use_container_width=True, hide_index=True, column_config=cfg, disabled=disabled,
+                                key=f"cno_ed_{kind}_{abs(hash(tuple(m['key'] for m in items))) % 10**8}")
+            vals = st.session_state.setdefault("_cno_vals2", {})
+            hide_now, ship_sel = [], []
+            for m, pv, qv, hv, sv in zip(items, ed[_CN_P], ed[_CN_Q], ed["🙈"], ed["🚢"]):
+                vals[m["key"]] = (None if pd.isna(pv) else float(pv), 0 if pd.isna(qv) else int(qv))
+                if bool(hv) and not pd.isna(hv):
+                    hide_now.append(m)
+                elif bool(sv) and not pd.isna(sv):
+                    ship_sel.append(m)
+            if hide_now:                                               # علّم 🙈 → يتشال من هنا فورًا
+                for m in hide_now:
+                    _cn_upsert(lst, m, hidden=True, price=vals[m["key"]][0], qty=vals[m["key"]][1])
+                _cn_orders_save(lst)
+                st.rerun(scope="fragment")
+            if st.button("💾 احفظ التكاليف التجريبية والكميات", key="cno_save_go",
+                         help="بيحفظ التكلفة التجريبية وكمية الطلب اللي كتبتها عشان تلاقيها لما ترجع تفتح الصفحة تاني. مش بيغيّر أي تكلفة فعلية في الربح والخسارة."):
+                for m in items:
+                    if m["key"] in vals:
+                        _cn_upsert(lst, m, price=vals[m["key"]][0], qty=vals[m["key"]][1])
+                _cn_orders_save(lst)
+                st.success("✅ اتحفظت.")
+            if hid:
+                with st.expander(f"↩️ منتجات مخفية ({len(hid)}) — لو عايز ترجّع حاجة"):
+                    _hl = {f'{m.get("code") or m["key"]} · {str(m.get("name", ""))[:45]}': m for m in hid}
+                    rs = st.multiselect("اختار اللي عايز ترجّعه", list(_hl), key=f"cno_unhide_{kind}")
+                    if st.button(f"↩️ رجّع المحدد ({len(rs)})", key=f"cno_unhide_go_{kind}", disabled=not rs):
+                        for h in rs:
+                            _cn_upsert(lst, _hl[h], hidden=False)
+                        _cn_orders_save(lst)
+                        st.rerun(scope="fragment")
+        with _t4:
+            # ── حالة شحنات الصين: للأكواد اللي علّمتها 🚢 بس ──
+            if not ship_sel:
+                st.info("علّم 🚢 جنب المنتج في الخطوة 2 عشان تشوف شحناته هنا (إيه اللي في الطريق ومتى بيوصل).")
+            if ship_sel:
+                st.markdown("**🚢 حالة الشحنات للأكواد المعلّمة**")
+                for m in ship_sel[:6]:
+                    ks = [k for k in (m.get("sku", ""), m.get("key", "")) if k]
+                    ls = _pl_lines(ks)
+                    inc = [l for l in ls if l["_status"] == "incoming"]
+                    dated, undated = china_batches_for_lines(inc) if inc else ([], [])
+                    nxt = _china_fmt_date(dated[0]["date"], today) if dated else ("بدون تاريخ" if undated else "")
+                    with st.expander(f"🏷️ {m.get('code') or m.get('key')} · {str(m.get('name', ''))[:60]} — {_pl_china_short(ks) or 'مفيش شحنات'}", expanded=True):
+                        if not ls:
+                            st.info("مفيش شحنات صين مربوطة بالكود ده.")
+                        else:
+                            st.caption(f"قادم: {sum(l['_qty'] for l in inc):,} قطعة" + (f" · أقرب وصول للرياض: {nxt}" if nxt else ""))
+                            for k in ks:
+                                if china_lines_for_sku(k):
+                                    render_china_for_sku(k)
+                                    break
+                if len(ship_sel) > 6:
+                    st.caption(f"اتعرض أول 6 بس من {len(ship_sel)}.")
+        with _t3:
+            # ── 💰 السيولة والعائد على رأس المال ──
+            try:
+                _days = max(1, (d_to - d_from).days + 1)
+                _cc = []
+                for _i, (m, a) in enumerate(zip(items, calc_rows)):
+                    _q, _pr = (vals.get(m["key"]) or (None, 0))[1], (vals.get(m["key"]) or (None, 0))[0]
+                    _uc = _pr if _pr else rows[_i].get("تكلفة الوحدة")
+                    _nq = float(a.get("صافي الكمية", 0) or 0) if a else 0.0
+                    _up = ((float(a["الربح"]) + float(a["إجمالي التكلفة"])) / _nq) if (a and _nq > 0) else 0.0
+                    _cc.append({"key": m["key"], "name": m.get("name", ""), "plat": _CN_LABEL[kind], "qty": int(_q or 0),
+                                "unit_cost": _uc, "unit_profit": _up, "rate_m": (_nq / _days * 30.0) if _nq > 0 else 0.0})
+                st.session_state.setdefault("_cn_cands", {})[kind] = _cc
+                _all = [x for _v in st.session_state["_cn_cands"].values() for x in _v]
+                _cdl_render(st, pd, _all)
+            except Exception as _e:
+                st.caption(f"تعذّر حساب السيولة: {str(_e)[:150]}")
     else:
         st.info(f"مفيش منتجات {_CN_LABEL[kind]} في طلبيات الصين لسه.")
-    # ── PDF + إكسيل الطلبية (كل المنصات): صورة + كود + كمية، وليها رقم طلبية ──
-    vals = st.session_state.get("_cno_vals2", {})
-    try:
-        _seq = int(load_settings().get("china_order_seq", "0") or 0)
-    except Exception:
-        _seq = 0
-    _auto = f"CN-{_seq + 1:04d}"
-    ono = st.text_input("🔢 رقم الطلبية", value=_auto, key=f"cno_ono_{_seq}", help="بيتولّد تلقائي وبيزيد مع كل طلبية، وتقدر تكتب رقم تاني.").strip()
-    if st.button("📄 جهّز PDF + إكسيل الطلبية (كل المنصات)", key="cno_pdf_prep"):
-        pitems = []
-        pool = {(_cn_plat_of(m), m["key"]): m for m in lst if not m.get("hidden")}
-        for m in items:
-            pool[(_cn_plat_of(m), m["key"])] = m
-        for m in pool.values():
-            qv = (vals.get(m["key"]) or (None, m.get("qty")))[1] or 0
-            if qv and int(qv) > 0:
-                img, _l = _cn_item_img_link(_cn_plat_of(m), m, None)
-                pitems.append({"img": img, "code": m.get("code") or m.get("key"), "qty": int(qv)})
-        if not pitems:
-            st.warning("اكتب كمية طلب لمنتج واحد على الأقل (في أي منصة).")
-        elif not ono:
-            st.warning("اكتب رقم الطلبية.")
-        else:
-            try:
-                with st.spinner("بجهّز الـ PDF والإكسيل…"):
-                    st.session_state["_cno_pdf2"] = (_cn_order_pdf(pitems, "No. " + ono), _cn_order_xlsx(pitems, ono), len(pitems), ono)
-                if ono == _auto:
-                    save_setting("china_order_seq", str(_seq + 1))
-            except ImportError:
-                st.error("محتاج مكتبات PDF: شغّل  py -m pip install reportlab pillow arabic-reshaper python-bidi openpyxl  وبعدين ريستارت للتطبيق.")
-            except Exception as e:
-                st.error(f"فشل عمل الملفات: {str(e)[:200]}")
-    _pp = st.session_state.get("_cno_pdf2")
-    if _pp:
-        d1, d2 = st.columns(2)
-        _fn = "".join(ch for ch in _pp[3] if ch.isalnum() or ch in "-_") or "order"
-        d1.download_button(f"⬇️ PDF طلبية {_pp[3]} ({_pp[2]} منتج)", data=_pp[0], file_name=f"{_fn}.pdf", mime="application/pdf", key="cno_pdf_dl")
-        d2.download_button(f"⬇️ إكسيل طلبية {_pp[3]}", data=_pp[1], file_name=f"{_fn}.xlsx",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="cno_xl_dl")
+    with _t5:
+        # ── PDF + إكسيل الطلبية (كل المنصات): صورة + كود + كمية، وليها رقم طلبية ──
+        vals = st.session_state.get("_cno_vals2", {})
+        try:
+            _seq = int(load_settings().get("china_order_seq", "0") or 0)
+        except Exception:
+            _seq = 0
+        _auto = f"CN-{_seq + 1:04d}"
+        ono = st.text_input("🔢 رقم الطلبية", value=_auto, key=f"cno_ono_{_seq}", help="بيتولّد تلقائي وبيزيد مع كل طلبية، وتقدر تكتب رقم تاني.").strip()
+        if st.button("📄 جهّز PDF + إكسيل الطلبية (كل المنصات)", key="cno_pdf_prep"):
+            pitems = []
+            pool = {(_cn_plat_of(m), m["key"]): m for m in lst if not m.get("hidden")}
+            for m in items:
+                pool[(_cn_plat_of(m), m["key"])] = m
+            for m in pool.values():
+                qv = (vals.get(m["key"]) or (None, m.get("qty")))[1] or 0
+                if qv and int(qv) > 0:
+                    img, _l = _cn_item_img_link(_cn_plat_of(m), m, None)
+                    pitems.append({"img": img, "code": m.get("code") or m.get("key"), "qty": int(qv)})
+            if not pitems:
+                st.warning("اكتب كمية طلب لمنتج واحد على الأقل (في أي منصة).")
+            elif not ono:
+                st.warning("اكتب رقم الطلبية.")
+            else:
+                try:
+                    with st.spinner("بجهّز الـ PDF والإكسيل…"):
+                        st.session_state["_cno_pdf2"] = (_cn_order_pdf(pitems, "No. " + ono), _cn_order_xlsx(pitems, ono), len(pitems), ono)
+                    if ono == _auto:
+                        save_setting("china_order_seq", str(_seq + 1))
+                except ImportError:
+                    st.error("محتاج مكتبات PDF: شغّل  py -m pip install reportlab pillow arabic-reshaper python-bidi openpyxl  وبعدين ريستارت للتطبيق.")
+                except Exception as e:
+                    st.error(f"فشل عمل الملفات: {str(e)[:200]}")
+        _pp = st.session_state.get("_cno_pdf2")
+        if _pp:
+            d1, d2 = st.columns(2)
+            _fn = "".join(ch for ch in _pp[3] if ch.isalnum() or ch in "-_") or "order"
+            d1.download_button(f"⬇️ PDF طلبية {_pp[3]} ({_pp[2]} منتج)", data=_pp[0], file_name=f"{_fn}.pdf", mime="application/pdf", key="cno_pdf_dl")
+            d2.download_button(f"⬇️ إكسيل طلبية {_pp[3]}", data=_pp[1], file_name=f"{_fn}.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="cno_xl_dl")
 
 
 # ══ تثبيت التكلفة آخر كل شهر ══
