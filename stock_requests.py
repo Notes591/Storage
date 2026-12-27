@@ -16617,7 +16617,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                     _ff = _fin_all if _fin_all is not None else _acct_load("Noon_Finance_API")
                                     _ff = _ff[_ff["Reference Nr"].astype(str).str.strip().isin([str(x).strip() for x in _pick])]
                                     return _noon_enrich_items(_ff.drop(columns=[c_ for c_ in ("_d",) if c_ in _ff.columns]))
-                                _lazy_excel("acct_noon_sum_full_" + str(abs(hash((tuple(_sel or ()), tuple(sorted(_pick)))))), _mk_full_stm,
+                                _lazy_excel("acct_noon_sum_full_" + str(abs(hash((tuple(_sel or ()), tuple(sorted(_pick)))))) + "_dl", _mk_full_stm,
                                             f"statement_{'_'.join(str(x) for x in _pick[:3])}_{file_timestamp()}.xlsx", label="⬇️ تحميل الدفعة كاملة (Excel)")
                         elif _sub.startswith("🔔"):
                             st.caption("تعديلات نون الرجعية على أوردرات قديمة (order_update). خصم كبير على منتج واحد في كشف واحد = غالباً تغيير عمولة بأثر رجعي. "
@@ -16666,7 +16666,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                                 if _r is not None and not _r.empty:
                                                     return _r
                                             return _cf[_cf["Reference Nr"].astype(str).str.strip() == _sp].drop(columns=[c for c in ("_d",) if c in _cf.columns])
-                                        _lazy_excel("acct_noon_stm_full_dl_" + str(abs(hash((_sp, tuple(_sel or ()))))), _mk_full_retro,
+                                        _lazy_excel("acct_noon_stm_full_" + str(abs(hash((_sp, tuple(_sel or ()))))) + "_dl", _mk_full_retro,
                                                     f"statement_{_sp}_{file_timestamp()}.xlsx", label="⬇️ تحميل الكشف كامل (كل الصفوف + SKU والاسم والقسم)")
                                 except Exception as _e:
                                     st.caption(f"تعذّر تجهيز تحميل الكشف: {_e}")
