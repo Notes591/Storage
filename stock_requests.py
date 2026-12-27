@@ -1211,18 +1211,26 @@ def _noon_changes(fin, d_from=None, d_to=None, min_orders=20):
         return pd.DataFrame()
     u["_td"], u["_od"] = td, od
     u["_sku"] = u.get("Partner SKUs", "").astype(str).replace({"nan": "", "None": ""})
+    _ex = {}
+    _fv = lambda x_: next((v_ for v_ in x_ if v_ and v_ != "nan"), "")
+    for _src in ("SKU", "اسم المنتج", "القسم"):
+        if _src in u.columns:
+            u["_x_" + _src] = u[_src].astype(str)
+            _ex["_x_" + _src] = ("_x_" + _src, _fv)
     g = u.groupby(["Reference Nr", "_sku"], dropna=False).agg(
         التاريخ=("_td", "max"), أوردرات=("Order Nr", "nunique"), أسطر=("Total", "size"),
         أقدم_أوردر=("_od", "min"), أحدث_أوردر=("_od", "max"),
         رسوم_الإحالة=("Referral Fee including VAT", "sum"), رسوم_الشحن=("Fullfilment & Logistics Fees including VAT", "sum"),
-        إعانات_الطلب=("Order Subsidies including VAT", "sum"), الإجمالي=("Total", "sum")).reset_index()
+        إعانات_الطلب=("Order Subsidies including VAT", "sum"), الإجمالي=("Total", "sum"), **_ex).reset_index()
     g["متوسط_للأوردر"] = (g["الإجمالي"] / g["أوردرات"].where(g["أوردرات"] > 0, 1)).round(2)
     g["رجعي_يوم"] = (g["التاريخ"] - g["أقدم_أوردر"]).dt.days
     g["الحالة"] = ""
     big = g["أوردرات"] >= min_orders
     g.loc[big & (g["الإجمالي"] < 0), "الحالة"] = "🔴 تعديل رجعي (خصم)"
     g.loc[big & (g["الإجمالي"] > 0), "الحالة"] = "🟢 تعديل رجعي (رجوع)"
-    g = g.rename(columns={"Reference Nr": "الكشف", "_sku": "المنتج (Partner SKU)"})
+    g = g.rename(columns={"Reference Nr": "الكشف", "_sku": "المنتج (Partner SKU)", **{"_x_" + k_: k_ for k_ in ("SKU", "اسم المنتج", "القسم")}})
+    _fr = [c_ for c_ in ("الكشف", "المنتج (Partner SKU)", "SKU", "اسم المنتج", "القسم") if c_ in g.columns]
+    g = g[_fr + [c_ for c_ in g.columns if c_ not in _fr]]
     for c in ("التاريخ", "أقدم_أوردر", "أحدث_أوردر"):
         g[c] = g[c].dt.date
     for c in ("رسوم_الإحالة", "رسوم_الشحن", "إعانات_الطلب", "الإجمالي"):
@@ -1237,7 +1245,115 @@ def _noon_changes_orders(fin, ref, sku):
             (fin.get("Partner SKUs", "").astype(str) == str(sku))]
     cols = [c for c in ("Order Nr", "Item Nr", "Order Date", "Transaction Date", "Referral Fee including VAT",
                         "Fullfilment & Logistics Fees including VAT", "Order Subsidies including VAT", "Total") if c in u.columns]
-    return u[cols].reset_index(drop=True)
+    return _noon_enrich_items(u[cols].reset_index(drop=True))
+
+
+_NE_TITLE = ("title", "product_title", "product_name", "item_title", "title_en", "item_name", "name")
+_NE_PSKU = ("partner_sku", "psku", "partner_sku_code", "psku_canonical")
+
+
+def _noon_enrich_items(df):
+    """بيكمّل أي جدول فيه «Order Nr» بـ: SKU، Partner SKU، اسم المنتج، القسم.
+    المصدر: أعمدة الدفتر نفسها لو مليانة، وإلا من Noon_Orders_API / DailyOrders_API بنفس رقم الأوردر (+ البند)، والقسم من التصنيف اليدوي ← الأوردرات ← باقي المصادر.
+    لو أي حاجة فشلت بيرجّع الجدول زي ما هو (التنزيل ما يقعش بسبب التكملة)."""
+    try:
+        if df is None or df.empty or "Order Nr" not in df.columns:
+            return df
+        d = df.copy()
+        for c_ in ("SKUs", "Partner SKUs", "Title"):
+            d[c_] = d[c_].fillna("").astype(str).str.strip().replace({"nan": "", "None": ""}) if c_ in d.columns else ""
+        d["_o"] = d["Order Nr"].astype(str).str.strip()
+        d["_i"] = d["Item Nr"].astype(str).str.strip() if "Item Nr" in d.columns else ""
+        orders = sorted({x for x in d["_o"] if x})
+        by_oi, by_o, by_d, fam_ord, fam_k = {}, {}, {}, {}, {}
+        conn, cur = _ct_pgconn()
+        try:
+            def _tab(title):
+                cur.execute("SELECT table_name, headers, col_names FROM sheet_copy._meta WHERE tab_title = %s", (title,))
+                m = cur.fetchone()
+                return (m[0], {str(h).strip(): c for h, c in zip(m[1], m[2])}) if m else (None, {})
+
+            def _first(cm, cands):
+                return next((h for h in cands if h in cm), None)
+
+            def _ex(cm, h):
+                return ("btrim(coalesce(\"%s\", ''))" % cm[h]) if h else "''"
+            t_o, c_o = _tab("Noon_Orders_API")
+            if t_o and "order_nr" in c_o and orders:
+                try:
+                    cur.execute('SELECT btrim("%s"), %s, %s, %s, %s FROM sheet_copy."%s" WHERE btrim("%s") = ANY(%%s)'
+                                % (c_o["order_nr"], _ex(c_o, "item_nr" if "item_nr" in c_o else None), _ex(c_o, "sku" if "sku" in c_o else None),
+                                   _ex(c_o, _first(c_o, _NE_PSKU)), _ex(c_o, _first(c_o, _NE_TITLE)), t_o, c_o["order_nr"]), (orders,))
+                    for o, i, sk, ps, tt in cur.fetchall():
+                        by_oi.setdefault((o, i), (sk, ps, tt))
+                        by_o.setdefault(o, (sk, ps, tt))
+                except Exception as e_:
+                    print("enrich orders failed ->", e_)
+                    conn.rollback()
+            t_d, c_d = _tab("DailyOrders_API")
+            if t_d and "order_nr" in c_d and orders:
+                try:
+                    cur.execute('SELECT btrim("%s"), %s, %s, %s, %s FROM sheet_copy."%s" WHERE btrim("%s") = ANY(%%s)'
+                                % (c_d["order_nr"], _ex(c_d, "sku" if "sku" in c_d else None), _ex(c_d, _first(c_d, _NE_PSKU)),
+                                   _ex(c_d, _first(c_d, _NE_TITLE)), _ex(c_d, "family" if "family" in c_d else None), t_d, c_d["order_nr"]), (orders,))
+                    for o, sk, ps, tt, fm in cur.fetchall():
+                        by_d.setdefault(o, (sk, ps, tt))
+                        if fm:
+                            fam_ord.setdefault(o, fm.lower())
+                except Exception as e_:
+                    print("enrich daily failed ->", e_)
+                    conn.rollback()
+            sk_l, ps_l, tt_l = [], [], []
+            for o, i, s0, p0, t0 in zip(d["_o"], d["_i"], d["SKUs"], d["Partner SKUs"], d["Title"]):
+                cs = [x for x in (by_oi.get((o, i)), by_o.get(o), by_d.get(o)) if x]
+                sk_l.append(s0 or next((x[0] for x in cs if x[0]), ""))
+                ps_l.append(p0 or next((x[1] for x in cs if x[1]), ""))
+                tt_l.append(t0 or next((x[2] for x in cs if x[2]), ""))
+            keys = sorted({k for k in sk_l + ps_l if k})
+            if keys:
+                try:
+                    cur.execute(_CT_SKUFAM_DDL)
+                    j_, als = _ct_lookup_joins(_tab, {"sku": "x.k", "psku": "x.k", "barcode": "x.k"}, "lk")
+                    cur.execute("SELECT x.k, coalesce(%s) FROM (SELECT unnest(%%s::text[]) AS k) x LEFT JOIN app_sku_family m ON m.k = x.k %s"
+                                % (", ".join(["nullif(btrim(m.family), '')"] + [a_ + ".fam" for a_ in als]), j_), (keys,))
+                    fam_k = {k: str(f).lower() for k, f in cur.fetchall() if f}
+                except Exception as e_:
+                    print("enrich family failed ->", e_)
+                    conn.rollback()
+        finally:
+            conn.close()
+        d["SKUs"], d["Partner SKUs"], d["Title"] = sk_l, ps_l, tt_l
+        d["القسم"] = [fam_k.get(s_) or fam_k.get(p_) or fam_ord.get(o_) or "؟ بدون قسم" for s_, p_, o_ in zip(sk_l, ps_l, d["_o"])]
+        d = d.drop(columns=["_o", "_i"]).rename(columns={"SKUs": "SKU", "Title": "اسم المنتج"})
+        front = [c_ for c_ in ("Store", "Reference Nr", "Order Nr", "Item Nr", "SKU", "Partner SKUs", "اسم المنتج", "القسم") if c_ in d.columns]
+        return d[front + [c_ for c_ in d.columns if c_ not in front]]
+    except Exception as e_:
+        print("noon enrich failed ->", e_)
+        return df
+
+
+def _noon_stmt_full_df(stores, stmts):
+    """كل صفوف الدفتر للكشف/الكشوف المختارة (كل المعاملات) + SKU واسم المنتج والقسم. الأرقام أرقام فعلاً مش نص."""
+    conn, cur = _ct_pgconn()
+    try:
+        c = _ct_ctx(cur)
+        if not c or "Reference Nr" not in c["col"]:
+            return pd.DataFrame()
+        col = c["col"]
+        num = set(calc.ACCT_FIN_NUM)
+        heads = list(col.keys())
+        sel = ", ".join((c["nx"](h) if h in num else "coalesce(f.\"%s\", '')" % col[h]) for h in heads)
+        w = ["btrim(coalesce(f.\"%s\", '')) = ANY(%%s)" % col["Reference Nr"]]
+        prm = [[str(x).strip() for x in stmts]]
+        if stores:
+            w.append("%s = ANY(%%s)" % c["st"])
+            prm.append(list(stores))
+        order = ('f."%s"' % col["Transaction Date"]) if "Transaction Date" in col else "1"
+        cur.execute('SELECT %s FROM sheet_copy."%s" f WHERE %s ORDER BY %s' % (sel, c["table"], " AND ".join(w), order), prm)
+        d = pd.DataFrame(cur.fetchall(), columns=heads)
+    finally:
+        conn.close()
+    return _noon_enrich_items(d)
 
 
 def _noon_changes_orders_x(fin, ref, sku, stores=None):
@@ -1267,9 +1383,9 @@ def _noon_changes_orders_x(fin, ref, sku, stores=None):
         sel = [('(CASE WHEN "%s" ~ \'^-?[0-9]+(\\.[0-9]+)?$\' THEN "%s"::double precision ELSE sheet_copy.acct_num("%s") END)' % (col[h], col[h], col[h]))
                if h in num else ('COALESCE("%s", \'\')' % col[h]) for h in want]
         nx = lambda h: ('(CASE WHEN "%s" ~ \'^-?[0-9]+(\\.[0-9]+)?$\' THEN "%s"::double precision ELSE sheet_copy.acct_num("%s") END)' % (col[h], col[h], col[h]))
-        where = ['"%s" = \'order_update\'' % col["Transaction Type"], 'btrim(coalesce("%s", \'\')) = %%s' % col["Reference Nr"],
-                 'btrim(coalesce("%s", \'\')) = %%s' % col["Partner SKUs"]]
-        prm = [str(ref).strip(), str(sku).strip() if str(sku).strip() not in ("—", "-") else ""]
+        where = ['"%s" = \'order_update\'' % col["Transaction Type"], 'btrim(coalesce("%s", \'\')) = %%s' % col["Reference Nr"]]
+        prm = [str(ref).strip()]
+        _want_sku = str(sku).strip() if str(sku).strip() not in ("—", "-") else ""
         if "Net Proceeds" in col:
             where.append("abs(coalesce(%s, 0)) <= 0.01" % nx("Net Proceeds"))
         if stores:
@@ -1277,6 +1393,10 @@ def _noon_changes_orders_x(fin, ref, sku, stores=None):
             prm.append(list(stores))
         cur.execute("SELECT " + ", ".join(sel) + ' FROM sheet_copy."%s" WHERE ' % table + " AND ".join(where), prm)
         u = pd.DataFrame(cur.fetchall(), columns=want)
+        if u.empty:
+            return _noon_changes_orders(fin, ref, sku)
+        u = _noon_enrich_items(u)                       # SKU / Partner SKU / الاسم / القسم (الدفتر بيسيب صفوف التعديل من غير SKU)
+        u = u[u["Partner SKUs"].astype(str).str.strip() == _want_sku].reset_index(drop=True)
         if u.empty:
             return _noon_changes_orders(fin, ref, sku)
         # الأوردرات الأصلية (Transaction Type = order) لنفس أرقام الأوردرات
@@ -1306,7 +1426,7 @@ def _noon_changes_orders_x(fin, ref, sku, stores=None):
     d["نسبة العمولة بعد التعديل %"] = (-d["العمولة بعد التعديل (شاملة الضريبة)"] / pr / 1.15 * 100).round(2)
     d["زيادة النسبة (نقطة)"] = (d["نسبة العمولة بعد التعديل %"] - d["نسبة العمولة الأصلية %"]).round(2)
     d["الأوردر الأصلي موجود؟"] = d["سعر البيع (شامل الضريبة)"].notna().map({True: "نعم", False: "لا (الدفتر مبدأه بعده)"})
-    first = [c for c in ("Store", "Order Nr", "Item Nr", "Partner SKUs", "Order Date", "Transaction Date") if c in d.columns]
+    first = [c for c in ("Store", "Order Nr", "Item Nr", "SKU", "Partner SKUs", "اسم المنتج", "القسم", "Order Date", "Transaction Date") if c in d.columns]
     calc_cols = ["سعر البيع (شامل الضريبة)", "العمولة الأصلية (شاملة الضريبة)", "نسبة العمولة الأصلية %", "التعديل (شامل الضريبة)",
                  "العمولة بعد التعديل (شاملة الضريبة)", "نسبة العمولة بعد التعديل %", "زيادة النسبة (نقطة)", "الأوردر الأصلي موجود؟"]
     rest = [c for c in ("Referral Fee including VAT", "Fullfilment & Logistics Fees including VAT", "Order Subsidies including VAT") if c in d.columns]
@@ -2879,9 +2999,10 @@ def _noon_updates_df(stores, d_from, d_to, ver=0):
             where.append('"%s" = ANY(%%s)' % col["Store"])
             prm.append(list(stores))
         cur.execute("SELECT " + ", ".join(sel) + ' FROM sheet_copy."%s" WHERE ' % table + " AND ".join(where), prm)
-        return pd.DataFrame(cur.fetchall(), columns=want)
+        _ud = pd.DataFrame(cur.fetchall(), columns=want)
     finally:
         conn.close()
+    return _noon_enrich_items(_ud)              # يكمّل SKU والاسم والقسم للصفوف اللي الدفتر سابها فاضية
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -16484,6 +16605,20 @@ if st.session_state["nav_page"] == "tab_accts":
                             except Exception:
                                 st.dataframe(_bd, use_container_width=True, hide_index=True, column_config={"القيمة": st.column_config.NumberColumn("القيمة", format="%.2f")})
                             st.caption("الأرقام بتطابق كشوف نون في كل البنود تقريباً (فروق بسيطة بالقروش). نون بتفصل «عودة التالفة» عن «إدارية للإرجاع» لكن التقرير بيدمجهم في عمود واحد، فهنا سطر واحد.")
+                            st.markdown("**📄 تحميل الدفعة كاملة (كل المعاملات + SKU واسم المنتج والقسم)**")
+                            if not _pick:
+                                st.caption("اختار كشف أو أكتر من القايمة اللي فوق، وهيظهر زرار التحميل.")
+                            else:
+                                def _mk_full_stm():
+                                    if _pg_enabled():
+                                        _r = _noon_stmt_full_df(tuple(_sel) if _sel else None, tuple(_pick))
+                                        if _r is not None and not _r.empty:
+                                            return _r
+                                    _ff = _fin_all if _fin_all is not None else _acct_load("Noon_Finance_API")
+                                    _ff = _ff[_ff["Reference Nr"].astype(str).str.strip().isin([str(x).strip() for x in _pick])]
+                                    return _noon_enrich_items(_ff.drop(columns=[c_ for c_ in ("_d",) if c_ in _ff.columns]))
+                                _lazy_excel("acct_noon_sum_full_" + str(abs(hash((tuple(_sel or ()), tuple(sorted(_pick)))))), _mk_full_stm,
+                                            f"statement_{'_'.join(str(x) for x in _pick[:3])}_{file_timestamp()}.xlsx", label="⬇️ تحميل الدفعة كاملة (Excel)")
                         elif _sub.startswith("🔔"):
                             st.caption("تعديلات نون الرجعية على أوردرات قديمة (order_update). خصم كبير على منتج واحد في كشف واحد = غالباً تغيير عمولة بأثر رجعي. "
                                        "نون بتحطها تحت «إعانات الطلب» مش تحت العمولة.")
@@ -16525,8 +16660,14 @@ if st.session_state["nav_page"] == "tab_accts":
                                     if _stm_opts and _cf is not None and "Reference Nr" in _cf.columns:
                                         st.markdown("**📄 تحميل دفعة (كشف) كاملة**")
                                         _sp = st.selectbox("الكشف", _stm_opts, key="acct_noon_stm_full_pick")
-                                        _lazy_excel("acct_noon_stm_full_dl", lambda: _cf[_cf["Reference Nr"].astype(str).str.strip() == _sp].drop(columns=[c for c in ("_d",) if c in _cf.columns]),
-                                                    f"statement_{_sp}_{file_timestamp()}.xlsx", label="⬇️ تحميل الكشف كامل (كل الصفوف)")
+                                        def _mk_full_retro():
+                                            if _pg_enabled():
+                                                _r = _noon_stmt_full_df(tuple(_sel) if _sel else None, (_sp,))
+                                                if _r is not None and not _r.empty:
+                                                    return _r
+                                            return _cf[_cf["Reference Nr"].astype(str).str.strip() == _sp].drop(columns=[c for c in ("_d",) if c in _cf.columns])
+                                        _lazy_excel("acct_noon_stm_full_dl_" + str(abs(hash((_sp, tuple(_sel or ()))))), _mk_full_retro,
+                                                    f"statement_{_sp}_{file_timestamp()}.xlsx", label="⬇️ تحميل الكشف كامل (كل الصفوف + SKU والاسم والقسم)")
                                 except Exception as _e:
                                     st.caption(f"تعذّر تجهيز تحميل الكشف: {_e}")
                         elif _sub.startswith("📑"):
