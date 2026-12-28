@@ -7862,16 +7862,53 @@ def render_china_record(kind, rec, bundle, today):
             st.dataframe(pd.DataFrame([{k: v for k, v in _china_clean(c).items()} for c in cs]), use_container_width=True, hide_index=True)
 
 
-def china_pick_table(df, recs, kind, bundle, today, key, height=520):
+@st.cache_data(ttl=600, show_spinner=False)
+def _china_neon_images():
+    """صور منتجات الصين من Neon مباشرة: sheet_copy.chinaimages (باركود → صورة) و sheet_copy.chinalines (image_url + باركود / SKU).
+    بيرجّع (باركود موحّد → رابط، SKU كبير → رابط). أي خطأ → قواميس فاضية (والتاب يكمّل بباقي المصادر)."""
+    bc, sk = {}, {}
+    for tbl in ("chinaimages", "chinalines"):
+        try:
+            cols, rows = _pg_q(f"select * from sheet_copy.{tbl}")
+        except Exception:
+            continue
+        low = [str(c).lower() for c in cols]
+
+        def _ix(*keys, bad=()):
+            for i, c in enumerate(low):
+                if all(k in c for k in keys) and not any(b in c for b in bad):
+                    return i
+            return None
+        ib = _ix("barcode")
+        iu = _ix("image", "url")
+        if iu is None:
+            iu = _ix("image", bad=("id", "date", "file"))
+        if iu is None:
+            continue
+        isk = [i for i in (_ix("sku", bad=("noon", "amazon", "trendyol")), _ix("noon_sku"), _ix("amazon_sku"), _ix("trendyol_sku")) if i is not None]
+        for r in rows:
+            u = str(r[iu] or "").strip()
+            if not u.startswith("http"):
+                continue
+            if ib is not None and str(r[ib] or "").strip():
+                bc.setdefault(_china_norm_code(r[ib]), u)
+            for i in isk:
+                v = str(r[i] or "").strip().upper()
+                if v:
+                    sk.setdefault(v, u)
+    return bc, sk
+
+
+def china_pick_table(df, recs, kind, bundle, today, key, height=520, cfg=None):
     """جدول بيتختار منه صف واحد → السجل الكامل تحته (من غير ما الصفحة كلها تتعاد)."""
     @st.fragment
     def _f():
         rows = []
         try:
-            ev = st.dataframe(df, use_container_width=True, height=height, on_select="rerun", selection_mode="single-row", key=key)
+            ev = st.dataframe(df, use_container_width=True, height=height, on_select="rerun", selection_mode="single-row", key=key, column_config=cfg)
             rows = list(ev.selection.rows)
         except Exception:
-            st.dataframe(df, use_container_width=True, height=height)
+            st.dataframe(df, use_container_width=True, height=height, column_config=cfg)
         if rows and rows[0] < len(recs):
             render_china_record(kind, recs[rows[0]], bundle, today)
         else:
@@ -8100,6 +8137,31 @@ def render_china_tab():
         render_china_journey(lines, _store_skus, today)
 
     # ═══ المنتجات ═══
+    def _china_img_of(lns, skus):
+        """صورة المنتج: من سطور الصين (image_url / ChinaImages بالباركود) وإلا من صور المتجر (نون / أمازون / تريندول) بالـSKU."""
+        for _l in lns:
+            _u = str(_l.get("image_url") or "").strip()
+            if _u.startswith("http"):
+                return _u
+        try:
+            _nb, _ns = _china_neon_images()
+        except Exception:
+            _nb, _ns = {}, {}
+        for _l in lns:                                            # Neon: باركود الصين
+            _u = _nb.get(_l.get("_norm") or "")
+            if _u:
+                return _u
+        try:
+            _lm, _am = get_links_map(), get_links_map_asin()
+        except Exception:
+            _lm, _am = {}, {}
+        for _k in skus:
+            _kk = str(_k).strip().upper()
+            _u = str(_ns.get(_kk) or _lm.get(_kk) or _am.get(_kk) or "").strip()
+            if _u.startswith("http"):
+                return _u
+        return None
+    _IMG_CFG = {"📷": st.column_config.ImageColumn("📷", width="small")}
     with t_prod:
         f1, f2, f3 = st.columns([3, 2, 3])
         q_txt = f1.text_input("🔍 بحث (باركود/SKU/اسم/شحنة/حاوية/طلب) | Search", key="china_q").strip().upper()
@@ -8156,6 +8218,7 @@ def render_china_tab():
                 a["skus"].update(_store_skus(l))
             _aggs = sorted(agg.values(), key=lambda x: -x["qty"])
             df_p = pd.DataFrame([{
+                "📷": _china_img_of(a["_lines"], a["skus"]),
                 "تكويد/Barcode": a["barcode"], "الموديل | Model": a["model"], "المنتج | Product": a["name"],
                 "SKUs المتجر | Store SKUs": ", ".join(sorted(a["skus"])) or "— غير مربوط",
                 "إجمالي الكمية | Qty": a["qty"], "عدد الحاويات | Containers": len(a["conts"]),
@@ -8168,10 +8231,11 @@ def render_china_tab():
             } for a in _aggs])
             c1, c2 = st.columns(2)
             with c1:
-                dl_btn(df_p, "china_products", key="dlbtn_china_products")
+                dl_btn(df_p.drop(columns=["📷"]), "china_products", key="dlbtn_china_products")
             with c2:
-                st.info(f"📦 منتجات: {len(df_p)} | إجمالي القطع: {int(df_p['إجمالي الكمية | Qty'].sum()):,}")
-            china_pick_table(df_p, [a["_lines"] for a in _aggs], "prod", bundle, today, "china_pick_prod")
+                _nimg = int(df_p["📷"].notna().sum())
+                st.info(f"📦 منتجات: {len(df_p)} | إجمالي القطع: {int(df_p['إجمالي الكمية | Qty'].sum()):,} | 📷 فيها صورة: {_nimg} من {len(df_p)}")
+            china_pick_table(df_p, [a["_lines"] for a in _aggs], "prod", bundle, today, "china_pick_prod", cfg=_IMG_CFG)
         else:
             rows_d = []
             for l in flt:
@@ -8180,6 +8244,7 @@ def render_china_tab():
                 _st = _china_eta_stats(l["_d"]["eta_port"], l["_d"]["port_arr"], l["_status"] == "cancelled", today)
                 _av = _china_avail(l)
                 rows_d.append({
+                    "📷": _china_img_of([l], _store_skus(l)),
                     "shipment_id": l["_shipment_id"], "container_no": l.get("container_no", ""),
                     "تكويد/Barcode": l.get("barcode", ""), "SKU": l.get("sku", ""), "الموديل | Model": l.get("model_no", ""),
                     "المنتج | Product": l.get("product_name_ar") or l.get("product_name_en", ""),
@@ -8203,10 +8268,10 @@ def render_china_tab():
             df_d = pd.DataFrame(rows_d)
             c1, c2 = st.columns(2)
             with c1:
-                dl_btn(df_d, "china_lines", key="dlbtn_china_lines")
+                dl_btn(df_d.drop(columns=["📷"]), "china_lines", key="dlbtn_china_lines")
             with c2:
                 st.info(f"📋 أسطر: {len(df_d)} | إجمالي القطع: {int(df_d['الكمية | Qty'].sum()):,}")
-            china_pick_table(df_d, flt, "line", bundle, today, "china_pick_line")
+            china_pick_table(df_d, flt, "line", bundle, today, "china_pick_line", cfg=_IMG_CFG)
 
     # ═══ الشحنات ═══
     with t_ship:
