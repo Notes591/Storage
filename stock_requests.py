@@ -414,6 +414,9 @@ china_img_sheet = sheets["ChinaImages"]
 contracts_sheet = sheets["Contracts"]
 settings_sheet       = sheets["Settings"]
 cancel_notif_sheet   = sheets["CancelNotifications"]
+# تحديث التكويد (Tacweed / TacweedAmazon) بقى من البلات فورم → نيون بكل أعمدة الإكسيل. False = رفع التكويد من هنا مقفول
+# (لأنه بيكتب 4 أعمدة بالموضع ويمسح الجدول، فكان هيبوّظ الأعمدة الجديدة). WarehouseStock مش متأثر.
+TACWEED_APP_UPLOAD = False
 tacweed_sheet        = sheets["Tacweed"]
 tacweed_amazon_sheet = sheets["TacweedAmazon"]
 warehouse_stock_sheet = sheets["WarehouseStock"]
@@ -4356,6 +4359,8 @@ def render_tacweed_upload(key_prefix):
                              use_container_width=True, height=180)
 
                 def do_upload_tc(replace=True):
+                    if not TACWEED_APP_UPLOAD:
+                        raise RuntimeError("تحديث التكويد بقى من البلات فورم (الإكسيل ← نيون مباشرة). الرفع من هنا اتقفل عشان ما يبوّظش أعمدة الجدول.")
                     dn = now_str()
                     to_add = []
                     for _, row in df_tc.iterrows():
@@ -4547,6 +4552,8 @@ def render_tacweed_amazon_upload(key_prefix):
                              use_container_width=True, height=180)
 
                 def do_upload_tca(replace=True):
+                    if not TACWEED_APP_UPLOAD:
+                        raise RuntimeError("تحديث التكويد بقى من البلات فورم (الإكسيل ← نيون مباشرة). الرفع من هنا اتقفل عشان ما يبوّظش أعمدة الجدول.")
                     dn = now_str()
                     to_add = []
                     for _, row in df_tca.iterrows():
@@ -16247,7 +16254,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                        "in" if (_pp_a + _ac_a) >= 0 else "out", help_="ربح المنتجات + بنود الحساب (بدون ضريبة).")
                         except Exception as _e:
                             print("outer amz profit failed ->", _e)
-                        _asub = st.radio("العرض", ["💹 ربحية المنتجات", "🏷️ العمولة والتوصيل", "🧮 تسوية الدفعات", "🔒 المحجوز", "🕓 تم الشحن ولم يظهر في كشف", "🧾 الأوردرات", "📣 إعلانات ورسوم", "📅 يومي", "📄 كل الصفوف"],
+                        _asub = st.radio("العرض", ["💹 ربحية المنتجات", "🏷️ العمولة والتوصيل", "🧮 تسوية الدفعات", "🎁 التعويضات", "🔒 المحجوز", "🕓 تم الشحن ولم يظهر في كشف", "🧾 الأوردرات", "📣 إعلانات ورسوم", "📅 يومي", "📄 كل الصفوف"],
                                          horizontal=True, key="acct_amz_view", label_visibility="collapsed")
                         if _asub.startswith("💹"):
                             def _a_cost(su, au):
@@ -16364,14 +16371,86 @@ if st.session_state["nav_page"] == "tab_accts":
                                 st.caption("كل دفعة (بتتحوّل كل أسبوعين) مقابل مجموع صفوف RELEASED في مجموعتها — لازم يتطابقوا للقرش. "
                                            "أول دفعة ممكن تبدأ قبل بداية السحب فبتظهر بفرق.")
 
+                                try:
+                                    _cm_t = _fa[_fa["type"].astype(str).str.contains("reimburs|compens", case=False, regex=True) & (_fa["counted"] == 1)]
+                                    if not _cm_t.empty:
+                                        _cm_g = _cm_t.assign(**{"المتجر": _cm_t["Store"].astype(str), "الدفعة": _cm_t["pay_group"].astype(str).str[:8]}) \
+                                            .groupby(["المتجر", "الدفعة"])["total"].sum().reset_index().rename(columns={"total": "منها تعويضات"})
+                                        _rc_a = _rc_a.merge(_cm_g, on=["المتجر", "الدفعة"], how="left")
+                                        _rc_a["منها تعويضات"] = _rc_a["منها تعويضات"].fillna(0.0)
+                                        st.caption("🎁 عمود «منها تعويضات» = تعويضات أمازون (مخزون ضايع/تالف…) الداخلة في مجموع الدفعة. التفاصيل في عرض «🎁 التعويضات».")
+                                except Exception as _e_cm:
+                                    print("amz comp col failed ->", _e_cm)
+
                                 def _rc_col_a(r):
                                     _c = "#16a34a" if str(r["الحالة"]).startswith("✅") else "#d97706"
                                     return [f"color: {_c}; font-weight: 600" if c == "الحالة" else "" for c in r.index]
                                 try:
-                                    st.dataframe(_rc_a.style.apply(_rc_col_a, axis=1).format({c: "{:,.2f}" for c in ("المبلغ المحوّل / المتوقع", "مجموع الصفوف (RELEASED)", "الفرق")}, na_rep="—"),
+                                    st.dataframe(_rc_a.style.apply(_rc_col_a, axis=1).format({c: "{:,.2f}" for c in ("المبلغ المحوّل / المتوقع", "مجموع الصفوف (RELEASED)", "الفرق", "منها تعويضات") if c in _rc_a.columns}, na_rep="—"),
                                                  use_container_width=True, hide_index=True)
                                 except Exception:
                                     st.dataframe(_rc_a, use_container_width=True, hide_index=True)
+                        elif _asub.startswith("🎁"):
+                            _tp_all = sorted({str(x) for x in _fa["type"].astype(str) if x}) if "type" in _fa.columns else []
+                            _tp_def = [t for t in _tp_all if any(k in t.lower() for k in ("reimburs", "compens"))]
+                            _tp_opt = [t for t in _tp_all if t in _tp_def or any(k in t.lower() for k in ("adjust", "reimburs", "compens", "claim"))]
+                            _tp_sel = st.multiselect("نوع البند", _tp_opt, default=_tp_def, key="acct_amz_comp_types",
+                                                     help="التعويضات = FBAInventoryReimbursement. ضيف Adjustment لو عايز التسويات اليدوية كمان.")
+                            _cp = _fa[_fa["type"].astype(str).isin(_tp_sel) & (_fa["counted"] == 1)] if _tp_sel else _fa.iloc[0:0]
+                            _cp = _cp[(_cp["_d"] >= _af) & (_cp["_d"] <= _at)]
+                            if _cp.empty:
+                                st.info("مفيش تعويضات في الفترة والمتاجر المختارة.")
+                            else:
+                                _cp = _cp.copy()
+                                _gm = {}
+                                if _ga is not None and not _ga.empty and "group_id" in _ga.columns:
+                                    for _, _g in _ga.iterrows():
+                                        _gm[(str(_g.get("Store", "")), str(_g["group_id"]))] = _g
+                                def _pay_info(r):
+                                    _g = _gm.get((str(r.get("Store", "")), str(r.get("pay_group", ""))))
+                                    if not str(r.get("pay_group", "")).strip():
+                                        return "🔒 لسه محجوز (مفيش دفعة)"
+                                    if _g is not None and str(_g.get("transfer_status", "")).lower() == "succeeded":
+                                        return "✅ اتحوّلت " + str(_g.get("transfer_date", ""))[:10]
+                                    return "⏳ دفعة مفتوحة"
+                                _cp["حالة الدفعة"] = _cp.apply(_pay_info, axis=1)
+                                _cp["الدفعة"] = _cp["pay_group"].astype(str).str[:8].replace("", "—")
+                                _c1 = st.columns(4)
+                                _c1[0].metric("🎁 إجمالي التعويضات", f"{_cp['total'].sum():,.2f}")
+                                _c1[1].metric("🧾 عدد البنود", f"{len(_cp):,}")
+                                _c1[2].metric("✅ اتحوّل لبنكك", f"{_cp.loc[_cp['حالة الدفعة'].str.startswith('✅'), 'total'].sum():,.2f}")
+                                _c1[3].metric("⏳ لسه ماتحوّلش", f"{_cp.loc[~_cp['حالة الدفعة'].str.startswith('✅'), 'total'].sum():,.2f}")
+                                st.caption("المبالغ هنا من غير تعديل: بتتحسب زي ما أمازون سجّلتها (الأساس: تاريخ المعاملة). التعويض داخل في صافي الدفعة بس مش ظاهر في المبيعات أو العمولة.")
+                                st.markdown("**حسب الدفعة**")
+                                _by = _cp.groupby(["Store", "الدفعة", "حالة الدفعة"]).agg(**{"عدد البنود": ("total", "size"), "إجمالي التعويضات": ("total", "sum"),
+                                                                                              "أول تعويض": ("_d", "min"), "آخر تعويض": ("_d", "max")}).reset_index() \
+                                    .rename(columns={"Store": "المتجر"}).sort_values("آخر تعويض", ascending=False)
+                                st.dataframe(_by, use_container_width=True, hide_index=True,
+                                             column_config={"إجمالي التعويضات": st.column_config.NumberColumn(format="%.2f")})
+                                st.markdown("**تفاصيل كل بند**")
+                                _cimg = get_links_map_asin()
+                                _cd = pd.DataFrame({
+                                    "📷": [_cimg.get(str(a).strip().upper(), "") or None for a in _cp["asin"]],
+                                    "التاريخ": _cp["_d"], "المتجر": _cp["Store"], "النوع": _cp["type"], "المنتج": _cp["title"],
+                                    "ASIN": _cp["asin"], "SKU": _cp["sku"], "الكمية": _cp["qty"], "رقم الأوردر": _cp["order_id"],
+                                    "المبلغ": _cp["total"], "الدفعة": _cp["الدفعة"], "حالة الدفعة": _cp["حالة الدفعة"]}).sort_values("التاريخ", ascending=False)
+                                _cfg = {"المبلغ": st.column_config.NumberColumn(format="%.2f"), "الكمية": st.column_config.NumberColumn(format="%.0f")}
+                                try:
+                                    _cfg["📷"] = st.column_config.ImageColumn(" ", width="small")
+                                except Exception:
+                                    pass
+                                _cq = st.text_input("🔎 بحث (ASIN / SKU / اسم / أوردر)", key="acct_amz_comp_q")
+                                if _cq.strip():
+                                    _qq2 = _cq.strip().lower()
+                                    _cd = _cd[_cd.apply(lambda r: _qq2 in f"{r['ASIN']} {r['SKU']} {r['المنتج']} {r['رقم الأوردر']}".lower(), axis=1)]
+                                st.dataframe(_cd, use_container_width=True, hide_index=True, column_config=_cfg)
+                                _xb = io.BytesIO()
+                                with pd.ExcelWriter(_xb, engine="openpyxl") as _xw:
+                                    _cd.drop(columns=["📷"]).to_excel(_xw, index=False, sheet_name="التفاصيل")
+                                    _by.to_excel(_xw, index=False, sheet_name="حسب الدفعة")
+                                st.download_button(f"⬇️ تحميل التعويضات من {_af} إلى {_at} (Excel)", data=_xb.getvalue(),
+                                                   file_name=f"amazon_reimbursements_{_af}_{_at}.xlsx",
+                                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="acct_amz_comp_dl")
                         elif _asub.startswith("🔒"):
                             if _hg_a is None or _hg_a.empty:
                                 st.success("مفيش فلوس محجوزة ✅")
