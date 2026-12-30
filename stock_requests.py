@@ -16254,6 +16254,19 @@ if st.session_state["nav_page"] == "tab_accts":
                                        "in" if (_pp_a + _ac_a) >= 0 else "out", help_="ربح المنتجات + بنود الحساب (بدون ضريبة).")
                         except Exception as _e:
                             print("outer amz profit failed ->", _e)
+                        def _amz_comp_cat(t, ttl):
+                            """فئة بنود التعويضات/المكافآت: تعويض مخزون FBA، مكافأة بائع (Adjustment بعنوان SellerRewards)، احتياطي (دخول/خروج بيلغوا بعض)."""
+                            _t, _ti = str(t).lower(), str(ttl).strip().lower()
+                            if "reimburs" in _t or "compens" in _t:
+                                return "🎁 تعويض مخزون FBA"
+                            if _t == "adjustment":
+                                if "sellerreward" in _ti:
+                                    return "🏅 مكافأة بائع"
+                                if "reserve" in _ti:
+                                    return "🔄 احتياطي (دخول وخروج)"
+                                return "⚙️ تسوية أخرى"
+                            return ""
+
                         _asub = st.radio("العرض", ["💹 ربحية المنتجات", "🏷️ العمولة والتوصيل", "🧮 تسوية الدفعات", "🎁 التعويضات", "🔒 المحجوز", "🕓 تم الشحن ولم يظهر في كشف", "🧾 الأوردرات", "📣 إعلانات ورسوم", "📅 يومي", "📄 كل الصفوف"],
                                          horizontal=True, key="acct_amz_view", label_visibility="collapsed")
                         if _asub.startswith("💹"):
@@ -16372,13 +16385,17 @@ if st.session_state["nav_page"] == "tab_accts":
                                            "أول دفعة ممكن تبدأ قبل بداية السحب فبتظهر بفرق.")
 
                                 try:
-                                    _cm_t = _fa[_fa["type"].astype(str).str.contains("reimburs|compens", case=False, regex=True) & (_fa["counted"] == 1)]
+                                    _cm_t = _fa[_fa["type"].astype(str).str.lower().str.contains("reimburs|compens|adjustment", regex=True) & (_fa["counted"] == 1)].copy()
+                                    _cm_t["_cat"] = [_amz_comp_cat(a_, b_) for a_, b_ in zip(_cm_t["type"], _cm_t["title"])]
+                                    _cm_t = _cm_t[_cm_t["_cat"].isin(["🎁 تعويض مخزون FBA", "🏅 مكافأة بائع"])]
                                     if not _cm_t.empty:
-                                        _cm_g = _cm_t.assign(**{"المتجر": _cm_t["Store"].astype(str), "الدفعة": _cm_t["pay_group"].astype(str).str[:8]}) \
-                                            .groupby(["المتجر", "الدفعة"])["total"].sum().reset_index().rename(columns={"total": "منها تعويضات"})
-                                        _rc_a = _rc_a.merge(_cm_g, on=["المتجر", "الدفعة"], how="left")
-                                        _rc_a["منها تعويضات"] = _rc_a["منها تعويضات"].fillna(0.0)
-                                        st.caption("🎁 عمود «منها تعويضات» = تعويضات أمازون (مخزون ضايع/تالف…) الداخلة في مجموع الدفعة. التفاصيل في عرض «🎁 التعويضات».")
+                                        _cm_t = _cm_t.assign(**{"المتجر": _cm_t["Store"].astype(str), "الدفعة": _cm_t["pay_group"].astype(str).str[:8]})
+                                        for _cn, _lb in (("🎁 تعويض مخزون FBA", "منها تعويضات"), ("🏅 مكافأة بائع", "منها مكافأة بائع")):
+                                            _cg = _cm_t[_cm_t["_cat"] == _cn].groupby(["المتجر", "الدفعة"])["total"].sum().reset_index().rename(columns={"total": _lb})
+                                            if not _cg.empty:
+                                                _rc_a = _rc_a.merge(_cg, on=["المتجر", "الدفعة"], how="left")
+                                                _rc_a[_lb] = _rc_a[_lb].fillna(0.0)
+                                        st.caption("🎁 «منها تعويضات» و🏅 «منها مكافأة بائع» داخلين في مجموع الدفعة. التفاصيل في عرض «🎁 التعويضات».")
                                 except Exception as _e_cm:
                                     print("amz comp col failed ->", _e_cm)
 
@@ -16386,17 +16403,19 @@ if st.session_state["nav_page"] == "tab_accts":
                                     _c = "#16a34a" if str(r["الحالة"]).startswith("✅") else "#d97706"
                                     return [f"color: {_c}; font-weight: 600" if c == "الحالة" else "" for c in r.index]
                                 try:
-                                    st.dataframe(_rc_a.style.apply(_rc_col_a, axis=1).format({c: "{:,.2f}" for c in ("المبلغ المحوّل / المتوقع", "مجموع الصفوف (RELEASED)", "الفرق", "منها تعويضات") if c in _rc_a.columns}, na_rep="—"),
+                                    st.dataframe(_rc_a.style.apply(_rc_col_a, axis=1).format({c: "{:,.2f}" for c in ("المبلغ المحوّل / المتوقع", "مجموع الصفوف (RELEASED)", "الفرق", "منها تعويضات", "منها مكافأة بائع") if c in _rc_a.columns}, na_rep="—"),
                                                  use_container_width=True, hide_index=True)
                                 except Exception:
                                     st.dataframe(_rc_a, use_container_width=True, hide_index=True)
                         elif _asub.startswith("🎁"):
-                            _tp_all = sorted({str(x) for x in _fa["type"].astype(str) if x}) if "type" in _fa.columns else []
-                            _tp_def = [t for t in _tp_all if any(k in t.lower() for k in ("reimburs", "compens"))]
-                            _tp_opt = [t for t in _tp_all if t in _tp_def or any(k in t.lower() for k in ("adjust", "reimburs", "compens", "claim"))]
-                            _tp_sel = st.multiselect("نوع البند", _tp_opt, default=_tp_def, key="acct_amz_comp_types",
-                                                     help="التعويضات = FBAInventoryReimbursement. ضيف Adjustment لو عايز التسويات اليدوية كمان.")
-                            _cp = _fa[_fa["type"].astype(str).isin(_tp_sel) & (_fa["counted"] == 1)] if _tp_sel else _fa.iloc[0:0]
+                            _fc = _fa[_fa["type"].astype(str).str.lower().str.contains("reimburs|compens|adjustment", regex=True) & (_fa["counted"] == 1)].copy()
+                            _fc["الفئة"] = [_amz_comp_cat(a_, b_) for a_, b_ in zip(_fc["type"], _fc["title"])]
+                            _fc = _fc[_fc["الفئة"] != ""]
+                            _cat_all = sorted(_fc["الفئة"].unique())
+                            _cat_def = [c for c in _cat_all if c.startswith(("🎁", "🏅"))]
+                            _tp_sel = st.multiselect("الفئة", _cat_all, default=_cat_def, key="acct_amz_comp_types",
+                                                     help="🎁 تعويض مخزون FBA = FBAInventoryReimbursement. 🏅 مكافأة بائع = Adjustment عنوانه SellerRewards. 🔄 الاحتياطي بيدخل ويخرج بنفس المبلغ فصافيه صفر.")
+                            _cp = _fc[_fc["الفئة"].isin(_tp_sel)] if _tp_sel else _fc.iloc[0:0]
                             _cp = _cp[(_cp["_d"] >= _af) & (_cp["_d"] <= _at)]
                             if _cp.empty:
                                 st.info("مفيش تعويضات في الفترة والمتاجر المختارة.")
@@ -16415,14 +16434,17 @@ if st.session_state["nav_page"] == "tab_accts":
                                     return "⏳ دفعة مفتوحة"
                                 _cp["حالة الدفعة"] = _cp.apply(_pay_info, axis=1)
                                 _cp["الدفعة"] = _cp["pay_group"].astype(str).str[:8].replace("", "—")
+                                _c0 = st.columns(max(1, min(4, _cp["الفئة"].nunique())))
+                                for _i0, (_k0, _v0) in enumerate(_cp.groupby("الفئة")["total"].sum().items()):
+                                    _c0[_i0 % len(_c0)].metric(_k0, f"{_v0:,.2f}")
                                 _c1 = st.columns(4)
-                                _c1[0].metric("🎁 إجمالي التعويضات", f"{_cp['total'].sum():,.2f}")
+                                _c1[0].metric("إجمالي المحدد", f"{_cp['total'].sum():,.2f}")
                                 _c1[1].metric("🧾 عدد البنود", f"{len(_cp):,}")
                                 _c1[2].metric("✅ اتحوّل لبنكك", f"{_cp.loc[_cp['حالة الدفعة'].str.startswith('✅'), 'total'].sum():,.2f}")
                                 _c1[3].metric("⏳ لسه ماتحوّلش", f"{_cp.loc[~_cp['حالة الدفعة'].str.startswith('✅'), 'total'].sum():,.2f}")
-                                st.caption("المبالغ هنا من غير تعديل: بتتحسب زي ما أمازون سجّلتها (الأساس: تاريخ المعاملة). التعويض داخل في صافي الدفعة بس مش ظاهر في المبيعات أو العمولة.")
-                                st.markdown("**حسب الدفعة**")
-                                _by = _cp.groupby(["Store", "الدفعة", "حالة الدفعة"]).agg(**{"عدد البنود": ("total", "size"), "إجمالي التعويضات": ("total", "sum"),
+                                st.caption("المبالغ هنا زي ما أمازون سجّلتها (الأساس: تاريخ المعاملة). التعويض والمكافأة داخلين في صافي الدفعة بس مش ظاهرين في المبيعات أو العمولة.")
+                                st.markdown("**حسب الفئة والدفعة**")
+                                _by = _cp.groupby(["Store", "الفئة", "الدفعة", "حالة الدفعة"]).agg(**{"عدد البنود": ("total", "size"), "إجمالي التعويضات": ("total", "sum"),
                                                                                               "أول تعويض": ("_d", "min"), "آخر تعويض": ("_d", "max")}).reset_index() \
                                     .rename(columns={"Store": "المتجر"}).sort_values("آخر تعويض", ascending=False)
                                 st.dataframe(_by, use_container_width=True, hide_index=True,
@@ -16431,7 +16453,7 @@ if st.session_state["nav_page"] == "tab_accts":
                                 _cimg = get_links_map_asin()
                                 _cd = pd.DataFrame({
                                     "📷": [_cimg.get(str(a).strip().upper(), "") or None for a in _cp["asin"]],
-                                    "التاريخ": _cp["_d"], "المتجر": _cp["Store"], "النوع": _cp["type"], "المنتج": _cp["title"],
+                                    "التاريخ": _cp["_d"], "المتجر": _cp["Store"], "الفئة": _cp["الفئة"], "النوع": _cp["type"], "المنتج": _cp["title"],
                                     "ASIN": _cp["asin"], "SKU": _cp["sku"], "الكمية": _cp["qty"], "رقم الأوردر": _cp["order_id"],
                                     "المبلغ": _cp["total"], "الدفعة": _cp["الدفعة"], "حالة الدفعة": _cp["حالة الدفعة"]}).sort_values("التاريخ", ascending=False)
                                 _cfg = {"المبلغ": st.column_config.NumberColumn(format="%.2f"), "الكمية": st.column_config.NumberColumn(format="%.0f")}
