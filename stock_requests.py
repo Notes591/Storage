@@ -6481,6 +6481,44 @@ def _cn_profit_g(kind, d_from, d_to, vat_on, stor_on):
     return (g if g is not None else pd.DataFrame()), 1.0 + calc.AMZ_VAT, ""
 
 
+def _code_profit_maps(d_from, d_to):
+    """الربح الفعلي لكل منتج في الفترة (من دفتر المنصات + تكلفة البيع الفعلية) — {"noon": {SKU: ربح}, "ty": {Barcode: ربح}, "amz": {ASIN: ربح}}.
+    بنفس حساب «ربحية المنتجات» في حسابات المتاجر (نون وأمازون بدون ضريبة). بيتخزن 10 دقايق."""
+    ck = ("code_pm", str(d_from), str(d_to), st.session_state.get("acct_noon_ver", 0))
+    e = _SH.setdefault("code_pm", {}).get(ck)
+    if e is not None and time.time() - e[0] < 600:
+        return e[1]
+    out = {"noon": {}, "ty": {}, "amz": {}}
+    for kind, keycol in (("noon", "SKU"), ("ty", "Barcode"), ("amz", "ASIN")):
+        try:
+            g, _v, _m = _cn_profit_g(kind, d_from, d_to, True, False)
+            if g is not None and not g.empty and keycol in g.columns and "الربح" in g.columns:
+                for k, p in zip(g[keycol].astype(str).str.strip().str.upper(), g["الربح"]):
+                    out[kind][k] = out[kind].get(k, 0.0) + float(p or 0)
+        except Exception as ex:
+            print("code profit", kind, "failed ->", ex)
+            out[kind] = None
+    _SH["code_pm"][ck] = (time.time(), out)
+    return out
+
+
+def _code_profit_period(maps, noon_keys, ty_keys, amz_keys):
+    """مجموع ربح الكود في الفترة من خرايط _code_profit_maps. بيرجع (ربح, عدد منصات اتحسبت) أو None لو مفيش أي منصة."""
+    tot, ok = 0.0, 0
+    for kind, keys in (("noon", noon_keys), ("ty", ty_keys), ("amz", amz_keys)):
+        m = maps.get(kind)
+        if m is None:
+            continue
+        ok += 1
+        seen = set()
+        for k in keys:
+            for kk in {str(k).strip().upper(), _cn_base(str(k).strip().upper())}:
+                if kk in m and kk not in seen:
+                    seen.add(kk)
+                    tot += m[kk]
+    return (tot, ok) if ok else None
+
+
 _CN_AGG = {
     "noon": ("مبيع", "مرتجع", "صافي الكمية", "صافي المبيعات", "_بيع", "الرسوم", "دعم", "الصافي بعد الرسوم", "إجمالي التكلفة", "التخزين", "الربح"),
     "ty": ("مبيع", "مرتجع", "صافي الكمية", "إجمالي المبيعات", "قيمة المرتجع", "العمولة", "الصافي بعد الرسوم", "إجمالي التكلفة", "الربح"),
@@ -15404,36 +15442,27 @@ if st.session_state["nav_page"] == "tab14":
                                         f'📅 الكود كله أمس: <b style="font-size:16px;">{_gy:g}</b> '
                                         f'<span style="font-weight:600;color:#f1f5f9;">( نون {g["yn"]:g} | تريندول {g["yt"]:g} | أمازون {g["ya"]:g} )</span>'
                                         f' &nbsp;·&nbsp; آخر {sales_display_days} يوم: <b>{_gtot:g}</b></div>', unsafe_allow_html=True)
-                            # ── ربح الشهر للكود كله = مجموع (صافي ربح الوحدة × مبيعات الشهر) على نون + تريندول + أمازون ──
+                            # ── ربح الكود الفعلي: آخر شهر مكتمل + الشهر الجاري لحد النهارده (إيراد فعلي من دفتر المنصات − تكلفة البيع الفعلية) ──
                             try:
-                                _gp = {"profit": 0.0, "units": 0.0, "miss": 0}
-
-                                def _gp_add(_rr, _cm, _lm, _asin=None, **_kw):
-                                    _u = float(_rr.get("sales_month") or 0)
-                                    if _u <= 0:
-                                        return
-                                    _pr_, _ci_, _net_ = _price_info(_rr, _cm, _lm, **_kw)
-                                    _cs_ = resolve_unit_cost(_rr["sku_up"], _asin)
-                                    if _net_ is None or _cs_ is None:
-                                        _gp["miss"] += 1
-                                        return
-                                    _gp["profit"] += (_net_ - _cs_) * _u
-                                    _gp["units"] += _u
-                                for _s, _c in noon_items:
-                                    _gp_add(_mk_r_noon(_c), com_map_t14, live_map_t14, noon=True)
-                                for _k, _c in ty_items:
-                                    _gp_add(_c["TY"], com_map_ty_t14, {})
-                                for _a, _c in amz_items:
-                                    _ra = _mk_r_amz(_c)
-                                    _gp_add(_ra, com_map_t14, live_map_t14, (str(_ra.get("asin") or _a)).upper(), ex_vat=True)
-                                if _gp["units"] > 0 or _gp["miss"]:
-                                    _gc = "#4ade80" if _gp["profit"] >= 0 else "#f87171"
-                                    st.markdown(f'<div dir="rtl" style="display:inline-block;background:#1e293b;border:1px solid #475569;border-radius:6px;'
-                                                f'padding:4px 10px;margin:4px 0;font-size:14px;font-weight:700;color:{_gc};line-height:1.6;">'
-                                                f'📅 ربح الشهر للكود كله: <b dir="ltr" style="font-size:16px;">{_gp["profit"]:,.2f}</b> ريال '
-                                                f'<span style="font-weight:500;font-size:12px;color:#cbd5e1;">({_gp["units"]:,.0f} قطعة'
-                                                + (f' — ⚠️ {_gp["miss"]} منتج ناقص سعر/تكلفة مش محسوب' if _gp["miss"] else '')
-                                                + ')</span></div>', unsafe_allow_html=True)
+                                _td = datetime.now().date()
+                                _f1 = _td.replace(day=1)
+                                _le = _f1 - timedelta(days=1)
+                                _ls = _le.replace(day=1)
+                                _nk = [x for x, _c in noon_items]
+                                _tk = [x for x, _c in ty_items]
+                                _ak = [x for x, _c in amz_items]
+                                _pp = []
+                                for _lbl, _a1, _a2 in ((f"آخر شهر مكتمل ({_ls.strftime('%Y-%m')})", _ls, _le),
+                                                       (f"الشهر الجاري لحد {_td.strftime('%d-%m')}", _f1, _td)):
+                                    _r2 = _code_profit_period(_code_profit_maps(_a1, _a2), _nk, _tk, _ak)
+                                    if _r2 is not None:
+                                        _col = "#4ade80" if _r2[0] >= 0 else "#f87171"
+                                        _pp.append(f'<span style="color:{_col};">{_lbl}: <b dir="ltr" style="font-size:15px;">{_r2[0]:,.2f}</b> ريال</span>')
+                                if _pp:
+                                    st.markdown('<div dir="rtl" style="display:inline-block;background:#1e293b;border:1px solid #475569;border-radius:6px;'
+                                                'padding:4px 10px;margin:4px 0;font-size:13px;font-weight:700;line-height:1.7;">'
+                                                '💰 ربح الكود الفعلي (بدون ضريبة، بعد العمولة والتوصيل والتكلفة) &nbsp;|&nbsp; '
+                                                + ' &nbsp;·&nbsp; '.join(_pp) + '</div>', unsafe_allow_html=True)
                             except Exception:
                                 pass
                             wh_g = wh_lookup_t14.get(first_key)
