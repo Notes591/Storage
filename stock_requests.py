@@ -6434,14 +6434,14 @@ def _cn_plat_of(m):
     return "ty" if "تريند" in p else ("amz" if ("أمازون" in p or "امازون" in p) else "noon")
 
 
-def _cn_profit_g(kind, d_from, d_to, vat_on, stor_on):
+def _cn_profit_g(kind, d_from, d_to, vat_on, stor_on, realloc=False):
     """جدول ربحية كل منتج للمنصة والفترة — نفس حساب «💹 ربحية المنتجات» بالظبط (بما فيه تثبيت التكلفة الشهرية). بيرجع (g, vk, ملاحظة)."""
     ver = st.session_state.get("acct_noon_ver", 0)
     if kind == "noon":
         vat = calc.NOON_VAT if vat_on else 1.0
 
         def _m(a, b, cf):
-            _pp, _e, _a = _noon_light_profit(None, a, b, ver)
+            _pp, _e, _a = (_noon_light_profit_re if realloc else _noon_light_profit)(None, a, b, ver)      # realloc: التعديلات الرجعية على شهر الأوردر الأصلي
             return calc.acct_noon_profit_finish(_pp, cf, None, vat, True, _noon_pg_order_items)
         g = _pl_by_month(_m, d_from, d_to,
                          lambda ym: _cs_cost_fn(ym, lambda su, pu: [("S", su), ("S", _cn_base(su)), ("S", pu)], _cn_p_cost),
@@ -6484,14 +6484,14 @@ def _cn_profit_g(kind, d_from, d_to, vat_on, stor_on):
 def _code_profit_maps(d_from, d_to):
     """الربح الفعلي لكل منتج في الفترة (من دفتر المنصات + تكلفة البيع الفعلية) — {"noon": {SKU: ربح}, "ty": {Barcode: ربح}, "amz": {ASIN: ربح}}.
     بنفس حساب «ربحية المنتجات» في حسابات المتاجر (نون وأمازون بدون ضريبة). بيتخزن 10 دقايق."""
-    ck = ("code_pm", str(d_from), str(d_to), st.session_state.get("acct_noon_ver", 0))
+    ck = ("code_pm2", str(d_from), str(d_to), st.session_state.get("acct_noon_ver", 0))
     e = _SH.setdefault("code_pm", {}).get(ck)
     if e is not None and time.time() - e[0] < 600:
         return e[1]
     out = {"noon": {}, "ty": {}, "amz": {}}
     for kind, keycol in (("noon", "SKU"), ("ty", "Barcode"), ("amz", "ASIN")):
         try:
-            g, _v, _m = _cn_profit_g(kind, d_from, d_to, True, False)
+            g, _v, _m = _cn_profit_g(kind, d_from, d_to, True, False, True)
             if g is not None and not g.empty and keycol in g.columns and "الربح" in g.columns:
                 for k, p in zip(g[keycol].astype(str).str.strip().str.upper(), g["الربح"]):
                     out[kind][k] = out[kind].get(k, 0.0) + float(p or 0)
@@ -15461,7 +15461,7 @@ if st.session_state["nav_page"] == "tab14":
                                 if _pp:
                                     st.markdown('<div dir="rtl" style="display:inline-block;background:#1e293b;border:1px solid #475569;border-radius:6px;'
                                                 'padding:4px 10px;margin:4px 0;font-size:13px;font-weight:700;line-height:1.7;">'
-                                                '💰 ربح الكود الفعلي (بدون ضريبة، بعد العمولة والتوصيل والتكلفة) &nbsp;|&nbsp; '
+                                                '💰 ربح الكود الفعلي (بدون ضريبة، التعديلات الرجعية على شهر الأوردر) &nbsp;|&nbsp; '
                                                 + ' &nbsp;·&nbsp; '.join(_pp) + '</div>', unsafe_allow_html=True)
                             except Exception:
                                 pass
