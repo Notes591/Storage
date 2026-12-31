@@ -3612,8 +3612,65 @@ def _pg_enabled():
     return _pg_cfg("PG_READ", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+# ══ التكويد والتكلفة من النظام الجديد (product_mapping) بدل تاب Tacweed / TacweedAmazon القديم ══
+# بترجع نفس شكل الصفوف القديم (هيدر + صفوف) فباقي البرنامج مايتغيرش. قراءة بس — مفيش أي كتابة على Neon.
+_PM_SCHEMA = "product_mapping"
+
+
+def _pm_tacweed_rows(cur, kind="noon", keys=None):
+    """kind='noon' → [SKU, Code01, Cost, Company] (نون + تريندول + سيف) · kind='amazon' → [ASIN, Code01, Cost, Company].
+    الكود = باركود الصنف الأساسي (أكبر كمية) · التكلفة = مجموع (كمية × تكلفة كل صنف) · الشركة = مجموعة الصنف الأساسي.
+    الإعلانات اللي لسه مش مربوطة بصنف (items_count = 0) بتتخطى."""
+    if kind == "amazon":
+        plats, hdr = ["Amazon"], ["ASIN", "Code01", "Cost", "Company"]
+    else:
+        plats, hdr = ["Alsaif Gallery", "Trendyol", "Noon"], ["SKU", "Code01", "Cost", "Company"]
+    S = _PM_SCHEMA
+    extra, args = "", [plats]
+    if keys:                                              # استعلام صغير لمفاتيح محددة بس (مثلاً ASINs صفحة واحدة)
+        extra, args = " AND upper(l.sku) = ANY(%s)", [plats, [str(k).strip().upper() for k in keys]]
+    cur.execute(
+        "SELECT p.name_en, l.sku, "
+        "(array_agg(it.barcode ORDER BY li.quantity DESC, li.item_id))[1], "
+        "(array_agg(it.group_name ORDER BY li.quantity DESC, li.item_id))[1], "
+        "SUM(li.quantity * it.current_cost), bool_or(it.current_cost IS NULL) "
+        "FROM " + S + ".map_101_tbl_listings l "
+        "JOIN " + S + ".map_001_tbl_platforms p ON p.platform_id = l.platform_id "
+        "JOIN " + S + ".map_103_tbl_listing_items li ON li.listing_id = l.listing_id "
+        "JOIN " + S + ".map_002_tbl_items it ON it.item_id = li.item_id "
+        "WHERE p.name_en = ANY(%s) AND COALESCE(l.sku, '') <> ''" + extra + " "
+        "GROUP BY l.listing_id, p.name_en, l.sku", tuple(args))
+    rank = {n: i for i, n in enumerate(plats)}           # آخر منصة في القايمة تكسب لو نفس الـ SKU اتكرر (نون أقوى)
+    got = sorted(cur.fetchall(), key=lambda r: rank.get(r[0], 0))
+    out = [hdr]
+    for _plat, sku, code, grp, cost, cost_missing in got:
+        sku = str(sku).replace("_x000D_", "").strip()
+        if not sku:
+            continue
+        c = "" if (cost is None or cost_missing) else ("%.4f" % float(cost)).rstrip("0").rstrip(".")
+        out.append([sku, "" if code is None else str(code).strip(), c, "" if grp is None else str(grp).strip()])
+    return out
+
+
+def _pm_rows_for(title):
+    """تاب Tacweed / TacweedAmazon بقى بيتبني من النظام الجديد (product_mapping) — مش من الشيت ولا من sheet_copy القديم."""
+    if not _pg_enabled():
+        raise RuntimeError("التكويد بقى من النظام الجديد على Neon: لازم PG_READ يكون شغال")
+    import psycopg2
+    conn = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                            user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                            dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15,
+                            sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+    try:
+        return _pm_tacweed_rows(conn.cursor(), "amazon" if title == "TacweedAmazon" else "noon")
+    finally:
+        conn.close()
+
+
 def _pg_rows(title):
     """نفس شكل get_all_values (قايمة صفوف، الأولى هيدر بأسمائه الأصلية) من جدول التاب في sheet_copy، أو None لو التاب مش موجود/في خطأ."""
+    if title in ("Tacweed", "TacweedAmazon"):
+        return _pm_rows_for(title)      # الكود والتكلفة من النظام الجديد بس (من غير رجوع للقديم)
     if not _pg_enabled():
         return None
     if _pg_sheet_only(title) or title in _SH.get("pg_dirty", {}):
