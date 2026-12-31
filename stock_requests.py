@@ -15404,6 +15404,38 @@ if st.session_state["nav_page"] == "tab14":
                                         f'📅 الكود كله أمس: <b style="font-size:16px;">{_gy:g}</b> '
                                         f'<span style="font-weight:600;color:#f1f5f9;">( نون {g["yn"]:g} | تريندول {g["yt"]:g} | أمازون {g["ya"]:g} )</span>'
                                         f' &nbsp;·&nbsp; آخر {sales_display_days} يوم: <b>{_gtot:g}</b></div>', unsafe_allow_html=True)
+                            # ── ربح الشهر للكود كله = مجموع (صافي ربح الوحدة × مبيعات الشهر) على نون + تريندول + أمازون ──
+                            try:
+                                _gp = {"profit": 0.0, "units": 0.0, "miss": 0}
+
+                                def _gp_add(_rr, _cm, _lm, _asin=None, **_kw):
+                                    _u = float(_rr.get("sales_month") or 0)
+                                    if _u <= 0:
+                                        return
+                                    _pr_, _ci_, _net_ = _price_info(_rr, _cm, _lm, **_kw)
+                                    _cs_ = resolve_unit_cost(_rr["sku_up"], _asin)
+                                    if _net_ is None or _cs_ is None:
+                                        _gp["miss"] += 1
+                                        return
+                                    _gp["profit"] += (_net_ - _cs_) * _u
+                                    _gp["units"] += _u
+                                for _s, _c in noon_items:
+                                    _gp_add(_mk_r_noon(_c), com_map_t14, live_map_t14, noon=True)
+                                for _k, _c in ty_items:
+                                    _gp_add(_c["TY"], com_map_ty_t14, {})
+                                for _a, _c in amz_items:
+                                    _ra = _mk_r_amz(_c)
+                                    _gp_add(_ra, com_map_t14, live_map_t14, (str(_ra.get("asin") or _a)).upper(), ex_vat=True)
+                                if _gp["units"] > 0 or _gp["miss"]:
+                                    _gc = "#4ade80" if _gp["profit"] >= 0 else "#f87171"
+                                    st.markdown(f'<div dir="rtl" style="display:inline-block;background:#1e293b;border:1px solid #475569;border-radius:6px;'
+                                                f'padding:4px 10px;margin:4px 0;font-size:14px;font-weight:700;color:{_gc};line-height:1.6;">'
+                                                f'📅 ربح الشهر للكود كله: <b dir="ltr" style="font-size:16px;">{_gp["profit"]:,.2f}</b> ريال '
+                                                f'<span style="font-weight:500;font-size:12px;color:#cbd5e1;">({_gp["units"]:,.0f} قطعة'
+                                                + (f' — ⚠️ {_gp["miss"]} منتج ناقص سعر/تكلفة مش محسوب' if _gp["miss"] else '')
+                                                + ')</span></div>', unsafe_allow_html=True)
+                            except Exception:
+                                pass
                             wh_g = wh_lookup_t14.get(first_key)
                             if wh_g and wh_g.get("daily_draw") is not None:
                                 st.caption(f"🧮 سحب المستودع اليومي للكود (آخر 30 يوم): نون {wh_g.get('draw_noon', 0):g} + أمازون {wh_g.get('draw_amz', 0):g} + تريندول {wh_g.get('draw_ty', 0):g} "
