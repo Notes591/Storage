@@ -4342,7 +4342,10 @@ def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads
         + f'<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;margin-top:4px;'
           f'color:{profit_color_t14};font-size:13px;font-weight:800;">'
           + (f'<span>🧮 صافي الربح <span dir="ltr">{net_profit_t14:,.2f}</span> ريال</span>' if not missing_parts_t14
-             else '<span style="color:#ef4444;">🧮 صافي الربح غير محسوب</span>') +
+             else '<span style="color:#ef4444;">🧮 صافي الربح غير محسوب</span>')
+          + ((f'<span title="صافي ربح الوحدة × مبيعات الشهر">📅 ربح الشهر <span dir="ltr">{net_profit_t14 * float(r.get("sales_month") or 0):,.2f}</span> ريال '
+              f'<span style="font-weight:400;font-size:11px;">({float(r.get("sales_month") or 0):,.0f} قطعة)</span></span>')
+             if not missing_parts_t14 else "") +
           f'<span style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">{_pill_v}{_reco_pill}</span></div>{_reco_line}'
         + missing_note_t14 + '</div>',
         unsafe_allow_html=True)
@@ -6996,6 +6999,7 @@ def _cs_now_rows(ym):
 
 def cost_snapshot_refresh(force=False):
     """يحدّث تثبيت الشهر الحالي بس. بيرجع رسالة قصيرة أو None لو مفيش حاجة اتعملت."""
+    return None                # التثبيت الشهري اتلغى: التكلفة بتتحسب من تكلفة البيع الفعلية في النظام الجديد (map_106)
     today_s = datetime.now().strftime("%Y-%m-%d")
     if not force and (_SH.get("cs_day") == today_s or st.session_state.get("_cs_done") == today_s):
         return None            # اتعمل النهارده على السيرفر (مرة واحدة لكل الجلسات) — مفيش حاجة تتحسب ولا تتقرا
@@ -7046,14 +7050,67 @@ def _cs_months():
         v = sorted(t[len(_CS_PREFIX):] for t in ts if str(t).startswith(_CS_PREFIX))
     except Exception:
         v = []
+    try:                                     # + الشهور اللي ليها تكلفة بيع فعلية في النظام الجديد (map_106)
+        if _pg_enabled():
+            import psycopg2
+            _c = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                                  user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                                  dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15, sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+            try:
+                _cu = _c.cursor()
+                _cu.execute("SELECT DISTINCT to_char(sale_date, 'YYYY-MM') FROM " + _PM_SCHEMA + ".map_106_tbl_sale_costs WHERE total_cost IS NOT NULL")
+                v = sorted(set(v) | {r[0] for r in _cu.fetchall() if r[0]})
+            finally:
+                _c.close()
+    except Exception as _e:
+        print("sale-cost months failed ->", _e)
     _SH["cs_months"] = (time.time(), v)
     return v
+
+def _cs_map_from_sales(ym):
+    """تكلفة الوحدة لكل SKU/ASIN في الشهر ده = متوسط تكلفة البيع الفعلية من النظام الجديد (map_106) — بدل التثبيت الشهري. None لو الشهر مالوش بيانات."""
+    if not _pg_enabled():
+        return None
+    import psycopg2
+    conn = psycopg2.connect(host=_pg_cfg("PG_HOST", "localhost"), port=int(_pg_cfg("PG_PORT", "5432") or 5432),
+                            user=_pg_cfg("PG_USER", "postgres"), password=_pg_cfg("PG_PASS", ""),
+                            dbname=_pg_cfg("PG_DB", "trial"), connect_timeout=15,
+                            sslmode=_pg_cfg("PG_SSLMODE", "prefer"))
+    try:
+        cur = conn.cursor()
+        S = _PM_SCHEMA
+        cur.execute(
+            "SELECT p.name_en, upper(trim(l.sku)), SUM(s.total_cost) / NULLIF(SUM(s.quantity), 0) "
+            "FROM " + S + ".map_106_tbl_sale_costs s "
+            "JOIN " + S + ".map_101_tbl_listings l ON l.listing_id = s.listing_id "
+            "JOIN " + S + ".map_001_tbl_platforms p ON p.platform_id = l.platform_id "
+            "WHERE s.sale_date >= %s::date AND s.sale_date < (%s::date + interval '1 month') "
+            "AND s.cost_status IN ('ok', 'prior_year', 'next_purchase') AND s.total_cost IS NOT NULL AND s.quantity > 0 "
+            "AND COALESCE(l.sku, '') <> '' GROUP BY p.name_en, upper(trim(l.sku))", (ym + "-01", ym + "-01"))
+        rows = cur.fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        return None
+    m = {"S": {}, "A": {}}
+    for plat, key, unit in rows:
+        if unit is not None:
+            m["A" if plat == "Amazon" else "S"][str(key).replace("_x000D_", "")] = float(unit)
+    return m
 
 def _cs_map(ym):
     cache = _SH.setdefault("cs_maps", {})
     e = cache.get(ym)
     if e is not None and time.time() - e[0] < (600 if ym == datetime.now().strftime("%Y-%m") else 86400):
         return e[1]
+    try:
+        _nm = _cs_map_from_sales(ym)        # الجديد أولاً (من النظام الجديد)؛ الشهور اللي قبل بياناته بترجع للتثبيت القديم
+    except Exception as _e:
+        print("sale-cost read failed ->", _e)
+        _nm = None
+    if _nm is not None:
+        cache[ym] = (time.time(), _nm)
+        return _nm
     m = {"S": {}, "A": {}}
     try:
         for r in get_cached(_ws_once(_CS_PREFIX + ym, _CS_HDR))[1:]:
@@ -7345,7 +7402,7 @@ def render_cost_freeze_box():
     except Exception as e:
         msg = f"⚠️ تثبيت التكلفة: {e}"
     ms = _cs_months()
-    with st.expander(f"🧊 تثبيت التكلفة الشهرية — {len(ms)} شهر مثبّت", expanded=False):
+    with st.expander(f"🧊 تكلفة كل شهر (من تكلفة البيع الفعلية) — {len(ms)} شهر", expanded=False):
         st.checkbox("استخدم التكلفة المثبّتة لكل شهر في الربح والخسارة", value=True, key="acct_cs_use",
                     help="الشهر اللي ليه تثبيت بيتحسب بتكلفته وقت التثبيت، حتى لو التكلفة اتغيّرت بعد كده. الشهر اللي مالوش تثبيت بياخد التكلفة الحالية.")
         if msg:
@@ -15049,7 +15106,7 @@ if st.session_state["nav_page"] == "tab14":
                 #    وكل منصة جدول بكل SKUs الكود مرتبة بالمبيعات (عمولة + توصيل جنب كل واحد) وتحتها تفاصيل كل SKU كاملة ══
                 def _mk_r_noon(chs):
                     r_any = chs.get("FBN") or chs.get("FBB")
-                    r_ = dict(r_any, day_prices={d: list(chs["FBN"]["day_prices"].get(d, [])) if "FBN" in chs else [] for d in sales_dates})
+                    r_ = dict(r_any, sales_month=sum(float((chs.get(k) or {}).get("sales_month") or 0) for k in ("FBN", "FBB")), day_prices={d: list(chs["FBN"]["day_prices"].get(d, [])) if "FBN" in chs else [] for d in sales_dates})
                     if "FBB" in chs:
                         for d in sales_dates:
                             r_["day_prices"][d] = r_["day_prices"].get(d, []) + list(chs["FBB"]["day_prices"].get(d, []))
@@ -15065,7 +15122,7 @@ if st.session_state["nav_page"] == "tab14":
 
                 def _mk_r_amz(chs):
                     r_any = chs.get("FSAB") or chs.get("FBA")
-                    r_ = dict(r_any, day_prices={d: list(chs["FSAB"]["day_prices"].get(d, [])) if "FSAB" in chs else [] for d in sales_dates})
+                    r_ = dict(r_any, sales_month=sum(float((chs.get(k) or {}).get("sales_month") or 0) for k in ("FSAB", "FBA")), day_prices={d: list(chs["FSAB"]["day_prices"].get(d, [])) if "FSAB" in chs else [] for d in sales_dates})
                     if "FBA" in chs:
                         for d in sales_dates:
                             r_["day_prices"][d] = r_["day_prices"].get(d, []) + list(chs["FBA"]["day_prices"].get(d, []))
