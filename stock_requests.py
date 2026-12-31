@@ -4200,7 +4200,7 @@ def get_live_map(*args, **kwargs):
 
 
 
-def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads_entries_t14, total_orders_t14, total_spends_t14, part="all", reco_noon=False):
+def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads_entries_t14, total_orders_t14, total_spends_t14, part="all", reco_noon=False, ex_vat=None):
     """يعرض بلوك السعر الأساسي/التوصيل/العمولة/الصافي/الربح لصف SKU واحد في تاب المبيعات
     (بيتنادى من الـ FBN والـ FBB على حد سواء). بيعرض البلوك دايمًا حتى لو بيانات العمولة/
     التوصيل (من تاب COM) أو السعر (من LIVE/الطلبات) ناقصة لهذا الـ SKU — وبيحط صفر في
@@ -4209,6 +4209,7 @@ def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads
     from both FBN and FBB). Always shows the block even when COM (commission/delivery) or
     price data is missing for this SKU — missing values default to zero with a visible
     warning, instead of silently hiding the whole block like before."""
+    _ev_t14 = bool(reco_noon) if ex_vat is None else bool(ex_vat)     # أمازون: العمولة والتوصيل بدون ضريبة زي نون
     com_info_t14 = com_map_t14.get(r["sku_up"])
     if com_info_t14 is None and r.get("asin"):        # أمازون: خريطة العمولة مفتاحها ASIN، وsku_up هنا هو الـ SKU التجاري (MSKU)
         com_info_t14 = com_map_t14.get(str(r["asin"]).strip().upper())
@@ -4235,7 +4236,7 @@ def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads
                                 delivery=com_info_t14.get("delivery", 0.0) if _d is None else _d,
                                 commission_pct=com_info_t14.get("commission_pct", 0.0) if _c is None else _c)
 
-    if reco_noon:        # نون: العمولة والتوصيل بدون ضريبة 15% (دفتر نون بيعرضهم شاملينها) — شوف calc.noon_ex_vat
+    if _ev_t14:        # نون وأمازون: العمولة والتوصيل بدون ضريبة 15% (دفتر نون بيعرضهم شاملينها) — شوف calc.noon_ex_vat
         com_info_t14 = calc.noon_ex_vat(com_info_t14)
 
     offer_price_t14 = get_latest_sku_price(r, sales_dates)
@@ -4244,7 +4245,7 @@ def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads
     if price_missing_t14:
         latest_price_t14 = 0.0
 
-    net_fees_t14, net_tax_t14 = compute_net_price_after_fees(latest_price_t14, com_info_t14, ex_vat=bool(reco_noon))
+    net_fees_t14, net_tax_t14 = compute_net_price_after_fees(latest_price_t14, com_info_t14, ex_vat=_ev_t14)
 
     # ── تكلفة الوحدة من تاب التكويد (لو مسجلة) وصافي الربح الفعلي بعدها | Unit
     #    cost from the Tacweed sheet (if recorded) and the actual net profit
@@ -4349,7 +4350,7 @@ def render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ads
       with st.expander("💳 الحساب"):
         st.markdown(
             f"💳 **الصافي بعد خصم العمولة والتوصيل:** {net_fees_t14:,.2f} ريال  \n"
-            + (f"🧾 **الصافي بعد الضريبة (السعر ÷ 1.15 − العمولة − التوصيل، الاتنين بدون ضريبة):** {net_tax_t14:,.2f} ريال  \n" if reco_noon
+            + (f"🧾 **الصافي بعد الضريبة (السعر ÷ 1.15 − العمولة − التوصيل، الاتنين بدون ضريبة):** {net_tax_t14:,.2f} ريال  \n" if _ev_t14
                else f"🧾 **الصافي بعد خصم 15% ضريبة:** {net_tax_t14:,.2f} ريال  \n")
             +
             f"📦 **التكلفة | Cost:** {cost_t14:,.2f} ريال"
@@ -14283,7 +14284,7 @@ def _t14_amz_part(r, part):
                 'border-radius:6px;font-size:12px;">⚠️ مش موجود في مخزون أمازون المرفوع | Not in uploaded Amazon stock</span>',
                 unsafe_allow_html=True)
     elif part in ("box", "calc", "verdict"):
-        render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ent, tot_o, tot_s, part=part)
+        render_price_profit_block_t14(r, com_map_t14, live_map_t14, sales_dates, ent, tot_o, tot_s, part=part, ex_vat=True)
     elif part == "ads" and ent:
         with st.expander(f"📢 إعلانات ({len(ent)})"):
             st.markdown(
@@ -15070,7 +15071,7 @@ if st.session_state["nav_page"] == "tab14":
                             r_["day_prices"][d] = r_["day_prices"].get(d, []) + list(chs["FBA"]["day_prices"].get(d, []))
                     return r_
 
-                def _price_info(r_, cm, lm, noon=False):
+                def _price_info(r_, cm, lm, noon=False, ex_vat=None):
                     """(سعر البيع, بيانات العمولة/التوصيل, الصافي بعدهم) — نفس مصدر الأرقام في بلوك السعر والربح."""
                     try:
                         _off = get_latest_sku_price(r_, sales_dates)
@@ -15094,13 +15095,14 @@ if st.session_state["nav_page"] == "tab14":
                             _dd = _ci.get("delivery_" + _sf); _cc = _ci.get("commission_pct_" + _sf)
                             _ci = dict(_ci, delivery=_ci.get("delivery", 0.0) if _dd is None else _dd,
                                        commission_pct=_ci.get("commission_pct", 0.0) if _cc is None else _cc)
+                    _ev = noon if ex_vat is None else ex_vat
                     _net = None
-                    if noon and _ci:                      # نون: عمولة/توصيل بدون ضريبة 15%
+                    if _ev and _ci:                      # نون: عمولة/توصيل بدون ضريبة 15%
                         _ci = calc.noon_ex_vat(_ci)
                     if _pr is not None and _ci:
                         try:
                             # نون: الصافي بعد خصم ضريبة البيع (السعر ÷ 1.15 − العمولة − التوصيل، وهما بدون ضريبة). باقي المنصات زي ما كانت.
-                            _net = compute_net_price_after_fees(_pr, _ci, ex_vat=noon)[1 if noon else 0]
+                            _net = compute_net_price_after_fees(_pr, _ci, ex_vat=_ev)[1 if _ev else 0]
                         except Exception:
                             _net = None
                     return _pr, _ci, _net
@@ -15441,7 +15443,7 @@ if st.session_state["nav_page"] == "tab14":
                                     _rows = []
                                     for _a, _c in amz_tbl:
                                         _r = _mk_r_amz(_c)
-                                        _pr, _ci, _net = _price_info(_r, com_map_t14, live_map_t14)
+                                        _pr, _ci, _net = _price_info(_r, com_map_t14, live_map_t14, ex_vat=True)
                                         _stk = "·".join(dict.fromkeys(f"{_c[k]['stock']}" for k in ("FSAB", "FBA") if k in _c))
                                         _rows.append({"id": _a, "img": _r.get("img"), "link": calc.build_amazon_asin_link(_a), "y": _yv(_c, "FSAB") + _yv(_c, "FBA"),
                                                       "tot": _tv(_c, "FSAB") + _tv(_c, "FBA"),
